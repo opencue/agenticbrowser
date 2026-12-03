@@ -906,24 +906,18 @@ export function createTaskSpacesApi(
     let temporary = false;
     if (!target) {
       const sourceUrl = `${origin}/`;
-      const created = await guardBackground(
-        "create-storage-source-tab",
-        async () => {
-          try {
-            return await cdp.call("Target.createTarget", {
-              url: sourceUrl,
-              background: true,
-              focus: false,
-            });
-          } catch (error) {
-            try {
-              return await cdp.call("Target.createTarget", { url: sourceUrl });
-            } catch {
-              throw error;
-            }
-          }
-        },
-      );
+      // This reader is never shown to the user. A hidden CDP target doesn't
+      // create a desktop window, even if the default profile has no open tabs.
+      // If creation fails, skip this optional copy rather than retry visibly.
+      const created = await cdp
+        .call("Target.createTarget", {
+          url: sourceUrl,
+          ...((await shouldAutoFocus())
+            ? {}
+            : { hidden: true, background: true, focus: false }),
+        })
+        .catch(() => null);
+      if (!created?.targetId) return null;
       target = { targetId: created.targetId };
       temporary = true;
     }
@@ -999,21 +993,14 @@ export function createTaskSpacesApi(
    */
   async function createStorageSeedTarget(browserContextId) {
     const params = { url: "about:blank", browserContextId };
-    return guardBackground("create-storage-seed-tab", async () => {
-      try {
-        return await cdp.call("Target.createTarget", {
-          ...params,
-          background: false,
-          focus: false,
-        });
-      } catch (error) {
-        try {
-          return await cdp.call("Target.createTarget", params);
-        } catch {
-          throw error;
-        }
-      }
-    });
+    if (await shouldAutoFocus()) return cdp.call("Target.createTarget", params);
+    return guardBackground("create-storage-seed-tab", () =>
+      cdp.call("Target.createTarget", {
+        ...params,
+        background: true,
+        focus: false,
+      }),
+    );
   }
 
   /**

@@ -89,15 +89,12 @@ test("headed desktop emulation keeps the target on its native viewport", () => {
     },
   });
 
-  assert.deepEqual(
-    JSON.parse(normalizeHeadedDesktopViewport(desktop, true)),
-    {
-      id: 7,
-      sessionId: "page-session",
-      method: "Emulation.clearDeviceMetricsOverride",
-      params: {},
-    },
-  );
+  assert.deepEqual(JSON.parse(normalizeHeadedDesktopViewport(desktop, true)), {
+    id: 7,
+    sessionId: "page-session",
+    method: "Emulation.clearDeviceMetricsOverride",
+    params: {},
+  });
 });
 
 test("mobile and headless viewport emulation stay explicit", () => {
@@ -117,6 +114,84 @@ test("mobile and headless viewport emulation stay explicit", () => {
     normalizeHeadedDesktopViewport(headlessDesktop, false),
     headlessDesktop,
   );
+});
+
+test("agent CDP cannot request foreground activation on a headed desktop", async () => {
+  await withFakeSocket(async (cdp, socket) => {
+    const responses = [];
+    cdp.bind({
+      onCDPMessage: (payload) => responses.push(JSON.parse(payload)),
+    });
+    cdp.setBackgroundAgentTabs(true);
+
+    cdp.sendRaw(
+      JSON.stringify({
+        id: 1,
+        method: "Target.activateTarget",
+        params: { targetId: "agent-tab" },
+      }),
+    );
+    cdp.sendRaw(
+      JSON.stringify({
+        id: 2,
+        method: "Page.bringToFront",
+        sessionId: "agent-session",
+      }),
+    );
+    cdp.sendRaw(
+      JSON.stringify({
+        id: 3,
+        method: "Target.createTarget",
+        params: {
+          url: "about:blank",
+          background: false,
+          focus: true,
+          browserContextId: "space",
+        },
+      }),
+    );
+    await Promise.resolve();
+
+    assert.equal(cdp.activeHint(), "agent-tab");
+    assert.deepEqual(responses, [
+      { id: 1, result: {} },
+      { id: 2, result: {}, sessionId: "agent-session" },
+    ]);
+    assert.deepEqual(socket.sent, [
+      {
+        id: 3,
+        method: "Target.createTarget",
+        params: {
+          url: "about:blank",
+          background: true,
+          focus: false,
+          browserContextId: "space",
+        },
+      },
+    ]);
+
+    socket.onSend = ({ id }) => queueMicrotask(() => socket.respond(id));
+    await cdp.call("Page.bringToFront", {}, "agent-session");
+    assert.equal(
+      socket.sent.at(-1).method,
+      "Page.bringToFront",
+      "manual Open still forwards",
+    );
+
+    cdp.setBackgroundAgentTabs(false);
+    cdp.sendRaw(
+      JSON.stringify({
+        id: 4,
+        method: "Page.bringToFront",
+        sessionId: "agent-session",
+      }),
+    );
+    assert.equal(
+      socket.sent.at(-1).id,
+      4,
+      "headless activation still forwards",
+    );
+  });
 });
 
 test("read-only CDP calls retry once after their operation timeout", async () => {
