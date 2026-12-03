@@ -363,6 +363,11 @@ flowchart LR
 - **Low memory → headless.** If `EGO_LINUX_HEADLESS` is unset and available
   memory is below `EGO_LINUX_LOW_MEMORY_MB` (default 4096), the browser starts
   headless and trimmed.
+- **Agent tabs open in the background.** Use **Open** to deliberately raise a
+  task window. Some Linux window managers can still focus a newly mapped window
+  despite Chromium's inactive-window request. Use `--headless` from a fresh
+  browser session if no desktop window should appear; `--open` then starts a new
+  visible session, not a live handoff.
 
 ### Task spaces share live login state
 

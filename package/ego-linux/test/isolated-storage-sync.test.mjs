@@ -62,21 +62,40 @@ async function evaluate(cdp, targetId, expression) {
   }
 }
 
-test("isolated-sync exposes the localStorage seed to the site's first script", async () => {
+// Opt in under an isolated display (e.g. xvfb-run); do not open windows in a
+// developer's desktop during the default suite.
+const headed = process.env.EGO_TEST_HEADED_STORAGE === "1";
+test(`isolated-sync exposes the localStorage seed to the site's first script (${headed ? "headed" : "headless"})`, async () => {
   const fixture = await serveFixture();
-  const shim = await createEgoShim({ headless: true });
+  const shim = await createEgoShim({ headless: !headed });
   const storageReads = [];
   const injections = [];
   const observedCalls = [];
+  const createdTargets = [];
+  let staleSource;
   const originalCall = shim.cdp.call.bind(shim.cdp);
   shim.cdp.call = async (...args) => {
     observedCalls.push(args[0]);
     const result = await originalCall(...args);
+    if (args[0] === "Target.getTargets" && staleSource) {
+      result.targetInfos.unshift(staleSource);
+    }
     if (args[0] === "DOMStorage.getDOMStorageItems") {
       storageReads.push(result);
     }
     if (args[0] === "Page.addScriptToEvaluateOnNewDocument") {
       injections.push({ params: args[1], result });
+    }
+    if (args[0] === "Target.createTarget") {
+      createdTargets.push(args[1]);
+      if (args[1]?.hidden) {
+        await assert.rejects(
+          originalCall("Browser.getWindowForTarget", {
+            targetId: result.targetId,
+          }),
+          /window not found/i,
+        );
+      }
     }
     return result;
   };
@@ -96,6 +115,10 @@ test("isolated-sync exposes the localStorage seed to the site's first script", a
     const isolated = await shim.ego.createTaskSpace("storage destination");
     assert.equal(isolated.storageSeed, "localStorage");
     assert.ok(isolated.browserContextId);
+    // Chromium can still list a closing tab after Target.closeTarget succeeds.
+    // Report a stale default-profile entry deterministically, even after its
+    // renderer has gone, so the reader must fall back to a temporary target.
+    staleSource = { type: "page", url: fixture.url, targetId: "closed-source" };
     const isolatedTab = await shim.ego.createTab(fixture.url);
     const observed = await evaluate(
       shim.cdp,
@@ -117,6 +140,17 @@ test("isolated-sync exposes the localStorage seed to the site's first script", a
       initial: "copied-login",
       current: "copied-login",
     });
+    if (headed) {
+      assert.deepEqual(createdTargets.slice(1), [
+        { url: fixture.url, hidden: true, background: true, focus: false },
+        {
+          url: "about:blank",
+          browserContextId: isolated.browserContextId,
+          background: true,
+          focus: false,
+        },
+      ]);
+    }
     await shim.ego.closeTaskSpace(isolated.id);
   } finally {
     if (previous === undefined) delete process.env.EGO_LINUX_TASK_SPACE_STORAGE;

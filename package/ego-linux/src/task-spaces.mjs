@@ -900,38 +900,48 @@ export function createTaskSpacesApi(
         candidate.type === "page" &&
         !isolatedContexts.has(candidate.browserContextId),
     );
-    let target = defaultTargets.find(
+    const target = defaultTargets.find(
       (candidate) => storageOrigin(candidate.url) === origin,
     );
-    let temporary = false;
-    if (!target) {
-      const sourceUrl = `${origin}/`;
-      const created = await guardBackground(
-        "create-storage-source-tab",
-        async () => {
-          try {
-            return await cdp.call("Target.createTarget", {
-              url: sourceUrl,
-              background: true,
-              focus: false,
-            });
-          } catch (error) {
-            try {
-              return await cdp.call("Target.createTarget", { url: sourceUrl });
-            } catch {
-              throw error;
-            }
-          }
-        },
-      );
-      target = { targetId: created.targetId };
-      temporary = true;
+    if (target) {
+      const seed = await readLocalStorage(target.targetId, origin);
+      if (seed) return seed;
+      // The target may still be listed after closing or changing origin.
     }
 
+    const urlParams = { url: `${origin}/` };
+    const autoFocus = await shouldAutoFocus();
+    const background = { background: true, focus: false };
+    const create = (params) =>
+      cdp
+        .call("Target.createTarget", { ...urlParams, ...params })
+        .catch(() => null);
+    // Nothing needs to display the reader, even if the profile has no windows.
+    let created = autoFocus
+      ? await create(background)
+      : await create({ ...background, hidden: true });
+    if (!created?.targetId) {
+      if (autoFocus) {
+        created = await create({});
+      } else if (defaultTargets.length > 0) {
+        // A browser that rejects hidden targets can still use an existing
+        // window. Never relax to a foreground or new-window request.
+        created = await create({ ...background, newWindow: false });
+      }
+    }
+    if (!created?.targetId) return null;
+    return readLocalStorage(created.targetId, origin, { temporary: true });
+  }
+
+  async function readLocalStorage(
+    targetId,
+    origin,
+    { temporary = false } = {},
+  ) {
     let sessionId;
     try {
       ({ sessionId } = await cdp.call("Target.attachToTarget", {
-        targetId: target.targetId,
+        targetId,
         flatten: true,
       }));
       cdp.claimSession?.(sessionId);
@@ -984,10 +994,8 @@ export function createTaskSpacesApi(
           .catch(() => {});
         cdp.releaseSession?.(sessionId);
       }
-      if (temporary && target?.targetId) {
-        await cdp
-          .call("Target.closeTarget", { targetId: target.targetId })
-          .catch(() => {});
+      if (temporary) {
+        await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
       }
     }
   }
@@ -999,21 +1007,14 @@ export function createTaskSpacesApi(
    */
   async function createStorageSeedTarget(browserContextId) {
     const params = { url: "about:blank", browserContextId };
-    return guardBackground("create-storage-seed-tab", async () => {
-      try {
-        return await cdp.call("Target.createTarget", {
-          ...params,
-          background: false,
-          focus: false,
-        });
-      } catch (error) {
-        try {
-          return await cdp.call("Target.createTarget", params);
-        } catch {
-          throw error;
-        }
-      }
-    });
+    if (await shouldAutoFocus()) return cdp.call("Target.createTarget", params);
+    return guardBackground("create-storage-seed-tab", () =>
+      cdp.call("Target.createTarget", {
+        ...params,
+        background: true,
+        focus: false,
+      }),
+    );
   }
 
   /**

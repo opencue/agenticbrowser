@@ -377,36 +377,44 @@ export async function connectCdp(
   }
 
   /**
-   * Treat a harness tab switch as a logical selection without changing the tab
-   * a person is looking at.
+   * Keep harness CDP requests from asking Chrome to take desktop focus.
    *
    * The harness follows Target.activateTarget with a fresh attachment to the
    * selected target. It does not need Chrome to paint that target in front; it
    * only needs the request to succeed and activeHint() to remember the target.
    * Explicit user presentation uses the shim's internal cdp.call path instead,
-   * so Open / handoff still performs a real foreground activation.
+   * so Open still performs a real foreground activation.
    */
-  function acknowledgeBackgroundActivation(payload) {
-    if (!backgroundAgentTabs || !payload.includes("Target.activateTarget")) {
-      return false;
-    }
+  function backgroundPayload(payload) {
+    if (!backgroundAgentTabs) return payload;
     try {
       const message = JSON.parse(payload);
-      if (message.method !== "Target.activateTarget") return false;
+      if (message.method === "Target.createTarget") {
+        return JSON.stringify({
+          ...message,
+          params: { ...message.params, background: true, focus: false },
+        });
+      }
+      if (
+        message.method !== "Target.activateTarget" &&
+        message.method !== "Page.bringToFront"
+      ) {
+        return payload;
+      }
       const response = JSON.stringify({
         id: message.id,
         result: {},
         ...(message.sessionId ? { sessionId: message.sessionId } : {}),
       });
       queueMicrotask(() => runtime?.onCDPMessage?.(response));
-      return true;
+      return null;
     } catch {
-      return false;
+      return payload;
     }
   }
 
   return {
-    /** Raw passthrough for harness-authored payloads (ids below the shim's base). */
+    /** Policy-checked bridge for harness payloads (ids below the shim's base). */
     sendRaw(payload) {
       assertOpen();
       const blocked = pageControlError(payload);
@@ -419,8 +427,8 @@ export async function connectCdp(
         nativeDesktopViewport,
       );
       noteActivation(normalized);
-      if (acknowledgeBackgroundActivation(normalized)) return;
-      socket.send(aimDownloadsAtCurrentSpace(normalized));
+      const request = backgroundPayload(normalized);
+      if (request !== null) socket.send(aimDownloadsAtCurrentSpace(request));
     },
 
     /** Keep harness-authored tab switches logical until the user asks to see one. */
