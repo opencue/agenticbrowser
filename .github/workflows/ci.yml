@@ -66,6 +66,9 @@ jobs:
       - name: Test the port
         working-directory: package/ego-linux
         run: npm ci --ignore-scripts && npm test
+      - name: Check that the headed storage reader creates no window
+        working-directory: package/ego-linux
+        run: xvfb-run -a env EGO_TEST_HEADED_STORAGE=1 node --test test/isolated-storage-sync.test.mjs
       # The v2 extensions run on the port just installed above: their browser
       # tests drive bin/ego-browser.mjs against a headless Chrome.
       - name: Test the v2 extensions

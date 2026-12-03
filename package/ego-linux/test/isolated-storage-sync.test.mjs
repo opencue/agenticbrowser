@@ -72,10 +72,14 @@ test(`isolated-sync exposes the localStorage seed to the site's first script (${
   const injections = [];
   const observedCalls = [];
   const createdTargets = [];
+  let staleSource;
   const originalCall = shim.cdp.call.bind(shim.cdp);
   shim.cdp.call = async (...args) => {
     observedCalls.push(args[0]);
     const result = await originalCall(...args);
+    if (args[0] === "Target.getTargets" && staleSource) {
+      result.targetInfos.unshift(staleSource);
+    }
     if (args[0] === "DOMStorage.getDOMStorageItems") {
       storageReads.push(result);
     }
@@ -111,6 +115,10 @@ test(`isolated-sync exposes the localStorage seed to the site's first script (${
     const isolated = await shim.ego.createTaskSpace("storage destination");
     assert.equal(isolated.storageSeed, "localStorage");
     assert.ok(isolated.browserContextId);
+    // Chromium can still list a closing tab after Target.closeTarget succeeds.
+    // Report a stale default-profile entry deterministically, even after its
+    // renderer has gone, so the reader must fall back to a temporary target.
+    staleSource = { type: "page", url: fixture.url, targetId: "closed-source" };
     const isolatedTab = await shim.ego.createTab(fixture.url);
     const observed = await evaluate(
       shim.cdp,

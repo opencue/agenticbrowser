@@ -900,32 +900,48 @@ export function createTaskSpacesApi(
         candidate.type === "page" &&
         !isolatedContexts.has(candidate.browserContextId),
     );
-    let target = defaultTargets.find(
+    const target = defaultTargets.find(
       (candidate) => storageOrigin(candidate.url) === origin,
     );
-    let temporary = false;
-    if (!target) {
-      const sourceUrl = `${origin}/`;
-      // This reader is never shown to the user. A hidden CDP target doesn't
-      // create a desktop window, even if the default profile has no open tabs.
-      // If creation fails, skip this optional copy rather than retry visibly.
-      const created = await cdp
-        .call("Target.createTarget", {
-          url: sourceUrl,
-          ...((await shouldAutoFocus())
-            ? {}
-            : { hidden: true, background: true, focus: false }),
-        })
-        .catch(() => null);
-      if (!created?.targetId) return null;
-      target = { targetId: created.targetId };
-      temporary = true;
+    if (target) {
+      const seed = await readLocalStorage(target.targetId, origin);
+      if (seed) return seed;
+      // The target may still be listed after closing or changing origin.
     }
 
+    const urlParams = { url: `${origin}/` };
+    const autoFocus = await shouldAutoFocus();
+    const background = { background: true, focus: false };
+    const create = (params) =>
+      cdp
+        .call("Target.createTarget", { ...urlParams, ...params })
+        .catch(() => null);
+    // Nothing needs to display the reader, even if the profile has no windows.
+    let created = autoFocus
+      ? await create(background)
+      : await create({ ...background, hidden: true });
+    if (!created?.targetId) {
+      if (autoFocus) {
+        created = await create({});
+      } else if (defaultTargets.length > 0) {
+        // A browser that rejects hidden targets can still use an existing
+        // window. Never relax to a foreground or new-window request.
+        created = await create({ ...background, newWindow: false });
+      }
+    }
+    if (!created?.targetId) return null;
+    return readLocalStorage(created.targetId, origin, { temporary: true });
+  }
+
+  async function readLocalStorage(
+    targetId,
+    origin,
+    { temporary = false } = {},
+  ) {
     let sessionId;
     try {
       ({ sessionId } = await cdp.call("Target.attachToTarget", {
-        targetId: target.targetId,
+        targetId,
         flatten: true,
       }));
       cdp.claimSession?.(sessionId);
@@ -978,10 +994,8 @@ export function createTaskSpacesApi(
           .catch(() => {});
         cdp.releaseSession?.(sessionId);
       }
-      if (temporary && target?.targetId) {
-        await cdp
-          .call("Target.closeTarget", { targetId: target.targetId })
-          .catch(() => {});
+      if (temporary) {
+        await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
       }
     }
   }
