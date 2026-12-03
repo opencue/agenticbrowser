@@ -46,13 +46,17 @@ export function createDesktopFocusGuard({
     }
   }
 
+  function matchesPrevious(current, previous) {
+    return (
+      current != null &&
+      current.windowId === previous.windowId &&
+      (previous.pid == null || current.pid === previous.pid)
+    );
+  }
+
   async function repair(previous, reason) {
     let observed = await readActiveWindow();
-    if (
-      observed?.windowId === previous.windowId &&
-      observed?.pid === previous.pid &&
-      settleMs > 0
-    ) {
+    if (matchesPrevious(observed, previous) && settleMs > 0) {
       await sleep(settleMs).catch(() => {});
       observed = await readActiveWindow();
     }
@@ -77,8 +81,7 @@ export function createDesktopFocusGuard({
       }
       const current = await readActiveWindow();
       restored = previous.windowId
-        ? current?.windowId === previous.windowId &&
-          current?.pid === previous.pid
+        ? matchesPrevious(current, previous)
         : current?.pid !== browserPid;
     }
     try {
