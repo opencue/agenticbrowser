@@ -428,6 +428,24 @@ describe("platform: explicit X11 window activation", () => {
     assert.deepEqual(calls, [["getactivewindow"], ["getwindowpid", "77"]]);
   });
 
+  it("keeps the active X11 window ID when it does not advertise a PID", async () => {
+    const run = async (_command, [method]) =>
+      method === "getactivewindow"
+        ? { ok: true, stdout: "77\n" }
+        : { ok: false, stdout: "" };
+
+    assert.deepEqual(
+      await captureDesktopFocus(
+        {
+          env: { DISPLAY: ":1", XDG_SESSION_TYPE: "wayland" },
+          platform: "linux",
+        },
+        { run },
+      ),
+      { kind: "x11-window", windowId: "77", pid: null },
+    );
+  });
+
   it("restores one exact X11 window without searching by class", async () => {
     const calls = [];
     const run = async (_command, args) => {

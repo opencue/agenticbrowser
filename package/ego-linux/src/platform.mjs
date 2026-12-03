@@ -98,7 +98,7 @@ function validWindowId(value) {
   return /^(?:0x[\da-f]+|\d+)$/i.test(windowId) ? windowId : null;
 }
 
-/** The active X11/XWayland window and the process that owns it. */
+/** The active X11/XWayland window and its PID, if advertised by the client. */
 export async function getActiveWindow(
   { env = process.env, platform = process.platform } = {},
   { run = runCapturedCommand } = {},
@@ -109,8 +109,9 @@ export async function getActiveWindow(
   if (!windowId) return null;
   const owner = await run("xdotool", ["getwindowpid", windowId]);
   const pid = owner.ok ? Number(owner.stdout.trim()) : NaN;
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  return { windowId, pid };
+  // _NET_WM_PID is optional. We still need the ID to return focus to this
+  // window; a missing PID must not look like native Wayland or no window.
+  return { windowId, pid: Number.isInteger(pid) && pid > 0 ? pid : null };
 }
 
 /**

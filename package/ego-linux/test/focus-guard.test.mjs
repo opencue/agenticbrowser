@@ -102,6 +102,51 @@ describe("desktop focus guard", () => {
     assert.deepEqual(restored, []);
   });
 
+  it("verifies the exact restored window even if its PID was unknown before", async () => {
+    const previous = { kind: "x11-window", windowId: "11", pid: null };
+    const events = [];
+    const guard = createDesktopFocusGuard({
+      browserPid: 4242,
+      getActiveWindow: sequence(
+        previous,
+        { ...previous, pid: 1001 },
+        { kind: "x11-window", windowId: "22", pid: 4242 },
+        { ...previous, pid: 1001 },
+      ),
+      restoreFocus: async (focus) => {
+        assert.deepEqual(focus, previous);
+        return true;
+      },
+      recordEvent: async (event) => events.push(event),
+      sleep: async () => {},
+    });
+
+    await guard.run("create-tab", async () => {});
+
+    assert.equal(events.length, 1);
+    assert.equal(events[0].restored, true);
+  });
+
+  it("does not restore focus when the new window's owner is unknown", async () => {
+    let restored = false;
+    const events = [];
+    const guard = createDesktopFocusGuard({
+      browserPid: 4242,
+      getActiveWindow: sequence(
+        { kind: "x11-window", windowId: "11", pid: 1001 },
+        { kind: "x11-window", windowId: "22", pid: null },
+      ),
+      restoreFocus: async () => (restored = true),
+      recordEvent: async (event) => events.push(event),
+      sleep: async () => {},
+    });
+
+    await guard.run("create-tab", async () => {});
+
+    assert.equal(restored, false);
+    assert.deepEqual(events, []);
+  });
+
   it("repairs a managed browser window created during startup", async () => {
     const restored = [];
     const guard = createDesktopFocusGuard({
