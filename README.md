@@ -454,7 +454,7 @@ cd package/ego-browser-v2 && npm run e2e   # upstream's real-browser suite, need
 
 ## Star History
 
-<a href="https://github.com/opencue/agenticbrowser/stargazers">
+<a href="https://www.star-history.com/?repos=opencue%2Fagenticbrowser&amp;type=date">
 <!-- star-history:start -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/star-history/star-history-dark.svg">
