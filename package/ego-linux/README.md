@@ -144,7 +144,7 @@ ego-browser-mcp
 ```
 
 It uses the TypeScript MCP SDK v2, negotiates the modern `2026-07-28`
-protocol, and exposes one composable tool: `ego_browser_run`. Pass the complete
+protocol, and exposes `ego_browser_run` and `ego_browser_search`. Pass the complete
 ego-browser JavaScript program as `script`; optionally pass `timeoutMs` from
 1,000 to 600,000. The default is 120,000 ms.
 
@@ -159,6 +159,11 @@ the existing CLI in a child process. Calls on one connection are serialized,
 client cancellation terminates the owned child, and combined captured output is
 limited to 1 MiB. The existing heredoc command remains the lower-overhead path
 for shell-capable agents.
+
+`ego_browser_search` takes a `query` and an optional `limit` (1–20).
+It uses a local Sharp Search Docker image and returns result URLs for
+`ego_browser_run` to open. See [MCP host integration](../../README.md#mcp-host-integration)
+for the image setup; do not register a separate search MCP server.
 
 Commands this port adds (upstream's app has no equivalent):
 

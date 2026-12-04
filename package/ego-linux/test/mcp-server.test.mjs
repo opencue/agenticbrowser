@@ -126,9 +126,20 @@ test("runEgoBrowserScript terminates when the MCP request is cancelled", async (
 
 test("modern MCP calls use the server factory and structured result", async (t) => {
   const calls = [];
+  const searches = [];
   const handler = createMcpHandler(
     () =>
       createEgoBrowserMcpServer({
+        search: async (args, signal) => {
+          searches.push({ args, signal });
+          if (args.query === "unavailable")
+            throw new Error("Sharp Search is offline");
+          return {
+            content: [
+              { type: "text", text: "1. Example\n   https://example.com/" },
+            ],
+          };
+        },
         runner: async (input) => {
           calls.push(input);
           return {
@@ -164,8 +175,24 @@ test("modern MCP calls use the server factory and structured result", async (t) 
   const tools = await client.listTools();
   assert.deepEqual(
     tools.tools.map((tool) => tool.name),
-    ["ego_browser_run"],
+    ["ego_browser_run", "ego_browser_search"],
   );
+
+  const search = await client.callTool({
+    name: "ego_browser_search",
+    arguments: { query: "  example  ", limit: 1 },
+  });
+  assert.equal(search.isError, undefined);
+  assert.match(search.content[0].text, /https:\/\/example\.com\//);
+  assert.deepEqual(searches[0].args, { query: "example", limit: 1 });
+  assert.ok(searches[0].signal instanceof AbortSignal);
+
+  const unavailable = await client.callTool({
+    name: "ego_browser_search",
+    arguments: { query: "unavailable" },
+  });
+  assert.equal(unavailable.isError, true);
+  assert.match(unavailable.content[0].text, /Sharp Search is offline/);
 
   const result = await client.callTool({
     name: "ego_browser_run",
@@ -206,6 +233,6 @@ test("the shipped stdio entry negotiates the modern protocol and lists tools", a
   const tools = await client.listTools();
   assert.deepEqual(
     tools.tools.map((tool) => tool.name),
-    ["ego_browser_run"],
+    ["ego_browser_run", "ego_browser_search"],
   );
 });
