@@ -136,6 +136,18 @@ agenticbrowser drives a separate agent profile, so it sits beside your daily
 browser rather than replacing it, and its reusable site skills ship today in
 [`skills/ego-browser/learnings`](skills/ego-browser/learnings).
 
+### External integrations
+
+| Repository | Status | What it adds |
+| ---------- | ------ | ------------ |
+| [Sharp Search](https://github.com/Belluxx/sharp-search) | Available (optional) | Web search via `ego_browser_search` on the same MCP server as browser automation, with Docker running the search backend on demand. See [MCP setup](#mcp-host-integration). |
+| [Orca](https://github.com/stablyai/orca) | Proposed, not integrated | An optional connection to Orca's built-in browser through its [CLI](https://orca.dev/docs/cli/reference#built-in-browser), scoped to a specific worktree and tab. |
+
+For Orca, the first useful workflow would be to snapshot an explicitly selected
+tab, click or fill using a reference from that snapshot, and verify the outcome
+with a fresh snapshot. Mutating actions should check the expected URL and never
+fall back to whichever tab is active.
+
 ---
 
 ## Requirements
