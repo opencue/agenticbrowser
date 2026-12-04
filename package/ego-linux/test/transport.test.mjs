@@ -92,7 +92,12 @@ test("only successful document navigation records content in the original tab", 
     send(2, "Page.navigate", { url: "https://example.test/failed" }, "s-first");
     send(3, "Page.navigate", { url: "about:blank" }, "s-first");
     send(4, "Page.navigate", { url: "https://example.test/ok" }, "s-first");
-    send(5, "Page.navigate", { url: "https://example.test/download" }, "s-first");
+    send(
+      5,
+      "Page.navigate",
+      { url: "https://example.test/download" },
+      "s-first",
+    );
     assert.deepEqual(navigations, []);
     socket.respond(2, { errorText: "net::ERR_ABORTED" });
     socket.respond(3, { frameId: "empty" });

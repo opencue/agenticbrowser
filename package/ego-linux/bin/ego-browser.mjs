@@ -789,7 +789,8 @@ async function main() {
     headlessPreference === undefined &&
     isLowMemory(await availableMemoryMb()) &&
     !(await browserStatus()).running;
-  const headless = argv.includes("--headless") || preferredHeadless || lowMemory;
+  const headless =
+    argv.includes("--headless") || preferredHeadless || lowMemory;
   if (lowMemory) {
     process.stderr.write(
       "ego-browser: low on memory, starting the browser headless; " +

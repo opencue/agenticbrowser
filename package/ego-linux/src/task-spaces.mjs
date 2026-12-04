@@ -1095,8 +1095,8 @@ export function createTaskSpacesApi(
     async noteContent(targetId) {
       if (!targetId) return;
       return withStateLock(async (state) => {
-        const space = state.spaces.find(
-          (candidate) => candidate.targetIds?.includes(targetId),
+        const space = state.spaces.find((candidate) =>
+          candidate.targetIds?.includes(targetId),
         );
         if (!space || space.lastContentAt) return;
         space.lastContentAt = Date.now();

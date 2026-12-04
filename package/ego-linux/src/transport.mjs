@@ -278,8 +278,14 @@ export async function connectCdp(
       data.params?.sessionId &&
       data.params.targetInfo?.targetId
     ) {
-      sessionTargets.set(data.params.sessionId, data.params.targetInfo.targetId);
-    } else if (data.method === "Target.detachedFromTarget" && data.params?.sessionId) {
+      sessionTargets.set(
+        data.params.sessionId,
+        data.params.targetInfo.targetId,
+      );
+    } else if (
+      data.method === "Target.detachedFromTarget" &&
+      data.params?.sessionId
+    ) {
       sessionTargets.delete(data.params.sessionId);
     }
 
