@@ -107,7 +107,7 @@ its profile and the task-space state all run locally; nothing is hosted.
 | **Stock Chromium, no custom build**       | Drives the Chrome, Chromium, Brave or Edge you already have, over the Chrome DevTools Protocol.                                                                                                    |
 | **Your logins carry over**                | Import your Chrome profile once, and agents land on pages already signed in.                                                                                                                      |
 | **Parallel, owned task spaces**           | Each task gets its own tabs and an owner, so agents don't collide, and you can hand a space over or take it back halfway through.                                                                |
-| **Any agent, CLI or MCP**                 | A heredoc CLI for agents with a shell, and a one-tool MCP server (`ego_browser_run`) for everyone else.                                                                                           |
+| **Any agent, CLI or MCP**                 | A heredoc CLI for agents with a shell, and one MCP server for browser automation and web search.                                                                                                  |
 | **Upstream v2 runtime, extended**        | Upstream's `taskSpace` / `task.page` API, plus the port's locators, fast observe/act loop, debug dumps and user-action requests. |
 | **Linux and Windows**                     | Linux first (X11 and Wayland), plus native Windows 10/11 without WSL.                                                                                                                              |
 
@@ -310,9 +310,9 @@ Claude Code:
 claude mcp add ego-browser -- ego-browser-mcp
 ```
 
-The server exposes **one tool**, `ego_browser_run`. Its `script` argument is the
-same JavaScript you would send through a heredoc; `timeoutMs` is optional and
-defaults to 120 seconds:
+The server exposes `ego_browser_run` and `ego_browser_search` on the same
+connection. The browser tool's `script` argument is the same JavaScript you
+would send through a heredoc; `timeoutMs` defaults to 120 seconds:
 
 ```json
 {
@@ -321,13 +321,18 @@ defaults to 120 seconds:
 }
 ```
 
-Each call runs through the CLI in an owned child process: protocol stdout stays
+Each browser call runs through the CLI in an owned child process: protocol stdout stays
 separate from script output, calls on one connection are serialized,
 cancellation kills the child, and captured output is capped at 1 MiB.
 
-**Why one tool?** Mirroring every helper as its own MCP tool would turn one
-composable program back into a `navigate` → look → `click` → look chain, paying a
-model round trip per step. One tool, one program keeps the same speed as the CLI.
+For search, have Docker running and pull the [Sharp Search](https://github.com/Belluxx/sharp-search)
+image once with `docker pull ghcr.io/belluxx/sharp-search-mcp:latest`, or set
+`EGO_SHARP_SEARCH_IMAGE` in the Ego MCP server's environment to a local build
+tag. No second MCP entry is needed. Call `ego_browser_search` with
+`{"query":"Python documentation","limit":5}`, then open a result with
+`ego_browser_run`. The search tool starts a short-lived container on demand,
+without pulling images or mounting your browser data. Browser scripts still
+work when Docker is unavailable.
 
 ---
 

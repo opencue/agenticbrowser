@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 
+import { searchSharp } from "./sharp-search.mjs";
+
 const EGO_BROWSER_CLI = fileURLToPath(
   new URL("../bin/ego-browser.mjs", import.meta.url),
 );
@@ -188,6 +190,7 @@ function toolText(result) {
 /** Build one MCP server instance for stdio, HTTP, or an in-process test host. */
 export function createEgoBrowserMcpServer({
   runner = runEgoBrowserScript,
+  search = searchSharp,
 } = {}) {
   const server = new McpServer({
     name: "ego-browser",
@@ -260,6 +263,30 @@ export function createEgoBrowserMcpServer({
         structuredContent: result,
         ...(isError ? { isError: true } : {}),
       };
+    },
+  );
+
+  server.registerTool(
+    "ego_browser_search",
+    {
+      title: "Search the Web",
+      description:
+        "Search the public web with Sharp Search and return titles, URLs, and snippets. Open and inspect result URLs with ego_browser_run. Requires a local Sharp Search Docker image.",
+      inputSchema: z.object({
+        query: z.string().trim().min(1).max(2048),
+        limit: z.number().int().min(1).max(20).optional(),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async (args, ctx) => {
+      try {
+        return await search(args, ctx.mcpReq.signal);
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: error?.message || String(error) }],
+          isError: true,
+        };
+      }
     },
   );
 

@@ -68,6 +68,7 @@ describe("the installer payload", () => {
       "package/ego-linux/bin/ego-browser-mcp.mjs",
       "package/ego-linux/src/mcp-server.mjs",
       "package/ego-linux/src/platform.mjs",
+      "package/ego-linux/src/sharp-search.mjs",
       "package/ego-linux/package.json",
       "package/ego-linux/package-lock.json",
       "package/ego-linux/node_modules/@modelcontextprotocol/server/package.json",
