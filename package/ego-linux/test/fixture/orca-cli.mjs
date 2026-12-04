@@ -19,7 +19,11 @@ if (args[0] === "tab") {
   assert.equal(args.length, 5);
   assert.deepEqual(args.slice(0, 3), ["snapshot", "--full", target[0]]);
   assert.equal(args[4], "--json");
-  reply({ browserPageId: page, url, snapshot: '- textbox "Name" [ref=e1]' });
+  reply({
+    browserPageId: page,
+    url,
+    snapshot: { kind: "full", revision: 1, tree: '- textbox "Name" [ref=e1]' },
+  });
 } else if (args[0] === "click" || args[0] === "fill") {
   const fill = args[0] === "fill";
   const expectedUrl = args[fill ? 3 : 2];

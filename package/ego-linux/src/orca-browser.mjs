@@ -86,14 +86,22 @@ export function registerOrcaBrowserTools(server, command, run) {
               `unexpected response (${response.terminationReason})`;
             throw new Error(String(detail).slice(0, 2048));
           }
-          const result = reply.result;
+          let result = reply.result;
           if (!result || typeof result !== "object" || Array.isArray(result)) {
             throw new Error("Orca CLI returned no result object");
           }
-          if (name === "snapshot" && result.browserPageId !== input.pageId) {
-            throw new Error(
-              "Orca CLI returned a snapshot for a different page; list tabs again",
-            );
+          if (name === "snapshot") {
+            if (result.browserPageId !== input.pageId) {
+              throw new Error(
+                "Orca CLI returned a snapshot for a different page; list tabs again",
+              );
+            }
+            const snapshot = result.snapshot;
+            const tree = snapshot?.kind === "full" ? snapshot.tree : snapshot;
+            if (typeof tree !== "string" || typeof result.url !== "string") {
+              throw new Error("Orca CLI returned no full snapshot or page URL");
+            }
+            result = { ...result, snapshot: tree };
           }
           return {
             content: [{ type: "text", text: JSON.stringify(result) }],
