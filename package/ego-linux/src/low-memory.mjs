@@ -26,3 +26,18 @@ export function isLowMemory(availableMb, env = process.env) {
   if (!Number.isFinite(threshold) || threshold <= 0) return false;
   return availableMb < threshold;
 }
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { DATA_DIR } from "./paths.mjs";
+
+/** Unset means the launcher can choose the mode based on available memory. */
+export function readHeadlessPreference({
+  env = process.env,
+  dataDir = DATA_DIR,
+} = {}) {
+  const value = env.EGO_LINUX_HEADLESS;
+  if (value !== undefined)
+    return !["", "0", "false", "no"].includes(value.toLowerCase());
+  if (existsSync(join(dataDir, "headless"))) return true;
+  return undefined;
+}

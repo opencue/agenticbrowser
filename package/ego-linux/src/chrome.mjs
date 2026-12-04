@@ -696,7 +696,7 @@ async function launch({ headless, lowMemory = false }, running) {
     headless,
     profileDir: PROFILE_DIR,
   });
-  return { port, wsUrl, pid: child.pid, launched: true };
+  return { port, wsUrl, pid: child.pid, headless, launched: true };
 }
 
 /**

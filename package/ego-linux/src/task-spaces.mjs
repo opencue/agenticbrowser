@@ -408,6 +408,7 @@ export function createTaskSpacesApi(
     const now = Date.now();
     const doomed = state.spaces.filter((space) => {
       if (space.id === effectiveSelectedId(state)) return false;
+      if (space.ownership !== "agent") return false;
       // Ever held a real page => not abandoned, only between pages.
       if (space.lastContentAt) return false;
       if (!space.createdAt || now - space.createdAt < ABANDONED_AFTER_MS)
@@ -1085,16 +1086,17 @@ export function createTaskSpacesApi(
     },
 
     /**
-     * Remember that the selected space received a real page.
+     * Remember which space received a real page.
      *
      * This is what keeps a working space out of the abandoned sweep: its tab is
      * about:blank again on every navigation, so the current url can never tell
      * "never used" apart from "between pages". Recorded once, never cleared.
      */
-    async noteContent() {
+    async noteContent(targetId) {
+      if (!targetId) return;
       return withStateLock(async (state) => {
-        const space = state.spaces.find(
-          (candidate) => candidate.id === effectiveSelectedId(state),
+        const space = state.spaces.find((candidate) =>
+          candidate.targetIds?.includes(targetId),
         );
         if (!space || space.lastContentAt) return;
         space.lastContentAt = Date.now();

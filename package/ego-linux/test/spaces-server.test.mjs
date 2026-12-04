@@ -881,7 +881,8 @@ describe("Spaces overview server", () => {
 
     let space;
     try {
-      const running = runScript(`
+      const running = runScript(
+        `
         const task = await taskSpace(${JSON.stringify(name)});
         const page = task.page('p1');
         await page.goto(process.env.FIXTURE_URL, { waitUntil: "load" });
@@ -896,7 +897,13 @@ describe("Spaces overview server", () => {
           shot,
         }));
         await new Promise((resolve) => setTimeout(resolve, 1200));
-      `);
+      `,
+        {
+          // Test the headed policy on the suite's external CDP fixture. Managed
+          // headless browsers intentionally select their automation tab.
+          env: { EGO_LINUX_CDP_URL: shim.wsUrl, EGO_LINUX_HEADLESS: "0" },
+        },
+      );
 
       space = await waitForSpaceOrFailure(name, running);
       const taskId = space.id;

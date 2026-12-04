@@ -161,6 +161,9 @@ export async function connectCdp(
   const shimEvents = new Map();
   let keyWatcher = null;
   let navWatcher = null;
+  const sessionTargets = new Map();
+  const pendingNavigations = new Map();
+  const commandKey = ({ id, sessionId }) => `${sessionId ?? ""}:${id}`;
   let viewportWatcher = null;
   let activeTargetWatcher = null;
   let downloadContextResolver = null;
@@ -185,11 +188,15 @@ export async function connectCdp(
         // text appears. Both paths matter: keystrokes and fill()'s bulk insert.
         keyWatcher?.(message.params || {});
       } else if (message.method === "Page.navigate" && message.params?.url) {
-        // Whether a space ever held a real page can only be seen as it happens:
-        // a tab is about:blank again the moment it navigates away, so polling
-        // its url later cannot tell "never used" from "between pages".
-        if (message.params.url !== "about:blank")
-          navWatcher?.(message.params.url, attachedTargetId);
+        const targetId = message.sessionId
+          ? sessionTargets.get(message.sessionId)
+          : attachedTargetId;
+        if (targetId && message.params.url !== "about:blank") {
+          pendingNavigations.set(commandKey(message), {
+            url: message.params.url,
+            targetId,
+          });
+        }
       } else if (message.method === "Emulation.setDeviceMetricsOverride") {
         // Emulation resizes the page's viewport, never the OS window — so a
         // mobile layout renders as a narrow strip inside a desktop-sized window.
@@ -265,6 +272,40 @@ export async function connectCdp(
       data = JSON.parse(text);
     } catch {
       return;
+    }
+
+    if (
+      data.method === "Target.attachedToTarget" &&
+      data.params?.sessionId &&
+      data.params.targetInfo?.targetId
+    ) {
+      sessionTargets.set(
+        data.params.sessionId,
+        data.params.targetInfo.targetId,
+      );
+    } else if (
+      data.method === "Target.detachedFromTarget" &&
+      data.params?.sessionId
+    ) {
+      sessionTargets.delete(data.params.sessionId);
+    }
+
+    const navigationKey = commandKey(data);
+    const navigation = pendingNavigations.get(navigationKey);
+    if (navigation) {
+      pendingNavigations.delete(navigationKey);
+      if (
+        !data.error &&
+        data.result?.frameId &&
+        !data.result.errorText &&
+        !data.result.isDownload
+      ) {
+        try {
+          navWatcher?.(navigation.url, navigation.targetId);
+        } catch {
+          // A watcher cannot block the response to the harness.
+        }
+      }
     }
 
     if (typeof data.id === "number" && data.id >= INTERNAL_ID_BASE) {

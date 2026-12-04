@@ -45,9 +45,9 @@ class FakeWebSocket {
     }
   }
 
-  respond(id, result = {}) {
+  respond(id, result = {}, sessionId) {
     this.dispatch("message", {
-      data: JSON.stringify({ id, result }),
+      data: JSON.stringify({ id, result, sessionId }),
     });
   }
 
@@ -75,6 +75,45 @@ async function withFakeSocket(run) {
     globalThis.WebSocket = original;
   }
 }
+
+test("only successful document navigation records content in the original tab", async () => {
+  await withFakeSocket(async (cdp, socket) => {
+    const navigations = [];
+    cdp.watchNavigation((url, targetId) => navigations.push([url, targetId]));
+    const send = (id, method, params, sessionId) =>
+      cdp.sendRaw(JSON.stringify({ id, method, params, sessionId }));
+    socket.dispatch("message", {
+      data: JSON.stringify({
+        method: "Target.attachedToTarget",
+        params: { sessionId: "s-first", targetInfo: { targetId: "first" } },
+      }),
+    });
+    socket.dispatch("message", {
+      data: JSON.stringify({
+        method: "Target.attachedToTarget",
+        params: { sessionId: "s-second", targetInfo: { targetId: "second" } },
+      }),
+    });
+    send(1, "Target.attachToTarget", { targetId: "second" });
+    send(2, "Page.navigate", { url: "https://example.test/failed" }, "s-first");
+    send(3, "Page.navigate", { url: "about:blank" }, "s-first");
+    send(4, "Page.navigate", { url: "https://example.test/ok" }, "s-first");
+    send(4, "Page.navigate", { url: "https://example.test/wrong" }, "s-second");
+    send(
+      5,
+      "Page.navigate",
+      { url: "https://example.test/download" },
+      "s-first",
+    );
+    assert.deepEqual(navigations, []);
+    socket.respond(4, { errorText: "net::ERR_ABORTED" }, "s-second");
+    socket.respond(2, { errorText: "net::ERR_ABORTED" }, "s-first");
+    socket.respond(3, { frameId: "empty" }, "s-first");
+    socket.respond(4, { frameId: "loaded" }, "s-first");
+    socket.respond(5, { frameId: "download", isDownload: true }, "s-first");
+    assert.deepEqual(navigations, [["https://example.test/ok", "first"]]);
+  });
+});
 
 test("headed desktop emulation keeps the target on its native viewport", () => {
   const desktop = JSON.stringify({
