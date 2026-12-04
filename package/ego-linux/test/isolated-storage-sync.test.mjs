@@ -205,6 +205,7 @@ test(
       assert.ok(opened);
       const windowFor = (targetId) =>
         shim.cdp.call("Browser.getWindowForTarget", { targetId });
+      const space = await shim.ego.createTaskSpace("background agent");
       const { targetId } = await shim.ego.createTab("about:blank");
       assert.notEqual(targetId, opened.targetId);
       assert.equal(
@@ -212,9 +213,29 @@ test(
         (await windowFor(opened.targetId)).windowId,
       );
 
-      for (const id of [targetId, opened.targetId]) {
-        await shim.cdp.call("Target.closeTarget", { targetId: id });
+      const focusCalls = [];
+      const call = shim.cdp.call.bind(shim.cdp);
+      shim.cdp.call = (method, ...args) => {
+        if (
+          method === "Target.activateTarget" ||
+          method === "Page.bringToFront"
+        ) {
+          focusCalls.push(method);
+        }
+        return call(method, ...args);
+      };
+      try {
+        await shim.ego.presentTaskSpace(space.id, { focus: true });
+        assert.deepEqual(focusCalls, []);
+      } finally {
+        shim.cdp.call = call;
       }
+
+      await shim.ego.closeTaskSpace(space.id);
+      assert.ok(
+        (await pages()).some(({ targetId }) => targetId === opened.targetId),
+      );
+      await shim.cdp.call("Target.closeTarget", { targetId: opened.targetId });
       const deadline = Date.now() + 2000;
       while ((await pages()).length && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 25));

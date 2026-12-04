@@ -1,14 +1,16 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const SANDBOX = await mkdtemp(join(tmpdir(), "ego-anchor-test-"));
+process.env.XDG_DATA_HOME = join(SANDBOX, "data");
 process.env.XDG_STATE_HOME = join(SANDBOX, "state");
 process.env.EGO_LINUX_SPACE_IDLE_MIN = "0";
 
-const { STATE_DIR, TASK_SPACE_FILE } = await import("../src/paths.mjs");
+const { DATA_DIR, STATE_DIR, TASK_SPACE_FILE } =
+  await import("../src/paths.mjs");
 const { createTaskSpacesApi } = await import("../src/task-spaces.mjs");
 
 /** A browser holding one tab for the space, at whatever url the test sets. */
@@ -185,6 +187,36 @@ describe("the space's blank anchor tab is used, not stranded", () => {
     const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
     assert.equal(state.windowAnchorTargetId, undefined);
     assert.deepEqual(state.spaces[0].targetIds, ["agent-target"]);
+  });
+
+  it("does not claim or close a manual window in visible-on-demand mode", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: null,
+      targetIds: [],
+      pendingFirstTab: true,
+    });
+    const cdp = fakeLauncherAnchorCdp("about:blank");
+    const api = createTaskSpacesApi(cdp);
+    await api.rememberWindowAnchor("launcher-anchor");
+    await mkdir(DATA_DIR, { recursive: true });
+    const preference = join(DATA_DIR, "visible-on-demand");
+    await writeFile(preference, "");
+    try {
+      assert.equal(await api.rememberWindowAnchor("other-tab"), false);
+      await api.createTabInSelectedSpace(
+        tabsApi(cdp),
+        "https://example.com/work",
+      );
+      assert.ok(
+        !cdp.calls.some((call) => call.method === "Target.closeTarget"),
+      );
+      const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+      assert.equal(state.windowAnchorTargetId, undefined);
+      assert.deepEqual(state.spaces[0].targetIds, ["agent-target"]);
+    } finally {
+      await rm(preference, { force: true });
+    }
   });
 
   it("keeps a launcher-created tab after the user navigates it", async () => {

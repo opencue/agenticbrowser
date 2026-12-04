@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { agentIdentity } from "./agent-identity.mjs";
 import { replaceFile } from "./atomic-write.mjs";
 import { acquireDirectoryLock } from "./launch-lock.mjs";
+import { visibleOnDemand } from "./low-memory.mjs";
 import { STATE_DIR, TASK_SPACE_FILE } from "./paths.mjs";
 import {
   ensurePrivateStateDir,
@@ -295,6 +296,11 @@ export function createTaskSpacesApi(
   async function closeUnusedWindowAnchor(state) {
     const targetId = state.windowAnchorTargetId;
     if (typeof targetId !== "string" || !targetId) return false;
+    if (visibleOnDemand()) {
+      // An existing launcher anchor now belongs to the manually opened window.
+      delete state.windowAnchorTargetId;
+      return false;
+    }
     if (
       state.spaces.some((space) => (space.targetIds || []).includes(targetId))
     ) {
@@ -1077,7 +1083,9 @@ export function createTaskSpacesApi(
 
     /** Remember only the blank target this launcher invocation created. */
     async rememberWindowAnchor(targetId) {
-      if (typeof targetId !== "string" || !targetId) return false;
+      if (visibleOnDemand() || typeof targetId !== "string" || !targetId) {
+        return false;
+      }
       return withStateLock(async (state) => {
         state.windowAnchorTargetId = targetId;
         await writeState(state);

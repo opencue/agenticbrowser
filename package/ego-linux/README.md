@@ -186,11 +186,13 @@ On Chromium builds that honor explicit `Target.createTarget(newWindow: false)`,
 create an empty `visible-on-demand` file in the Ego data directory
 (`${XDG_DATA_HOME:-$HOME/.local/share}/ego-lite-linux` on Linux) to keep the
 browser windowed without letting agent tab creation start a new window. Open
-Ego from its desktop icon or `ego-browser --open`. Minimize the window rather
+Ego from its desktop icon or `ego-browser --open`; agent presentation requests
+will not raise it. Minimize the window rather
 than closing it to let agents keep testing while you work elsewhere. If the
 last window was closed, or the task requests a separate browser context
 without a window, creating a regular agent tab fails instead of opening a
-window automatically. Removing the file restores the default behavior.
+window automatically. Removing the file restores the default tab behavior for
+new agent connections.
 
 ### The Spaces panel
 

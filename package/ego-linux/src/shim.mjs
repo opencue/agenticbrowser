@@ -214,11 +214,11 @@ export async function createEgoShim({
       return result;
     },
     // Public agent calls are focus-protected by default. A same-turn explicit
-    // user request may opt in with { focus: true }; the human Spaces panel uses
-    // the private capability returned below.
+    // user request may opt in with { focus: true } unless only the human Spaces
+    // panel and desktop launcher can raise windows.
     presentTaskSpace: (id, options) =>
       taskSpaces.presentTaskSpace(id, {
-        allowFocus: options?.focus === true,
+        allowFocus: !manualWindows && options?.focus === true,
       }),
     async showUserAction(action) {
       let enriched = action;
