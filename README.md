@@ -452,7 +452,7 @@ Both roots follow `XDG_DATA_HOME` / `XDG_STATE_HOME` when set.
 | `EGO_LINUX_PROFILE`              | Which profile directory to use.                                                                           |
 | `EGO_LINUX_CDP_URL`              | Attach to an already-running DevTools endpoint instead of launching one.                                  |
 | `EGO_LINUX_BIN_DIR`              | Where `install.sh` links the CLI. Defaults to `~/.local/bin`.                                             |
-| `EGO_LINUX_HEADLESS`             | `1` launches headless by default; `--open` still gives a visible window.                                  |
+| `EGO_LINUX_HEADLESS`             | `1` launches headless by default; on Linux, `touch ~/.local/share/ego-lite-linux/headless` opts in persistently when this variable is unset (use your XDG data directory if customized). The running browser keeps its mode; `--open` still gives a visible window. |
 | `EGO_LINUX_LOW_MEMORY_MB`        | Below this much available memory (default `4096`) a launch is headless and trimmed; `0` turns it off.     |
 | `EGO_LINUX_TASK_SPACE_STORAGE`   | `isolated` or `isolated-sync` for per-space browser contexts (cookies only).                              |
 | `EGO_LINUX_CURSOR`               | `0` hides the agent cursor overlay in screenshots.                                                        |

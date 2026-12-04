@@ -76,6 +76,32 @@ async function withFakeSocket(run) {
   }
 }
 
+test("only successful document navigation records content in the original tab", async () => {
+  await withFakeSocket(async (cdp, socket) => {
+    const navigations = [];
+    cdp.watchNavigation((url, targetId) => navigations.push([url, targetId]));
+    const send = (id, method, params, sessionId) =>
+      cdp.sendRaw(JSON.stringify({ id, method, params, sessionId }));
+    socket.dispatch("message", {
+      data: JSON.stringify({
+        method: "Target.attachedToTarget",
+        params: { sessionId: "s-first", targetInfo: { targetId: "first" } },
+      }),
+    });
+    send(1, "Target.attachToTarget", { targetId: "second" });
+    send(2, "Page.navigate", { url: "https://example.test/failed" }, "s-first");
+    send(3, "Page.navigate", { url: "about:blank" }, "s-first");
+    send(4, "Page.navigate", { url: "https://example.test/ok" }, "s-first");
+    send(5, "Page.navigate", { url: "https://example.test/download" }, "s-first");
+    assert.deepEqual(navigations, []);
+    socket.respond(2, { errorText: "net::ERR_ABORTED" });
+    socket.respond(3, { frameId: "empty" });
+    socket.respond(4, { frameId: "loaded" });
+    socket.respond(5, { frameId: "download", isDownload: true });
+    assert.deepEqual(navigations, [["https://example.test/ok", "first"]]);
+  });
+});
+
 test("headed desktop emulation keeps the target on its native viewport", () => {
   const desktop = JSON.stringify({
     id: 7,

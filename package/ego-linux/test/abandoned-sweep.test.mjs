@@ -92,6 +92,20 @@ async function sweep(api) {
 }
 
 describe("a space swept for never being used says so", () => {
+  it("does not mark the selected blank space used by another tab", async () => {
+    await seed(5 * SECOND);
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    state.selectedId = 44;
+    delete state.spaces[1].lastContentAt;
+    await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
+    const api = createTaskSpacesApi(fakeCdp());
+
+    await api.noteContent("t-work");
+    const recorded = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.equal(recorded.spaces[0].lastContentAt, undefined);
+    assert.ok(recorded.spaces[1].lastContentAt);
+  });
+
   it("closes it and records why", async () => {
     delete process.env.EGO_LINUX_SPACE_ABANDONED_SEC;
     await seed(5 * 60 * SECOND);
@@ -153,6 +167,17 @@ describe("a space swept for never being used says so", () => {
       "a space that has just opened has not given up yet",
     );
     assert.deepEqual(state.closedSpaces, []);
+  });
+
+  it("does not close a blank space handed to the user", async () => {
+    delete process.env.EGO_LINUX_SPACE_ABANDONED_SEC;
+    await seed(5 * 60 * SECOND);
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    state.spaces[0].ownership = "user";
+    await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
+    const closed = [];
+    await sweep(createTaskSpacesApi(fakeCdp(closed)));
+    assert.deepEqual(closed, []);
   });
 
   it("takes the grace period from the environment", async () => {

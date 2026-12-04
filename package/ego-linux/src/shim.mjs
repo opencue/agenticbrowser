@@ -46,20 +46,25 @@ export async function createEgoShim({
   defaultSpaceTab = false,
 } = {}) {
   const startupFocus = headless ? null : await captureDesktopFocus();
-  const { wsUrl, port, pid, launched } = await ensureBrowser({
-    headless,
-    lowMemory,
-  });
+  const {
+    wsUrl,
+    port,
+    pid,
+    launched,
+    headless: runningHeadless = headless,
+  } = await ensureBrowser({ headless, lowMemory });
   const desktopFocus = createDesktopFocusGuard({
     browserPid: pid,
-    getActiveWindow: headless ? async () => null : () => captureDesktopFocus(),
+    getActiveWindow: runningHeadless
+      ? async () => null
+      : () => captureDesktopFocus(),
     restoreFocus: (focus, thief) => restoreDesktopFocus(focus, { thief }),
   });
   if (launched) {
     await desktopFocus.restoreAfter("launch-browser", startupFocus);
   }
   const cdp = await connectCdp(wsUrl, {
-    nativeDesktopViewport: !headless,
+    nativeDesktopViewport: !runningHeadless,
   });
 
   // Agent selection is private to this CDP connection. A person may be working
@@ -73,13 +78,13 @@ export async function createEgoShim({
   // (Input.dispatchMouseEvent hangs until the caller's timeout). Agent tabs are
   // foreground there.
   function shouldAutoFocusAgentTab() {
-    return !agentTabsStayInBackground({ headless });
+    return !agentTabsStayInBackground({ headless: runningHeadless });
   }
 
   // browser.switchTab() is implemented by the harness with
   // Target.activateTarget. Acknowledge that as a logical per-agent selection;
   // real foreground activation is reserved for presentSpace().
-  cdp.setBackgroundAgentTabs(agentTabsStayInBackground({ headless }));
+  cdp.setBackgroundAgentTabs(!shouldAutoFocusAgentTab());
 
   const taskSpaces = createTaskSpacesApi(cdp, {
     shouldAutoFocus: shouldAutoFocusAgentTab,
@@ -127,8 +132,6 @@ export async function createEgoShim({
   // event at all, so without this a whole form fills itself with no explanation.
   cdp.watchKeys(() => cursor.typed());
 
-  // A space that has ever loaded a real page is never "opened and never used",
-  // however blank its tab looks between navigations.
   // Top-level window resizing can raise Chrome on Linux, so ordinary background
   // automation never follows emulated viewport sizes. Keep the old cosmetic
   // behavior available only as an explicit desktop preference.
@@ -139,14 +142,10 @@ export async function createEgoShim({
     void windowFit.follow(metrics, cdp.attachedHint()).catch(() => {});
   });
 
-  cdp.watchNavigation(() => {
-    // New task spaces are targetless until their first navigation. Navigation
-    // and subsequent observation/input stay bound to the attached background
-    // target; there is no reason to replace the tab a person is using.
-    void taskSpaces.noteContent().catch(() => {});
+  cdp.watchNavigation((_url, targetId) => {
+    void taskSpaces.noteContent(targetId).catch(() => {});
     // A navigation destroys the overlay with the document it lives in. This is
-    // the earliest point the shim hears about one, and arming here is what lets
-    // the cursor come back on the load that follows.
+    // a good time to arm the cursor again.
     void cursor.watchPage().catch(() => {});
   });
 

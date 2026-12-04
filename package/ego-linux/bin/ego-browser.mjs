@@ -23,6 +23,7 @@ import { acquireLaunchLock } from "../src/launch-lock.mjs";
 import { availableMemoryMb, isLowMemory } from "../src/low-memory.mjs";
 import {
   CHROME_CONFIG_CANDIDATES,
+  DATA_DIR,
   PROFILE_DIR,
   SPACES_STATE_FILE,
   TASK_SPACE_FILE,
@@ -110,8 +111,10 @@ Port commands:
   --headless                run the backing browser headless (first launch only)
                             EGO_LINUX_HEADLESS=1 makes that the default, so the
                             agent window never opens over your work; --open
-                            still gives you a visible one when you want it
-                            With EGO_LINUX_HEADLESS unset, a launch with less
+                            still gives you a visible one when you want it.
+                            With the environment variable unset, a headless
+                            marker file in the Ego data directory opts in too.
+                            Without an explicit preference, a launch with less
                             than EGO_LINUX_LOW_MEMORY_MB (default 4096, 0 = off)
                             of available memory is headless and trimmed
 `;
@@ -772,18 +775,21 @@ async function main() {
   // so a visible browser always shows a window — headless is the only way to be
   // driven without one. --headless still works per run, and --open still trades
   // a headless browser for a visible one on demand.
-  const envHeadless = !["", "0", "false", "no"].includes(
-    (process.env.EGO_LINUX_HEADLESS ?? "").toLowerCase(),
+  const headlessPreference =
+    process.env.EGO_LINUX_HEADLESS ??
+    (existsSync(join(DATA_DIR, "headless")) ? "1" : undefined);
+  const preferredHeadless = !["", "0", "false", "no"].includes(
+    (headlessPreference ?? "").toLowerCase(),
   );
   // Short on memory, a visible window is the first thing to give up: the browser
   // starts headless and trimmed instead of being killed mid-task. An explicit
   // EGO_LINUX_HEADLESS (either way) is the owner's answer and is left alone.
   // A browser that is already running keeps the mode it was started in.
   const lowMemory =
-    process.env.EGO_LINUX_HEADLESS === undefined &&
+    headlessPreference === undefined &&
     isLowMemory(await availableMemoryMb()) &&
     !(await browserStatus()).running;
-  const headless = argv.includes("--headless") || envHeadless || lowMemory;
+  const headless = argv.includes("--headless") || preferredHeadless || lowMemory;
   if (lowMemory) {
     process.stderr.write(
       "ego-browser: low on memory, starting the browser headless; " +
