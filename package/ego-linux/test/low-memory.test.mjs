@@ -1,12 +1,31 @@
 import { it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   DEFAULT_LOW_MEMORY_MB,
   LOW_MEMORY_FLAGS,
   availableMemoryMb,
   isLowMemory,
+  readHeadlessPreference,
 } from "../src/low-memory.mjs";
+
+it("uses the saved headless preference unless the environment overrides it", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ego-headless-preference-"));
+  try {
+    assert.equal(readHeadlessPreference({ env: {}, dataDir }), undefined);
+    await writeFile(join(dataDir, "headless"), "");
+    assert.equal(readHeadlessPreference({ env: {}, dataDir }), true);
+    assert.equal(
+      readHeadlessPreference({ env: { EGO_LINUX_HEADLESS: "0" }, dataDir }),
+      false,
+    );
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
 
 it("treats less available memory than the default threshold as low", () => {
   assert.equal(isLowMemory(DEFAULT_LOW_MEMORY_MB - 1, {}), true);

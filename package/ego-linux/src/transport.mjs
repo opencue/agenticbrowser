@@ -163,6 +163,7 @@ export async function connectCdp(
   let navWatcher = null;
   const sessionTargets = new Map();
   const pendingNavigations = new Map();
+  const commandKey = ({ id, sessionId }) => `${sessionId ?? ""}:${id}`;
   let viewportWatcher = null;
   let activeTargetWatcher = null;
   let downloadContextResolver = null;
@@ -191,7 +192,7 @@ export async function connectCdp(
           ? sessionTargets.get(message.sessionId)
           : attachedTargetId;
         if (targetId && message.params.url !== "about:blank") {
-          pendingNavigations.set(message.id, {
+          pendingNavigations.set(commandKey(message), {
             url: message.params.url,
             targetId,
           });
@@ -289,9 +290,10 @@ export async function connectCdp(
       sessionTargets.delete(data.params.sessionId);
     }
 
-    const navigation = pendingNavigations.get(data.id);
+    const navigationKey = commandKey(data);
+    const navigation = pendingNavigations.get(navigationKey);
     if (navigation) {
-      pendingNavigations.delete(data.id);
+      pendingNavigations.delete(navigationKey);
       if (
         !data.error &&
         data.result?.frameId &&

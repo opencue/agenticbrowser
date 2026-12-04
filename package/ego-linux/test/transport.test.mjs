@@ -45,9 +45,9 @@ class FakeWebSocket {
     }
   }
 
-  respond(id, result = {}) {
+  respond(id, result = {}, sessionId) {
     this.dispatch("message", {
-      data: JSON.stringify({ id, result }),
+      data: JSON.stringify({ id, result, sessionId }),
     });
   }
 
@@ -88,10 +88,17 @@ test("only successful document navigation records content in the original tab", 
         params: { sessionId: "s-first", targetInfo: { targetId: "first" } },
       }),
     });
+    socket.dispatch("message", {
+      data: JSON.stringify({
+        method: "Target.attachedToTarget",
+        params: { sessionId: "s-second", targetInfo: { targetId: "second" } },
+      }),
+    });
     send(1, "Target.attachToTarget", { targetId: "second" });
     send(2, "Page.navigate", { url: "https://example.test/failed" }, "s-first");
     send(3, "Page.navigate", { url: "about:blank" }, "s-first");
     send(4, "Page.navigate", { url: "https://example.test/ok" }, "s-first");
+    send(4, "Page.navigate", { url: "https://example.test/wrong" }, "s-second");
     send(
       5,
       "Page.navigate",
@@ -99,10 +106,11 @@ test("only successful document navigation records content in the original tab", 
       "s-first",
     );
     assert.deepEqual(navigations, []);
-    socket.respond(2, { errorText: "net::ERR_ABORTED" });
-    socket.respond(3, { frameId: "empty" });
-    socket.respond(4, { frameId: "loaded" });
-    socket.respond(5, { frameId: "download", isDownload: true });
+    socket.respond(4, { errorText: "net::ERR_ABORTED" }, "s-second");
+    socket.respond(2, { errorText: "net::ERR_ABORTED" }, "s-first");
+    socket.respond(3, { frameId: "empty" }, "s-first");
+    socket.respond(4, { frameId: "loaded" }, "s-first");
+    socket.respond(5, { frameId: "download", isDownload: true }, "s-first");
     assert.deepEqual(navigations, [["https://example.test/ok", "first"]]);
   });
 });

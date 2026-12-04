@@ -20,10 +20,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { agentIdentity } from "../src/agent-identity.mjs";
 import { cleanupExpiredArtifacts } from "../src/artifact-retention.mjs";
 import { acquireLaunchLock } from "../src/launch-lock.mjs";
-import { availableMemoryMb, isLowMemory } from "../src/low-memory.mjs";
+import {
+  availableMemoryMb,
+  isLowMemory,
+  readHeadlessPreference,
+} from "../src/low-memory.mjs";
 import {
   CHROME_CONFIG_CANDIDATES,
-  DATA_DIR,
   PROFILE_DIR,
   SPACES_STATE_FILE,
   TASK_SPACE_FILE,
@@ -775,12 +778,7 @@ async function main() {
   // so a visible browser always shows a window — headless is the only way to be
   // driven without one. --headless still works per run, and --open still trades
   // a headless browser for a visible one on demand.
-  const headlessPreference =
-    process.env.EGO_LINUX_HEADLESS ??
-    (existsSync(join(DATA_DIR, "headless")) ? "1" : undefined);
-  const preferredHeadless = !["", "0", "false", "no"].includes(
-    (headlessPreference ?? "").toLowerCase(),
-  );
+  const headlessPreference = readHeadlessPreference();
   // Short on memory, a visible window is the first thing to give up: the browser
   // starts headless and trimmed instead of being killed mid-task. An explicit
   // EGO_LINUX_HEADLESS (either way) is the owner's answer and is left alone.
@@ -790,7 +788,7 @@ async function main() {
     isLowMemory(await availableMemoryMb()) &&
     !(await browserStatus()).running;
   const headless =
-    argv.includes("--headless") || preferredHeadless || lowMemory;
+    argv.includes("--headless") || headlessPreference === true || lowMemory;
   if (lowMemory) {
     process.stderr.write(
       "ego-browser: low on memory, starting the browser headless; " +
