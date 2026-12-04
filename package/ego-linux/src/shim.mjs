@@ -6,6 +6,7 @@ import {
 } from "./platform.mjs";
 import { connectCdp } from "./transport.mjs";
 import { createDesktopFocusGuard } from "./focus-guard.mjs";
+import { visibleOnDemand } from "./low-memory.mjs";
 import { createTabsApi } from "./tabs.mjs";
 import { createSnapshotApi } from "./snapshot.mjs";
 import { createTaskSpacesApi } from "./task-spaces.mjs";
@@ -63,8 +64,10 @@ export async function createEgoShim({
   if (launched) {
     await desktopFocus.restoreAfter("launch-browser", startupFocus);
   }
+  const manualWindows = !runningHeadless && visibleOnDemand();
   const cdp = await connectCdp(wsUrl, {
     nativeDesktopViewport: !runningHeadless,
+    visibleOnDemand: manualWindows,
   });
 
   // Agent selection is private to this CDP connection. A person may be working
@@ -136,7 +139,7 @@ export async function createEgoShim({
   // automation never follows emulated viewport sizes. Keep the old cosmetic
   // behavior available only as an explicit desktop preference.
   const windowFit = createWindowFit(cdp, {
-    enabled: process.env.EGO_LINUX_FOLLOW_VIEWPORT === "1",
+    enabled: !manualWindows && process.env.EGO_LINUX_FOLLOW_VIEWPORT === "1",
   });
   cdp.watchViewport((metrics) => {
     void windowFit.follow(metrics, cdp.attachedHint()).catch(() => {});

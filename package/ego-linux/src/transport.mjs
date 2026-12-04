@@ -143,7 +143,7 @@ function abortError() {
 
 export async function connectCdp(
   wsUrl,
-  { nativeDesktopViewport = false } = {},
+  { nativeDesktopViewport = false, visibleOnDemand = false } = {},
 ) {
   const socket = new WebSocket(wsUrl);
   socket.binaryType = "arraybuffer";
@@ -362,6 +362,17 @@ export async function connectCdp(
     );
   });
 
+  function backgroundTargetParams(params = {}) {
+    const background = { ...params, background: true, focus: false };
+    if (!visibleOnDemand) return background;
+    // Omission lets Chrome map a window when there is no tab strip left.
+    // Explicit false asks it to reuse one or fail, without a racy pre-check.
+    for (const key of ["left", "top", "width", "height", "windowState"]) {
+      delete background[key];
+    }
+    return { ...background, newWindow: false };
+  }
+
   /**
    * Point the harness's download setup at the space the agent is working in.
    *
@@ -433,12 +444,13 @@ export async function connectCdp(
       if (message.method === "Target.createTarget") {
         return JSON.stringify({
           ...message,
-          params: { ...message.params, background: true, focus: false },
+          params: backgroundTargetParams(message.params),
         });
       }
       if (
         message.method !== "Target.activateTarget" &&
-        message.method !== "Page.bringToFront"
+        message.method !== "Page.bringToFront" &&
+        !(visibleOnDemand && message.method === "Browser.setWindowBounds")
       ) {
         return payload;
       }
@@ -574,6 +586,14 @@ export async function connectCdp(
      */
     async call(method, params = {}, sessionId = undefined, options = {}) {
       assertOpen();
+      if (
+        method === "Target.createTarget" &&
+        visibleOnDemand &&
+        params.background === true &&
+        params.focus === false
+      ) {
+        params = backgroundTargetParams(params);
+      }
       if (method === "Target.activateTarget" && params.targetId) {
         activeTargetId = params.targetId;
       }

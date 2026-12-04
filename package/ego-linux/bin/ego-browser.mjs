@@ -257,6 +257,19 @@ async function trackedTaskTargets() {
   }
 }
 
+async function restoreMinimizedWindow(cdp, targetId) {
+  const { windowId } = await cdp.call("Browser.getWindowForTarget", {
+    targetId,
+  });
+  const { bounds } = await cdp.call("Browser.getWindowBounds", { windowId });
+  if (bounds?.windowState === "minimized") {
+    await cdp.call("Browser.setWindowBounds", {
+      windowId,
+      bounds: { windowState: "normal" },
+    });
+  }
+}
+
 /** Open or raise the one Spaces tab in the shared agent browser window. */
 async function openPanelTab(url, shim, { recreate = false } = {}) {
   async function targets() {
@@ -284,18 +297,7 @@ async function openPanelTab(url, shim, { recreate = false } = {}) {
   const targetId = target.targetId;
   await shim.cdp.call("Target.activateTarget", { targetId }).catch(() => {});
   try {
-    const { windowId } = await shim.cdp.call("Browser.getWindowForTarget", {
-      targetId,
-    });
-    const { bounds } = await shim.cdp.call("Browser.getWindowBounds", {
-      windowId,
-    });
-    if (bounds?.windowState === "minimized") {
-      await shim.cdp.call("Browser.setWindowBounds", {
-        windowId,
-        bounds: { windowState: "normal" },
-      });
-    }
+    await restoreMinimizedWindow(shim.cdp, targetId);
   } catch {
     // Raising is best-effort on compositors that reject window bounds changes.
   }
@@ -614,7 +616,9 @@ async function openPages(urls) {
     // A browser with no page target shows no window; give it one.
     targetId ??= tabs.find((tab) => tab.active)?.targetId ?? tabs[0]?.targetId;
     if (!targetId) {
-      ({ targetId } = await shim.ego.createTab("about:blank"));
+      ({ targetId } = await shim.cdp.call("Target.createTarget", {
+        url: "about:blank",
+      }));
       // This exact creator-stamped blank may be removed after the first real
       // agent tab appears. The browser process stays alive; only its idle
       // window disappears, and a future target maps it again automatically.
@@ -625,6 +629,7 @@ async function openPages(urls) {
     // Clicking a launcher icon has to raise it, not quietly confirm it is
     // running, which looks identical to nothing happening.
     await shim.cdp.call("Target.activateTarget", { targetId }).catch(() => {});
+    await restoreMinimizedWindow(shim.cdp, targetId).catch(() => {});
     const { sessionId } = await shim.cdp.call("Target.attachToTarget", {
       targetId,
       flatten: true,

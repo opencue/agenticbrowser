@@ -30,6 +30,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DATA_DIR } from "./paths.mjs";
 
+export function visibleOnDemand(dataDir = DATA_DIR) {
+  return existsSync(join(dataDir, "visible-on-demand"));
+}
+
 /** Unset means the launcher can choose the mode based on available memory. */
 export function readHeadlessPreference({
   env = process.env,
@@ -38,6 +42,7 @@ export function readHeadlessPreference({
   const value = env.EGO_LINUX_HEADLESS;
   if (value !== undefined)
     return !["", "0", "false", "no"].includes(value.toLowerCase());
+  if (visibleOnDemand(dataDir)) return false;
   if (existsSync(join(dataDir, "headless"))) return true;
   return undefined;
 }
