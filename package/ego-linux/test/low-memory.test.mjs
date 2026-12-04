@@ -22,6 +22,12 @@ it("uses the saved headless preference unless the environment overrides it", asy
       readHeadlessPreference({ env: { EGO_LINUX_HEADLESS: "0" }, dataDir }),
       false,
     );
+    await writeFile(join(dataDir, "visible-on-demand"), "");
+    assert.equal(readHeadlessPreference({ env: {}, dataDir }), false);
+    assert.equal(
+      readHeadlessPreference({ env: { EGO_LINUX_HEADLESS: "1" }, dataDir }),
+      true,
+    );
   } finally {
     await rm(dataDir, { recursive: true, force: true });
   }

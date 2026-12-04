@@ -63,18 +63,83 @@ class FakeWebSocket {
   }
 }
 
-async function withFakeSocket(run) {
+async function withFakeSocket(run, options) {
   const original = globalThis.WebSocket;
   FakeWebSocket.instances = [];
   globalThis.WebSocket = FakeWebSocket;
   try {
-    const cdp = await connectCdp("ws://127.0.0.1/devtools/browser/fake");
+    const cdp = await connectCdp(
+      "ws://127.0.0.1/devtools/browser/fake",
+      options,
+    );
     await run(cdp, FakeWebSocket.instances[0]);
     cdp.close();
   } finally {
     globalThis.WebSocket = original;
   }
 }
+
+test("visible-on-demand agents cannot open or restore a browser window", async () => {
+  await withFakeSocket(
+    async (cdp, socket) => {
+      cdp.setBackgroundAgentTabs(true);
+      const responses = [];
+      cdp.bind({
+        onCDPMessage: (payload) => responses.push(JSON.parse(payload)),
+      });
+      cdp.sendRaw(
+        JSON.stringify({
+          id: 1,
+          method: "Target.createTarget",
+          params: {
+            url: "about:blank",
+            newWindow: true,
+            windowState: "normal",
+          },
+        }),
+      );
+      cdp.sendRaw(
+        JSON.stringify({
+          id: 2,
+          method: "Browser.setWindowBounds",
+          params: { windowId: 7, bounds: { windowState: "normal" } },
+        }),
+      );
+      socket.onSend = ({ id }) =>
+        queueMicrotask(() => socket.respond(id, { targetId: "tab" }));
+      const request = { url: "about:blank", background: true, focus: false };
+      await cdp.call("Target.createTarget", request);
+      await cdp.call("Target.createTarget", { url: "about:blank" });
+
+      const existingWindow = [
+        "Target.createTarget",
+        { ...request, newWindow: false },
+      ];
+      assert.deepEqual(
+        socket.sent.map(({ method, params }) => [method, params]),
+        [
+          existingWindow, // raw protocol exposed to the harness
+          existingWindow, // shim-internal agent tab path
+          ["Target.createTarget", { url: "about:blank" }], // explicit manual open
+        ],
+      );
+      socket.dispatch("message", {
+        data: JSON.stringify({
+          id: 1,
+          error: {
+            code: -32000,
+            message: "Failed to open new tab - no browser is open",
+          },
+        }),
+      });
+      assert.match(
+        responses.find((response) => response.id === 1).error.message,
+        /ego-browser --open/,
+      );
+    },
+    { visibleOnDemand: true },
+  );
+});
 
 test("only successful document navigation records content in the original tab", async () => {
   await withFakeSocket(async (cdp, socket) => {

@@ -143,7 +143,7 @@ function abortError() {
 
 export async function connectCdp(
   wsUrl,
-  { nativeDesktopViewport = false } = {},
+  { nativeDesktopViewport = false, visibleOnDemand = false } = {},
 ) {
   const socket = new WebSocket(wsUrl);
   socket.binaryType = "arraybuffer";
@@ -274,6 +274,13 @@ export async function connectCdp(
       return;
     }
 
+    const needsManualOpen =
+      visibleOnDemand && /no browser is open/i.test(data.error?.message);
+    if (needsManualOpen) {
+      data.error.message +=
+        ". Open a window for this profile (for the shared profile, run ego-browser --open), then retry.";
+    }
+
     if (
       data.method === "Target.attachedToTarget" &&
       data.params?.sessionId &&
@@ -343,7 +350,7 @@ export async function connectCdp(
       return;
     }
 
-    runtime?.onCDPMessage?.(text);
+    runtime?.onCDPMessage?.(needsManualOpen ? JSON.stringify(data) : text);
   });
 
   socket.addEventListener("close", () => {
@@ -361,6 +368,17 @@ export async function connectCdp(
       "EGO_CDP_CHANNEL_UNAVAILABLE",
     );
   });
+
+  function backgroundTargetParams(params = {}) {
+    const background = { ...params, background: true, focus: false };
+    if (!visibleOnDemand) return background;
+    // Omission lets Chrome map a window when there is no tab strip left.
+    // Explicit false asks it to reuse one or fail, without a racy pre-check.
+    for (const key of ["left", "top", "width", "height", "windowState"]) {
+      delete background[key];
+    }
+    return { ...background, newWindow: false };
+  }
 
   /**
    * Point the harness's download setup at the space the agent is working in.
@@ -433,12 +451,13 @@ export async function connectCdp(
       if (message.method === "Target.createTarget") {
         return JSON.stringify({
           ...message,
-          params: { ...message.params, background: true, focus: false },
+          params: backgroundTargetParams(message.params),
         });
       }
       if (
         message.method !== "Target.activateTarget" &&
-        message.method !== "Page.bringToFront"
+        message.method !== "Page.bringToFront" &&
+        !(visibleOnDemand && message.method === "Browser.setWindowBounds")
       ) {
         return payload;
       }
@@ -574,6 +593,15 @@ export async function connectCdp(
      */
     async call(method, params = {}, sessionId = undefined, options = {}) {
       assertOpen();
+      const needsOpenWindow =
+        method === "Target.createTarget" &&
+        visibleOnDemand &&
+        params.background === true &&
+        params.focus === false &&
+        !params.hidden;
+      if (needsOpenWindow) {
+        params = backgroundTargetParams(params);
+      }
       if (method === "Target.activateTarget" && params.targetId) {
         activeTargetId = params.targetId;
       }
