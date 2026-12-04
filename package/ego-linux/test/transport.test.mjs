@@ -83,28 +83,42 @@ test("visible-on-demand agents cannot open or restore a browser window", async (
   await withFakeSocket(
     async (cdp, socket) => {
       cdp.setBackgroundAgentTabs(true);
-      cdp.sendRaw(JSON.stringify({
-        id: 1,
-        method: "Target.createTarget",
-        params: { url: "about:blank", newWindow: true, windowState: "normal" },
-      }));
-      cdp.sendRaw(JSON.stringify({
-        id: 2,
-        method: "Browser.setWindowBounds",
-        params: { windowId: 7, bounds: { windowState: "normal" } },
-      }));
+      cdp.sendRaw(
+        JSON.stringify({
+          id: 1,
+          method: "Target.createTarget",
+          params: {
+            url: "about:blank",
+            newWindow: true,
+            windowState: "normal",
+          },
+        }),
+      );
+      cdp.sendRaw(
+        JSON.stringify({
+          id: 2,
+          method: "Browser.setWindowBounds",
+          params: { windowId: 7, bounds: { windowState: "normal" } },
+        }),
+      );
       socket.onSend = ({ id }) =>
         queueMicrotask(() => socket.respond(id, { targetId: "tab" }));
       const request = { url: "about:blank", background: true, focus: false };
       await cdp.call("Target.createTarget", request);
       await cdp.call("Target.createTarget", { url: "about:blank" });
 
-      const existingWindow = ["Target.createTarget", { ...request, newWindow: false }];
-      assert.deepEqual(socket.sent.map(({ method, params }) => [method, params]), [
-        existingWindow, // raw protocol exposed to the harness
-        existingWindow, // shim-internal agent tab path
-        ["Target.createTarget", { url: "about:blank" }], // explicit manual open
-      ]);
+      const existingWindow = [
+        "Target.createTarget",
+        { ...request, newWindow: false },
+      ];
+      assert.deepEqual(
+        socket.sent.map(({ method, params }) => [method, params]),
+        [
+          existingWindow, // raw protocol exposed to the harness
+          existingWindow, // shim-internal agent tab path
+          ["Target.createTarget", { url: "about:blank" }], // explicit manual open
+        ],
+      );
     },
     { visibleOnDemand: true },
   );

@@ -1,16 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const SANDBOX = await mkdtemp(join(tmpdir(), "ego-storage-sync-test-"));
 process.env.XDG_STATE_HOME = join(SANDBOX, "state");
+process.env.XDG_DATA_HOME = join(SANDBOX, "data");
 process.env.EGO_LINUX_PROFILE = join(SANDBOX, "profile");
 
 const { createEgoShim } = await import("../src/shim.mjs");
 const { stopBrowser } = await import("../src/chrome.mjs");
+const { DATA_DIR } = await import("../src/paths.mjs");
 
 function serveFixture() {
   const server = createServer((_request, response) => {
@@ -166,3 +171,48 @@ test(`isolated-sync exposes the localStorage seed to the site's first script (${
     }).catch(() => {});
   }
 });
+
+test(
+  "visible-on-demand requires manual Open and then reuses that window",
+  {
+    skip: !headed,
+  },
+  async () => {
+    await mkdir(DATA_DIR, { recursive: true });
+    await writeFile(join(DATA_DIR, "visible-on-demand"), "");
+    const shim = await createEgoShim({ headless: false });
+    try {
+      const pages = async () =>
+        (await shim.cdp.call("Target.getTargets")).targetInfos.filter(
+          (target) => target.type === "page",
+        );
+      assert.deepEqual(await pages(), []);
+      await assert.rejects(
+        shim.ego.createTab("about:blank"),
+        /ego-browser --open/,
+      );
+      assert.deepEqual(await pages(), []);
+
+      const cli = fileURLToPath(
+        new URL("../bin/ego-browser.mjs", import.meta.url),
+      );
+      await promisify(execFile)(process.execPath, [cli, "--open"], {
+        timeout: 10000,
+      });
+      const [opened] = await pages();
+      assert.ok(opened);
+      const windowFor = (targetId) =>
+        shim.cdp.call("Browser.getWindowForTarget", { targetId });
+      const { targetId } = await shim.ego.createTab("about:blank");
+      assert.notEqual(targetId, opened.targetId);
+      assert.equal(
+        (await windowFor(targetId)).windowId,
+        (await windowFor(opened.targetId)).windowId,
+      );
+    } finally {
+      shim.close();
+      await stopBrowser();
+      await rm(SANDBOX, { recursive: true, force: true, maxRetries: 5 });
+    }
+  },
+);
