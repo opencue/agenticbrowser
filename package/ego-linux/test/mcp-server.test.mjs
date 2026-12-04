@@ -20,6 +20,9 @@ const RUNNER = fileURLToPath(
 const MCP_BIN = fileURLToPath(
   new URL("../bin/ego-browser-mcp.mjs", import.meta.url),
 );
+const ORCA_FIXTURE = fileURLToPath(
+  new URL("fixture/orca-cli.mjs", import.meta.url),
+);
 
 function runnerOptions(overrides = {}) {
   return {
@@ -130,6 +133,7 @@ test("modern MCP calls use the server factory and structured result", async (t) 
   const handler = createMcpHandler(
     () =>
       createEgoBrowserMcpServer({
+        orcaCommand: "",
         search: async (args, signal) => {
           searches.push({ args, signal });
           if (args.query === "unavailable")
@@ -213,6 +217,95 @@ test("modern MCP calls use the server factory and structured result", async (t) 
   assert.ok(calls[0].signal instanceof AbortSignal);
 });
 
+test("Orca uses one MCP connection and targets a named worktree and page", async (t) => {
+  let commandCalls = 0;
+  const handler = createMcpHandler(
+    () =>
+      createEgoBrowserMcpServer({
+        orcaCommand: process.execPath,
+        orcaRunner(input, options) {
+          commandCalls++;
+          return runEgoBrowserScript(input, {
+            ...options,
+            args: [ORCA_FIXTURE, ...options.args],
+          });
+        },
+      }),
+    { legacy: "reject" },
+  );
+  const client = new Client(
+    { name: "orca-mcp-test", version: "1.0.0" },
+    { versionNegotiation: { mode: "auto" } },
+  );
+  t.after(async () => {
+    await client.close();
+    await handler.close();
+  });
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL("http://ego.test/mcp"), {
+      fetch: (url, init) => handler.fetch(new Request(url, init)),
+    }),
+  );
+  const tools = await client.listTools();
+  assert.deepEqual(
+    tools.tools.map((tool) => tool.name),
+    [
+      "ego_browser_run",
+      "ego_browser_search",
+      "ego_browser_orca_tabs",
+      "ego_browser_orca_snapshot",
+      "ego_browser_orca_click",
+      "ego_browser_orca_fill",
+    ],
+  );
+  const call = (name, args) =>
+    client.callTool({ name: `ego_browser_orca_${name}`, arguments: args });
+  const worktree = "path:/demo project";
+  const tabs = await call("tabs", { worktree });
+  const page = tabs.structuredContent.tabs.find((tab) => !tab.active);
+  const target = { worktree, pageId: page.browserPageId };
+  const snapshot = await call("snapshot", target);
+  assert.match(snapshot.structuredContent.snapshot, /ref=e1/);
+  const args = {
+    ...target,
+    ref: "@e1",
+    expectedUrl: snapshot.structuredContent.url,
+  };
+  assert.deepEqual((await call("click", args)).structuredContent, {
+    clicked: "@e1",
+  });
+  assert.deepEqual(
+    (await call("fill", { ...args, value: "literal --page=x & $HOME;\n" }))
+      .structuredContent,
+    { filled: "@e1" },
+  );
+
+  const mismatch = await call("click", {
+    ...args,
+    expectedUrl: "https://example.test/other",
+  });
+  assert.equal(mismatch.isError, true);
+  assert.match(mismatch.content[0].text, /URL changed; action not performed/);
+  const wrongPage = await call("snapshot", { ...target, pageId: "wrong-page" });
+  assert.equal(wrongPage.isError, true);
+  assert.match(wrongPage.content[0].text, /different page/);
+
+  assert.equal(
+    (await call("click", { ...args, pageId: undefined })).isError,
+    true,
+  );
+  assert.equal(
+    (await call("click", { ...args, expectedUrl: undefined })).isError,
+    true,
+  );
+  assert.equal(
+    (await call("click", { ...args, worktree: "active" })).isError,
+    true,
+  );
+  assert.equal((await call("click", { ...args, ref: "body" })).isError, true);
+  assert.equal(commandCalls, 6);
+});
+
 test("the shipped stdio entry negotiates the modern protocol and lists tools", async (t) => {
   const client = new Client(
     { name: "ego-browser-stdio-test", version: "1.0.0" },
@@ -221,6 +314,7 @@ test("the shipped stdio entry negotiates the modern protocol and lists tools", a
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [MCP_BIN],
+    env: { EGO_ORCA_CLI: process.execPath },
     stderr: "pipe",
   });
 
@@ -233,6 +327,13 @@ test("the shipped stdio entry negotiates the modern protocol and lists tools", a
   const tools = await client.listTools();
   assert.deepEqual(
     tools.tools.map((tool) => tool.name),
-    ["ego_browser_run", "ego_browser_search"],
+    [
+      "ego_browser_run",
+      "ego_browser_search",
+      "ego_browser_orca_tabs",
+      "ego_browser_orca_snapshot",
+      "ego_browser_orca_click",
+      "ego_browser_orca_fill",
+    ],
   );
 });

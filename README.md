@@ -141,12 +141,7 @@ browser rather than replacing it, and its reusable site skills ship today in
 | Repository | Status | What it adds |
 | ---------- | ------ | ------------ |
 | [Sharp Search](https://github.com/Belluxx/sharp-search) | Available (optional) | Web search via `ego_browser_search` on the same MCP server as browser automation, with Docker running the search backend on demand. See [MCP setup](#mcp-host-integration). |
-| [Orca](https://github.com/stablyai/orca) | Proposed, not integrated | An optional connection to Orca's built-in browser through its [CLI](https://orca.dev/docs/cli/reference#built-in-browser), scoped to a specific worktree and tab. |
-
-For Orca, the first useful workflow would be to snapshot an explicitly selected
-tab, click or fill using a reference from that snapshot, and verify the outcome
-with a fresh snapshot. Mutating actions should check the expected URL and never
-fall back to whichever tab is active.
+| [Orca](https://github.com/stablyai/orca) | Available (optional) | Snapshot, click, and fill on a specific worktree and tab in Orca's built-in browser, through the same MCP server. See [Orca setup](#orca-browser). |
 
 ---
 
@@ -345,6 +340,27 @@ tag. No second MCP entry is needed. Call `ego_browser_search` with
 `ego_browser_run`. The search tool starts a short-lived container on demand,
 without pulling images or mounting your browser data. Browser scripts still
 work when Docker is unavailable.
+
+### Orca browser
+
+Start Orca and register its [CLI](https://orca.dev/docs/cli/overview).
+Set `EGO_ORCA_CLI` in the same `ego-browser` MCP server's environment to the
+absolute path to the Stably Orca CLI executable (on Windows, use the bundled
+`resources/bin/orca.exe`, not a `.cmd` shim). Restart the MCP server to expose
+the Orca tools. Use an Orca release that supports `--page` and `--expect-url`.
+
+1. Call `ego_browser_orca_tabs` with `worktree` set to an explicit selector
+   such as `path:/home/me/project` or `id:<worktree-id>`. Choose a `browserPageId`
+   from the result.
+2. Call `ego_browser_orca_snapshot` with that `worktree` and `pageId`.
+3. Call `ego_browser_orca_click` or `ego_browser_orca_fill` with the same target,
+   an element `ref` such as `@e1`, and the snapshot's exact URL as `expectedUrl`.
+   Fill also takes `value`, sent over stdin rather than on the command line.
+
+The tools never fall back to the active tab. Orca checks the expected HTTP(S)
+URL before click or fill. Take a new snapshot after an action or a page change
+to verify the result and get fresh refs. After a timeout, check the page
+state before retrying: the action may already have reached Orca.
 
 ---
 

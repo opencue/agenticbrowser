@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 
+import { registerOrcaBrowserTools } from "./orca-browser.mjs";
 import { searchSharp } from "./sharp-search.mjs";
 
 const EGO_BROWSER_CLI = fileURLToPath(
@@ -35,10 +36,10 @@ function appendDiagnostic(value, diagnostic) {
   return `${value}${value.endsWith("\n") ? "" : "\n"}${diagnostic}\n`;
 }
 
-function cancelledResult(startedAt) {
+function cancelledResult(startedAt, processName) {
   return {
     stdout: "",
-    stderr: "ego-browser execution cancelled by the MCP client\n",
+    stderr: `${processName} execution cancelled by the MCP client\n`,
     exitCode: null,
     durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
     timedOut: false,
@@ -55,10 +56,12 @@ export function runEgoBrowserScript(
     cwd = process.cwd(),
     env = process.env,
     maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+    processName = "ego-browser",
   } = {},
 ) {
   const startedAt = performance.now();
-  if (signal?.aborted) return Promise.resolve(cancelledResult(startedAt));
+  if (signal?.aborted)
+    return Promise.resolve(cancelledResult(startedAt, processName));
 
   return new Promise((resolve) => {
     let child;
@@ -73,7 +76,7 @@ export function runEgoBrowserScript(
     } catch (error) {
       resolve({
         stdout: "",
-        stderr: `failed to start ego-browser: ${error?.message || error}\n`,
+        stderr: `failed to start ${processName}: ${error?.message || error}\n`,
         exitCode: null,
         durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
         timedOut: false,
@@ -139,27 +142,27 @@ export function runEgoBrowserScript(
       if (reason === "timeout") {
         stderr = appendDiagnostic(
           stderr,
-          `ego-browser execution timed out after ${timeoutMs} ms`,
+          `${processName} execution timed out after ${timeoutMs} ms`,
         );
       } else if (reason === "cancelled") {
         stderr = appendDiagnostic(
           stderr,
-          "ego-browser execution cancelled by the MCP client",
+          `${processName} execution cancelled by the MCP client`,
         );
       } else if (reason === "output-limit") {
         stderr = appendDiagnostic(
           stderr,
-          `ego-browser output limit exceeded (${maxOutputBytes} bytes)`,
+          `${processName} output limit exceeded (${maxOutputBytes} bytes)`,
         );
       } else if (reason === "spawn-error") {
         stderr = appendDiagnostic(
           stderr,
-          `failed to start ego-browser: ${spawnError?.message || "unknown error"}`,
+          `failed to start ${processName}: ${spawnError?.message || "unknown error"}`,
         );
       } else if (reason === "terminated") {
         stderr = appendDiagnostic(
           stderr,
-          "ego-browser process terminated before reporting an exit code",
+          `${processName} process terminated before reporting an exit code`,
         );
       }
 
@@ -191,6 +194,8 @@ function toolText(result) {
 export function createEgoBrowserMcpServer({
   runner = runEgoBrowserScript,
   search = searchSharp,
+  orcaCommand = process.env.EGO_ORCA_CLI,
+  orcaRunner = runEgoBrowserScript,
 } = {}) {
   const server = new McpServer({
     name: "ego-browser",
@@ -289,6 +294,8 @@ export function createEgoBrowserMcpServer({
       }
     },
   );
+
+  if (orcaCommand) registerOrcaBrowserTools(server, orcaCommand, orcaRunner);
 
   return server;
 }
