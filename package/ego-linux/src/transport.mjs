@@ -274,6 +274,13 @@ export async function connectCdp(
       return;
     }
 
+    const needsManualOpen =
+      visibleOnDemand && /no browser is open/i.test(data.error?.message);
+    if (needsManualOpen) {
+      data.error.message +=
+        ". Open a window for this profile (for the shared profile, run ego-browser --open), then retry.";
+    }
+
     if (
       data.method === "Target.attachedToTarget" &&
       data.params?.sessionId &&
@@ -343,7 +350,7 @@ export async function connectCdp(
       return;
     }
 
-    runtime?.onCDPMessage?.(text);
+    runtime?.onCDPMessage?.(needsManualOpen ? JSON.stringify(data) : text);
   });
 
   socket.addEventListener("close", () => {
@@ -649,14 +656,6 @@ export async function connectCdp(
         try {
           return await sendOnce();
         } catch (error) {
-          if (needsOpenWindow && /no browser is open/i.test(error?.message)) {
-            throw new Error(
-              params.browserContextId
-                ? "This isolated profile has no open window. Use the shared profile in visible-on-demand mode."
-                : "No browser is open. Open Ego (ego-browser --open), then retry.",
-              { cause: error },
-            );
-          }
           if (error?.code !== "EGO_CDP_TIMEOUT" || attempt >= policy.retries) {
             throw error;
           }

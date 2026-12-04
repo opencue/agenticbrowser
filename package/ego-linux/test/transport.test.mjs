@@ -83,6 +83,10 @@ test("visible-on-demand agents cannot open or restore a browser window", async (
   await withFakeSocket(
     async (cdp, socket) => {
       cdp.setBackgroundAgentTabs(true);
+      const responses = [];
+      cdp.bind({
+        onCDPMessage: (payload) => responses.push(JSON.parse(payload)),
+      });
       cdp.sendRaw(
         JSON.stringify({
           id: 1,
@@ -118,6 +122,19 @@ test("visible-on-demand agents cannot open or restore a browser window", async (
           existingWindow, // shim-internal agent tab path
           ["Target.createTarget", { url: "about:blank" }], // explicit manual open
         ],
+      );
+      socket.dispatch("message", {
+        data: JSON.stringify({
+          id: 1,
+          error: {
+            code: -32000,
+            message: "Failed to open new tab - no browser is open",
+          },
+        }),
+      });
+      assert.match(
+        responses.find((response) => response.id === 1).error.message,
+        /ego-browser --open/,
       );
     },
     { visibleOnDemand: true },

@@ -196,9 +196,11 @@ test(
       const cli = fileURLToPath(
         new URL("../bin/ego-browser.mjs", import.meta.url),
       );
-      await promisify(execFile)(process.execPath, [cli, "--open"], {
-        timeout: 10000,
-      });
+      const open = () =>
+        promisify(execFile)(process.execPath, [cli, "--open"], {
+          timeout: 10000,
+        });
+      await open();
       const [opened] = await pages();
       assert.ok(opened);
       const windowFor = (targetId) =>
@@ -209,6 +211,22 @@ test(
         (await windowFor(targetId)).windowId,
         (await windowFor(opened.targetId)).windowId,
       );
+
+      for (const id of [targetId, opened.targetId]) {
+        await shim.cdp.call("Target.closeTarget", { targetId: id });
+      }
+      const deadline = Date.now() + 2000;
+      while ((await pages()).length && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.deepEqual(await pages(), []);
+      await assert.rejects(
+        shim.ego.createTab("about:blank"),
+        /ego-browser --open/,
+      );
+      assert.deepEqual(await pages(), []);
+      await open();
+      assert.equal((await pages()).length, 1);
     } finally {
       shim.close();
       await stopBrowser();
