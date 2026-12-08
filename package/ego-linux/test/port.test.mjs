@@ -575,11 +575,11 @@ describe("script forms the usage guide documents", () => {
     const out = await runArgs([
       "nodejs",
       "-e",
-      // Read the v1 global through globalThis: a bare `taskSpaces` is itself the
-      // v1 marker, so naming it would pick v1.
-      "console.log('v2:', typeof taskSpace === 'function', 'v1:', typeof globalThis.taskSpaces !== 'undefined')",
+      // v2 runs by default; the ego-v2-ext compat layer also provides the
+      // documented v1 globals (taskSpaces, page) on top of it.
+      "console.log('v2:', typeof taskSpace === 'function', 'compat:', typeof globalThis.taskSpaces?.run === 'function')",
     ]);
-    assert.match(out, /v2: true v1: false/);
+    assert.match(out, /v2: true compat: true/);
   });
 
   it("prints the Skill's usage guide for `skill`, without frontmatter", async () => {
