@@ -8,13 +8,14 @@
  * time.
  *
  * How they get there: v2 runs a script as `AsyncFunction(...helperNames, code)`,
- * so `taskSpace`, `claimTaskSpace` and `takeOverTaskSpace` are parameters of the
- * script. PRELUDE reassigns those parameters to wrappers, on the script's first
- * line so reported line numbers do not move. The first TaskSpace a wrapper sees
- * has its prototype patched once: its page-returning methods extend whatever
- * Page they hand out, and the first Page gets the page features on its
- * prototype. Every later TaskSpace and Page — popups included — shares those
- * prototypes.
+ * so `taskSpace`, `claimTaskSpace`, `takeOverTaskSpace`, `listTaskSpaces` are
+ * parameters of the script. PRELUDE reassigns those parameters to wrappers, on
+ * the script's first line so reported line numbers do not move. It also installs
+ * the v1 compatibility globals (page, taskSpaces, browser, cdp, site, fetch).
+ * The first TaskSpace a wrapper sees has its prototype patched once: its
+ * page-returning methods extend whatever Page they hand out, and the first Page
+ * gets the page features on its prototype. Every later TaskSpace and Page —
+ * popups included — shares those prototypes.
  */
 import { installPageLocators } from "./locator.mjs";
 import { installFastLoop } from "./fast.mjs";
@@ -23,6 +24,7 @@ import { installUserAction } from "./user-action.mjs";
 import { installAuthFlows } from "./auth.mjs";
 import { installNetworkWaits } from "./network.mjs";
 import { installRecording } from "./recording.mjs";
+import { installCompat } from "./compat.mjs";
 
 const GLOBAL_KEY = "__egoV2Ext";
 
@@ -31,12 +33,14 @@ export const TASK_FACTORIES = [
   "taskSpace",
   "claimTaskSpace",
   "takeOverTaskSpace",
+  "listTaskSpaces",
 ];
 
 /** One line, no newline: prepended to the script so line numbers are kept. */
 export const PRELUDE = TASK_FACTORIES.map(
   (name) => `${name}=globalThis.${GLOBAL_KEY}.wrap(${name});`,
-).join("");
+).join("") +
+  `globalThis.${GLOBAL_KEY}.installCompat({taskSpace,claimTaskSpace,takeOverTaskSpace,listTaskSpaces});`;
 
 /** TaskSpace methods that return a Page, or (pages) an array of Pages. */
 const PAGE_RETURNING = ["page", "userPage", "newPage", "adopt", "pages"];
@@ -115,6 +119,6 @@ export function wrap(factory) {
 
 /** Make the wrappers reachable from PRELUDE and return the source to run. */
 export function withExtensions(code, target = globalThis) {
-  target[GLOBAL_KEY] = { wrap, extendTask, extendPage };
+  target[GLOBAL_KEY] = { wrap, extendTask, extendPage, installCompat };
   return PRELUDE + code;
 }
