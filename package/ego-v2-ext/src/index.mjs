@@ -8,10 +8,10 @@
  * time.
  *
  * How they get there: v2 runs a script as `AsyncFunction(...helperNames, code)`,
- * so `taskSpace`, `claimTaskSpace`, `takeOverTaskSpace`, `listTaskSpaces` are
+ * so `taskSpace`, `claimTaskSpace`, `takeOverTaskSpace` are
  * parameters of the script. PRELUDE reassigns those parameters to wrappers, on
  * the script's first line so reported line numbers do not move. It also installs
- * the v1 compatibility globals (page, taskSpaces, browser, cdp, site, fetch).
+ * the v1 compatibility globals (page, taskSpaces, browser, cdp, site).
  * The first TaskSpace a wrapper sees has its prototype patched once: its
  * page-returning methods extend whatever Page they hand out, and the first Page
  * gets the page features on its prototype. Every later TaskSpace and Page —
@@ -33,14 +33,26 @@ export const TASK_FACTORIES = [
   "taskSpace",
   "claimTaskSpace",
   "takeOverTaskSpace",
-  "listTaskSpaces",
+];
+
+/** Optional v2 helpers that the v1 `site` and `fetch` facades forward to. */
+const COMPAT_HELPERS = [
+  "siteSkills",
+  "siteSkillsForUrl",
+  "runSiteTool",
+  "runSiteBrowserTool",
+  "learnContext",
+  "serverFetch",
+  "browserFetch",
 ];
 
 /** One line, no newline: prepended to the script so line numbers are kept. */
 export const PRELUDE = TASK_FACTORIES.map(
   (name) => `${name}=globalThis.${GLOBAL_KEY}.wrap(${name});`,
 ).join("") +
-  `globalThis.${GLOBAL_KEY}.installCompat({taskSpace,claimTaskSpace,takeOverTaskSpace,listTaskSpaces});`;
+  `globalThis.${GLOBAL_KEY}.installCompat({${TASK_FACTORIES},listTaskSpaces,` +
+  COMPAT_HELPERS.map((n) => `${n}:typeof ${n}==="function"?${n}:void 0`).join() +
+  "});";
 
 /** TaskSpace methods that return a Page, or (pages) an array of Pages. */
 const PAGE_RETURNING = ["page", "userPage", "newPage", "adopt", "pages"];
