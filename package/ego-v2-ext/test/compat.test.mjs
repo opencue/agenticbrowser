@@ -19,7 +19,8 @@ function makeFakeRuntime() {
       this.label = label;
       this._url = "about:blank";
       this._title = "";
-      this._defaultTimeout = 30000;
+      this.mouse = { at: null, async move(x, y) { this.at = [x, y]; }, async click(x, y) { this.at = [x, y]; } };
+      this.keyboard = { pressed: [], async press(k) { this.pressed.push(k); } };
     }
 
     async goto(url) {
@@ -44,10 +45,6 @@ function makeFakeRuntime() {
       return `Snapshot of ${this._url}`;
     }
 
-    setDefaultTimeout(ms) {
-      this._defaultTimeout = ms;
-    }
-
     async info() {
       return { url: this._url, title: this._title };
     }
@@ -57,20 +54,29 @@ function makeFakeRuntime() {
     constructor(nameOrId) {
       this.spaceId = ++taskCounter;
       this.name = String(nameOrId);
-      this.pages = new Map();
+      this.ownership = "agent";
+      this._pages = new Map([["p1", new FakePage("p1")]]);
       this._finished = false;
       this._keep = [];
     }
 
     page(label) {
-      if (!this.pages.has(label)) {
-        this.pages.set(label, new FakePage(label));
+      if (!this._pages.has(label)) {
+        this._pages.set(label, new FakePage(label));
       }
-      return this.pages.get(label);
+      return this._pages.get(label);
+    }
+
+    async pages() {
+      return Array.from(this._pages.values());
+    }
+
+    async newPage() {
+      return this.page(`p${this._pages.size + 1}`);
     }
 
     async tabs() {
-      return Array.from(this.pages.entries()).map(([label, page]) => ({
+      return Array.from(this._pages.entries()).map(([label, page]) => ({
         label,
         page,
         targetId: `target-${label}`,
@@ -96,6 +102,11 @@ function makeFakeRuntime() {
   }
 
   async function taskSpace(nameOrId) {
+    // v2 resolves finished spaces to new ones and numbers to ids.
+    for (const [name, task] of createdSpaces) {
+      if (task._finished && name === nameOrId) createdSpaces.delete(name);
+      else if (task.spaceId === nameOrId) return task;
+    }
     const key = String(nameOrId);
     if (!createdSpaces.has(key)) {
       createdSpaces.set(key, new FakeTask(key));
@@ -204,12 +215,13 @@ describe("v1 compatibility layer", () => {
       assert.deepEqual(task._keep, ["p1"]);
     });
 
-    it("applies timeout to page.setDefaultTimeout if provided", async () => {
+    it("rejects the unsupported timeout option before creating a space", async () => {
       const { globals } = createCompat();
-      await globals.taskSpaces.run("timeout-test", async (task) => {
-        const page = task.page("p1");
-        assert.equal(page._defaultTimeout, 5000);
-      }, { timeout: 5000 });
+      await assert.rejects(
+        globals.taskSpaces.run("timeout-test", async () => {}, { timeout: 5000 }),
+        /timeout option is not supported/,
+      );
+      assert.equal(runtime.createdSpaces.size, 0);
     });
 
     it("does NOT call finish on error", async () => {
@@ -275,7 +287,7 @@ describe("v1 compatibility layer", () => {
       const { globals } = createCompat();
       await globals.taskSpaces.useOrCreate("handoff-test");
       const result = await globals.taskSpaces.handOff();
-      assert.ok(result.handedOff);
+      assert.deepEqual(result, { done: true });
     });
 
     it("takeOver creates/returns task and sets as current", async () => {
@@ -346,16 +358,6 @@ describe("v1 compatibility layer", () => {
       const page = task.page("p1");
       const url = await page.url();
       assert.equal(url, "https://auto.example.com");
-    });
-
-    it("page.setDefaultTimeout works", async () => {
-      const { globals } = createCompat(); // Fresh instance
-      // setDefaultTimeout on proxy should auto-create task and delegate
-      await globals.page.setDefaultTimeout(10000);
-      const task = runtime.createdSpaces.get("default");
-      assert.ok(task);
-      const page = task.page("p1");
-      assert.equal(page._defaultTimeout, 10000);
     });
 
     it("page.evaluate works", async () => {
@@ -494,12 +496,139 @@ describe("finish keep mapping (v1 boolean → v2 policy)", () => {
     const { createCompatInstance } = await import("../src/compat.mjs");
     const seen = [];
     const fakePage = { evaluate: () => "ok" };
-    const fakeTask = { spaceId: 1, page: () => fakePage, finish: async (o) => { seen.push(o.keep); }, tabs: async () => [], cdp: async () => {} };
+    const fakeTask = { spaceId: 1, name: "a", ownership: "agent", page: () => fakePage, finish: async (o) => { seen.push(o.keep); }, tabs: async () => [], cdp: async () => {} };
     const { globals } = createCompatInstance({ taskSpace: async () => fakeTask, claimTaskSpace: async () => fakeTask, takeOverTaskSpace: async () => fakeTask, listTaskSpaces: async () => [] });
     await globals.taskSpaces.run("a", async () => {}, { keep: false });
     await globals.taskSpaces.run("a", async () => {}, { keep: true });
     await globals.taskSpaces.run("a", async () => {});
+    await globals.taskSpaces.useOrCreate("a"); // run() cleared the finished task
     await globals.taskSpaces.complete("a", { keep: ["p1"] });
     assert.deepEqual(seen, [[], "all", [], ["p1"]]);
+  });
+});
+
+describe("review regressions", () => {
+  let runtime;
+  let globals;
+  let internals;
+
+  beforeEach(() => {
+    runtime = makeFakeRuntime();
+    ({ globals, _internals: internals } = createCompatInstance(runtime));
+  });
+
+  it("HIGH 1: lazy mouse/keyboard create the default space on first use", async () => {
+    const { mouse, keyboard } = globals.page;
+    assert.equal(runtime.createdSpaces.size, 0, "property access stays lazy");
+    await Promise.all([mouse.click(1, 2), keyboard.press("Tab")]);
+    const page = runtime.createdSpaces.get("default").page("p1");
+    assert.deepEqual(page.mouse.at, [1, 2]);
+    assert.deepEqual(page.keyboard.pressed, ["Tab"]);
+    assert.equal(runtime.createdSpaces.size, 1);
+  });
+
+  it("HIGH 1: locator and getBy* are synchronous before a task exists", async () => {
+    const locator = globals.page.locator("#x");
+    assert.equal(typeof locator.click, "function");
+    assert.equal(typeof globals.page.getByRole("button").first().click, "function");
+    assert.equal(runtime.createdSpaces.size, 0);
+    assert.equal(JSON.stringify(globals.page), "{}");
+    const clicked = [];
+    runtime.FakePage.prototype.click = async function (s) { clicked.push(s); };
+    await locator.click();
+    assert.deepEqual(clicked, ["#x"]);
+  });
+
+  it("HIGH 1: once a task exists every property comes from the real Page", async () => {
+    const task = await globals.taskSpaces.useOrCreate("real");
+    const real = task.page("p1");
+    real.locator = (s) => ({ sync: s, self: this });
+    real.custom = 42;
+    assert.strictEqual(globals.page.mouse, real.mouse);
+    assert.strictEqual(globals.page.keyboard, real.keyboard);
+    assert.equal(globals.page.locator("#y").sync, "#y");
+    assert.equal(globals.page.custom, 42);
+  });
+
+  it("HIGH 2: run() and complete() clear the finished task", async () => {
+    const first = await globals.taskSpaces.run("a", async () => {});
+    assert.equal(internals.getCurrentTask(), null);
+    const second = await globals.taskSpaces.run("a", async () => {});
+    assert.notStrictEqual(second.task, first.task);
+
+    await globals.taskSpaces.useOrCreate("b");
+    await globals.taskSpaces.complete("b", { keep: false });
+    assert.equal(internals.getCurrentTask(), null);
+    await globals.page.goto("https://after.example.com");
+    assert.ok(runtime.createdSpaces.has("default"));
+  });
+
+  it("HIGH 3: run() skips finish for complete:false and non-agent spaces", async () => {
+    const kept = await globals.taskSpaces.run("open", async () => {}, { complete: false });
+    assert.equal(kept.task._finished, false);
+    assert.deepEqual(kept.completion, { done: false, skipped: "disabled" });
+
+    const task = await globals.taskSpaces.useOrCreate("theirs");
+    task.ownership = "user";
+    const skipped = await globals.taskSpaces.run("theirs", async () => {});
+    assert.equal(task._finished, false);
+    assert.deepEqual(skipped.completion, { done: false, skipped: "user-owned" });
+  });
+
+  it("HIGH 4: run() returns { task, result, completion }", async () => {
+    const out = await globals.taskSpaces.run("shape", async () => 7);
+    assert.equal(out.result, 7);
+    assert.equal(out.task.name, "shape");
+    assert.equal(out.completion.done, true);
+  });
+
+  it("complete() does not create unknown spaces and requires keep", async () => {
+    await assert.rejects(
+      globals.taskSpaces.complete("nope", { keep: false }),
+      /task space not found/,
+    );
+    assert.equal(runtime.createdSpaces.size, 0);
+    await globals.taskSpaces.useOrCreate("k");
+    await assert.rejects(globals.taskSpaces.complete("k"), /requires \{ keep/);
+  });
+
+  it("handOff(name) targets that space, not the current one", async () => {
+    const first = await globals.taskSpaces.useOrCreate("one");
+    const second = await globals.taskSpaces.useOrCreate("two");
+    const handed = [];
+    first.handOff = async () => handed.push("one");
+    second.handOff = async () => handed.push("two");
+    await globals.taskSpaces.handOff("one");
+    assert.deepEqual(handed, ["one"]);
+  });
+
+  it("page and browser follow the active Page, with or without p1", async () => {
+    const task = await runtime.taskSpace("no-p1");
+    task._pages = new Map();
+    await globals.taskSpaces.useOrCreate("no-p1");
+    await globals.page.goto("https://one.example.com/");
+    const first = globals.browser.currentTab();
+    const second = await globals.browser.openOrReuseTab("https://two.example.com/");
+    assert.notStrictEqual(second, first);
+    assert.equal(await globals.page.url(), "https://two.example.com/");
+    assert.strictEqual(await globals.browser.openOrReuseTab("https://one.example.com"), first);
+    await globals.browser.switchTab(second.label);
+    assert.strictEqual(globals.browser.currentTab(), second);
+  });
+
+  it("listTaskSpaces is not treated as a TaskSpace factory", async () => {
+    const { TASK_FACTORIES } = await import("../src/index.mjs");
+    assert.ok(!TASK_FACTORIES.includes("listTaskSpaces"));
+  });
+
+  it("PRELUDE runs with and without the optional helpers in scope", async () => {
+    const { PRELUDE } = await import("../src/index.mjs");
+    const seen = [];
+    globalThis.__egoV2Ext = { wrap: (f) => f, installCompat: (p) => seen.push(p) };
+    const names = ["taskSpace", "claimTaskSpace", "takeOverTaskSpace", "listTaskSpaces"];
+    new Function(...names, "siteSkills", `"use strict";${PRELUDE}`)(1, 2, 3, 4, () => {});
+    delete globalThis.__egoV2Ext;
+    assert.equal(typeof seen[0].siteSkills, "function");
+    assert.equal(seen[0].serverFetch, undefined);
   });
 });
