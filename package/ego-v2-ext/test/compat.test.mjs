@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { describe, it, beforeEach } from "node:test";
 import { installCompat, createCompatInstance } from "../src/compat.mjs";
+import { getDefaultTimeout, setDefaultTimeout } from "../src/timeout.mjs";
 
 // ---------------------------------------------------------------------------
 // Test helpers: fake v2 runtime objects
@@ -19,8 +20,21 @@ function makeFakeRuntime() {
       this.label = label;
       this._url = "about:blank";
       this._title = "";
-      this.mouse = { at: null, async move(x, y) { this.at = [x, y]; }, async click(x, y) { this.at = [x, y]; } };
-      this.keyboard = { pressed: [], async press(k) { this.pressed.push(k); } };
+      this.mouse = {
+        at: null,
+        async move(x, y) {
+          this.at = [x, y];
+        },
+        async click(x, y) {
+          this.at = [x, y];
+        },
+      };
+      this.keyboard = {
+        pressed: [],
+        async press(k) {
+          this.pressed.push(k);
+        },
+      };
     }
 
     async goto(url) {
@@ -207,21 +221,62 @@ describe("v1 compatibility layer", () => {
 
     it("respects keep option", async () => {
       const { globals } = createCompat();
-      await globals.taskSpaces.run("keep-test", async (task) => {
-        await task.page("p1").goto("https://keep.example.com");
-      }, { keep: ["p1"] });
+      await globals.taskSpaces.run(
+        "keep-test",
+        async (task) => {
+          await task.page("p1").goto("https://keep.example.com");
+        },
+        { keep: ["p1"] },
+      );
       const task = runtime.createdSpaces.get("keep-test");
       assert.ok(task._finished);
       assert.deepEqual(task._keep, ["p1"]);
     });
 
-    it("rejects the unsupported timeout option before creating a space", async () => {
+    it("sets the default timeout for the callback only", async () => {
+      const { globals } = createCompat();
+      let inside;
+      await globals.taskSpaces.run(
+        "timeout-test",
+        async () => {
+          inside = getDefaultTimeout();
+        },
+        { timeout: 5000 },
+      );
+      assert.equal(inside, 5000);
+      assert.equal(getDefaultTimeout(), undefined);
+    });
+
+    it("restores the default timeout when the callback throws", async () => {
       const { globals } = createCompat();
       await assert.rejects(
-        globals.taskSpaces.run("timeout-test", async () => {}, { timeout: 5000 }),
-        /timeout option is not supported/,
+        globals.taskSpaces.run(
+          "timeout-throw",
+          async () => {
+            throw new Error("boom");
+          },
+          { timeout: 4000 },
+        ),
+        /boom/,
+      );
+      assert.equal(getDefaultTimeout(), undefined);
+    });
+
+    it("rejects an invalid timeout before creating a space", async () => {
+      const { globals } = createCompat();
+      await assert.rejects(
+        globals.taskSpaces.run("timeout-bad", async () => {}, { timeout: -1 }),
+        /positive number of milliseconds/,
       );
       assert.equal(runtime.createdSpaces.size, 0);
+    });
+
+    it("page.setDefaultTimeout works before any page exists and opens no space", () => {
+      const { globals } = createCompat();
+      globals.page.setDefaultTimeout(7000);
+      assert.equal(getDefaultTimeout(), 7000);
+      assert.equal(runtime.createdSpaces.size, 0);
+      setDefaultTimeout(undefined);
     });
 
     it("does NOT call finish on error", async () => {
@@ -238,7 +293,11 @@ describe("v1 compatibility layer", () => {
       assert.ok(error);
       assert.equal(error.message, "Intentional error");
       const task = runtime.createdSpaces.get("error-test");
-      assert.equal(task._finished, false, "finish should not be called on error");
+      assert.equal(
+        task._finished,
+        false,
+        "finish should not be called on error",
+      );
     });
   });
 
@@ -265,7 +324,7 @@ describe("v1 compatibility layer", () => {
       const { globals } = createCompat(); // Fresh instance, no task created yet
       await assert.rejects(
         globals.taskSpaces.complete(),
-        /No active task space/
+        /No active task space/,
       );
     });
   });
@@ -382,7 +441,9 @@ describe("v1 compatibility layer", () => {
   describe("global browser", () => {
     it("openOrReuseTab navigates and returns page", async () => {
       const { globals } = createCompat();
-      const page = await globals.browser.openOrReuseTab("https://browser.example.com");
+      const page = await globals.browser.openOrReuseTab(
+        "https://browser.example.com",
+      );
       assert.ok(page);
       const url = await page.url();
       assert.equal(url, "https://browser.example.com");
@@ -412,7 +473,9 @@ describe("v1 compatibility layer", () => {
     it("delegates to current task cdp", async () => {
       const { globals } = createCompat();
       await globals.taskSpaces.useOrCreate("cdp-test");
-      const result = await globals.cdp("Runtime.evaluate", { expression: "1+1" });
+      const result = await globals.cdp("Runtime.evaluate", {
+        expression: "1+1",
+      });
       assert.equal(result.method, "Runtime.evaluate");
       assert.deepEqual(result.params, { expression: "1+1" });
     });
@@ -433,7 +496,11 @@ describe("v1 compatibility layer", () => {
   describe("never shadows existing globals", () => {
     it("does not overwrite existing page global", () => {
       const existingPage = { custom: "page" };
-      const target = { page: existingPage, fetch: globalThis.fetch, __egoV2Ext: {} };
+      const target = {
+        page: existingPage,
+        fetch: globalThis.fetch,
+        __egoV2Ext: {},
+      };
       installCompat.call(target, {
         taskSpace: runtime.taskSpace,
         claimTaskSpace: runtime.claimTaskSpace,
@@ -445,7 +512,11 @@ describe("v1 compatibility layer", () => {
 
     it("does not overwrite existing taskSpaces global", () => {
       const existingTaskSpaces = { custom: "taskSpaces" };
-      const target = { taskSpaces: existingTaskSpaces, fetch: globalThis.fetch, __egoV2Ext: {} };
+      const target = {
+        taskSpaces: existingTaskSpaces,
+        fetch: globalThis.fetch,
+        __egoV2Ext: {},
+      };
       installCompat.call(target, {
         taskSpace: runtime.taskSpace,
         claimTaskSpace: runtime.claimTaskSpace,
@@ -482,9 +553,25 @@ describe("page.evaluate argument forwarding", () => {
   it("forwards only the arguments given (v2 rejects an explicit undefined arg)", async () => {
     const { createCompatInstance } = await import("../src/compat.mjs");
     const seen = [];
-    const fakePage = { evaluate: (...a) => { seen.push(a.length); return "ok"; } };
-    const fakeTask = { spaceId: 1, page: () => fakePage, finish: async () => {}, tabs: async () => [], cdp: async () => {} };
-    const { globals } = createCompatInstance({ taskSpace: async () => fakeTask, claimTaskSpace: async () => fakeTask, takeOverTaskSpace: async () => fakeTask, listTaskSpaces: async () => [] });
+    const fakePage = {
+      evaluate: (...a) => {
+        seen.push(a.length);
+        return "ok";
+      },
+    };
+    const fakeTask = {
+      spaceId: 1,
+      page: () => fakePage,
+      finish: async () => {},
+      tabs: async () => [],
+      cdp: async () => {},
+    };
+    const { globals } = createCompatInstance({
+      taskSpace: async () => fakeTask,
+      claimTaskSpace: async () => fakeTask,
+      takeOverTaskSpace: async () => fakeTask,
+      listTaskSpaces: async () => [],
+    });
     await globals.page.evaluate("document.title");
     await globals.page.evaluate((x) => x, 1);
     assert.deepEqual(seen, [1, 2]);
@@ -496,8 +583,23 @@ describe("finish keep mapping (v1 boolean → v2 policy)", () => {
     const { createCompatInstance } = await import("../src/compat.mjs");
     const seen = [];
     const fakePage = { evaluate: () => "ok" };
-    const fakeTask = { spaceId: 1, name: "a", ownership: "agent", page: () => fakePage, finish: async (o) => { seen.push(o.keep); }, tabs: async () => [], cdp: async () => {} };
-    const { globals } = createCompatInstance({ taskSpace: async () => fakeTask, claimTaskSpace: async () => fakeTask, takeOverTaskSpace: async () => fakeTask, listTaskSpaces: async () => [] });
+    const fakeTask = {
+      spaceId: 1,
+      name: "a",
+      ownership: "agent",
+      page: () => fakePage,
+      finish: async (o) => {
+        seen.push(o.keep);
+      },
+      tabs: async () => [],
+      cdp: async () => {},
+    };
+    const { globals } = createCompatInstance({
+      taskSpace: async () => fakeTask,
+      claimTaskSpace: async () => fakeTask,
+      takeOverTaskSpace: async () => fakeTask,
+      listTaskSpaces: async () => [],
+    });
     await globals.taskSpaces.run("a", async () => {}, { keep: false });
     await globals.taskSpaces.run("a", async () => {}, { keep: true });
     await globals.taskSpaces.run("a", async () => {});
@@ -530,11 +632,16 @@ describe("review regressions", () => {
   it("HIGH 1: locator and getBy* are synchronous before a task exists", async () => {
     const locator = globals.page.locator("#x");
     assert.equal(typeof locator.click, "function");
-    assert.equal(typeof globals.page.getByRole("button").first().click, "function");
+    assert.equal(
+      typeof globals.page.getByRole("button").first().click,
+      "function",
+    );
     assert.equal(runtime.createdSpaces.size, 0);
     assert.equal(JSON.stringify(globals.page), "{}");
     const clicked = [];
-    runtime.FakePage.prototype.click = async function (s) { clicked.push(s); };
+    runtime.FakePage.prototype.click = async function (s) {
+      clicked.push(s);
+    };
     await locator.click();
     assert.deepEqual(clicked, ["#x"]);
   });
@@ -564,7 +671,9 @@ describe("review regressions", () => {
   });
 
   it("HIGH 3: run() skips finish for complete:false and non-agent spaces", async () => {
-    const kept = await globals.taskSpaces.run("open", async () => {}, { complete: false });
+    const kept = await globals.taskSpaces.run("open", async () => {}, {
+      complete: false,
+    });
     assert.equal(kept.task._finished, false);
     assert.deepEqual(kept.completion, { done: false, skipped: "disabled" });
 
@@ -572,7 +681,10 @@ describe("review regressions", () => {
     task.ownership = "user";
     const skipped = await globals.taskSpaces.run("theirs", async () => {});
     assert.equal(task._finished, false);
-    assert.deepEqual(skipped.completion, { done: false, skipped: "user-owned" });
+    assert.deepEqual(skipped.completion, {
+      done: false,
+      skipped: "user-owned",
+    });
   });
 
   it("HIGH 4: run() returns { task, result, completion }", async () => {
@@ -608,10 +720,15 @@ describe("review regressions", () => {
     await globals.taskSpaces.useOrCreate("no-p1");
     await globals.page.goto("https://one.example.com/");
     const first = globals.browser.currentTab();
-    const second = await globals.browser.openOrReuseTab("https://two.example.com/");
+    const second = await globals.browser.openOrReuseTab(
+      "https://two.example.com/",
+    );
     assert.notStrictEqual(second, first);
     assert.equal(await globals.page.url(), "https://two.example.com/");
-    assert.strictEqual(await globals.browser.openOrReuseTab("https://one.example.com"), first);
+    assert.strictEqual(
+      await globals.browser.openOrReuseTab("https://one.example.com"),
+      first,
+    );
     await globals.browser.switchTab(second.label);
     assert.strictEqual(globals.browser.currentTab(), second);
   });
@@ -624,9 +741,23 @@ describe("review regressions", () => {
   it("PRELUDE runs with and without the optional helpers in scope", async () => {
     const { PRELUDE } = await import("../src/index.mjs");
     const seen = [];
-    globalThis.__egoV2Ext = { wrap: (f) => f, installCompat: (p) => seen.push(p) };
-    const names = ["taskSpace", "claimTaskSpace", "takeOverTaskSpace", "listTaskSpaces"];
-    new Function(...names, "siteSkills", `"use strict";${PRELUDE}`)(1, 2, 3, 4, () => {});
+    globalThis.__egoV2Ext = {
+      wrap: (f) => f,
+      installCompat: (p) => seen.push(p),
+    };
+    const names = [
+      "taskSpace",
+      "claimTaskSpace",
+      "takeOverTaskSpace",
+      "listTaskSpaces",
+    ];
+    new Function(...names, "siteSkills", `"use strict";${PRELUDE}`)(
+      1,
+      2,
+      3,
+      4,
+      () => {},
+    );
     delete globalThis.__egoV2Ext;
     assert.equal(typeof seen[0].siteSkills, "function");
     assert.equal(seen[0].serverFetch, undefined);

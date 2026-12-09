@@ -10,6 +10,9 @@
  * the v2 Page can target them normally.
  */
 
+import { getDefaultTimeout } from "./timeout.mjs";
+
+// used when the script set no page.setDefaultTimeout()
 const DEFAULT_TIMEOUT = 8000;
 const POLL_INTERVAL_MS = 50;
 
@@ -880,7 +883,7 @@ class Locator {
    * returns its CSS selector plus a cleanup callback.
    */
   async _resolve(opts = {}) {
-    const timeout = opts.timeout ?? DEFAULT_TIMEOUT;
+    const timeout = opts.timeout ?? getDefaultTimeout() ?? DEFAULT_TIMEOUT;
     // forceMark: the caller runs its own document.querySelector(sel), which
     // only understands CSS, so a v2 selector (loc=role:, text=) will not do.
     const v2sel = opts.forceMark ? null : specToV2Sel(this._spec);
@@ -931,7 +934,7 @@ class Locator {
           `use page.evaluate() or a CSS/role locator instead`,
       );
     }
-    const timeout = opts.timeout ?? DEFAULT_TIMEOUT;
+    const timeout = opts.timeout ?? getDefaultTimeout() ?? DEFAULT_TIMEOUT;
     const deadline = Date.now() + timeout;
     while (true) {
       const result = await this._page.evaluate(_EGO_IN_PAGE, {
@@ -1274,7 +1277,7 @@ class Locator {
 
   async waitFor(opts = {}) {
     const state = opts.state ?? "visible";
-    const timeout = opts.timeout ?? DEFAULT_TIMEOUT;
+    const timeout = opts.timeout ?? getDefaultTimeout() ?? DEFAULT_TIMEOUT;
     const v2sel = specToV2Sel(this._spec);
 
     if (v2sel !== null) {

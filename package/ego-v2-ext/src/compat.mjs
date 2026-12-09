@@ -5,14 +5,16 @@
  * of the v2 runtime, and adds fetch.server / fetch.browser to Node's fetch.
  * Installed via PRELUDE so scripts written for v1 continue to work.
  *
- * Known gap: v2 has no default-timeout setting, so taskSpaces.run() rejects the
- * v1 `timeout` option instead of silently ignoring it.
+ * Timeouts: page.setDefaultTimeout() and taskSpaces.run(..., { timeout }) set a
+ * script-wide default that v2 Page methods receive as `{ timeout }` (see
+ * timeout.mjs); v2 itself has no default-timeout setting.
  *
  * The PRELUDE must remain a single line; this module exports an `installCompat`
  * function that the PRELUDE calls with the v2 script parameters.
  */
 
 import { installPageLocators } from "./locator.mjs";
+import { setDefaultTimeout } from "./timeout.mjs";
 
 const GLOBAL_KEY = "__egoV2Ext";
 
@@ -208,6 +210,9 @@ function createCompatInstance({
           if (typeof prop !== "string" || PAGE_INERT.has(prop)) {
             return undefined;
           }
+          // synchronous and page-independent: must not open a task space
+          if (prop === "setDefaultTimeout")
+            return (ms) => void setDefaultTimeout(ms);
           if (activePage) {
             const page = activePage;
             if (prop === "close") return () => closePage(page);
@@ -310,14 +315,20 @@ function createCompatInstance({
         if (typeof fn !== "function") {
           throw new Error("taskSpaces.run requires a callback function");
         }
-        if (options.timeout !== undefined) {
-          throw new Error(
-            "taskSpaces.run: the timeout option is not supported on this runtime; pass { timeout } to individual page calls",
-          );
+        // v1: { timeout } narrows the page helpers' timeout for the callback only.
+        const scoped =
+          options.timeout !== undefined && options.timeout !== null;
+        const previous = scoped
+          ? setDefaultTimeout(options.timeout)
+          : undefined;
+        let task, result;
+        try {
+          task = await getOrCreateCurrentTask(nameOrId);
+          // On error the space is left open for debugging, as in v1.
+          result = await fn(task);
+        } finally {
+          if (scoped) setDefaultTimeout(previous);
         }
-        const task = await getOrCreateCurrentTask(nameOrId);
-        // On error the space is left open for debugging, as in v1.
-        const result = await fn(task);
 
         let completion;
         if (options.complete === false) {
@@ -443,7 +454,11 @@ export function installCompat(params) {
     ["server", params.serverFetch],
     ["browser", params.browserFetch],
   ]) {
-    if (value && typeof target.fetch === "function" && !(name in target.fetch)) {
+    if (
+      value &&
+      typeof target.fetch === "function" &&
+      !(name in target.fetch)
+    ) {
       Object.defineProperty(target.fetch, name, {
         value,
         writable: true,
