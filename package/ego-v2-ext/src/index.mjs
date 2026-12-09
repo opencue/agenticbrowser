@@ -25,6 +25,7 @@ import { installAuthFlows } from "./auth.mjs";
 import { installNetworkWaits } from "./network.mjs";
 import { installRecording } from "./recording.mjs";
 import { installCompat } from "./compat.mjs";
+import { installDefaultTimeout } from "./timeout.mjs";
 
 const GLOBAL_KEY = "__egoV2Ext";
 
@@ -47,11 +48,14 @@ const COMPAT_HELPERS = [
 ];
 
 /** One line, no newline: prepended to the script so line numbers are kept. */
-export const PRELUDE = TASK_FACTORIES.map(
-  (name) => `${name}=globalThis.${GLOBAL_KEY}.wrap(${name});`,
-).join("") +
+export const PRELUDE =
+  TASK_FACTORIES.map(
+    (name) => `${name}=globalThis.${GLOBAL_KEY}.wrap(${name});`,
+  ).join("") +
   `globalThis.${GLOBAL_KEY}.installCompat({${TASK_FACTORIES},listTaskSpaces,` +
-  COMPAT_HELPERS.map((n) => `${n}:typeof ${n}==="function"?${n}:void 0`).join() +
+  COMPAT_HELPERS.map(
+    (n) => `${n}:typeof ${n}==="function"?${n}:void 0`,
+  ).join() +
   "});";
 
 /** TaskSpace methods that return a Page, or (pages) an array of Pages. */
@@ -86,6 +90,8 @@ export function extendPage(page) {
   installPageDebug(proto, defineMethod);
   installNetworkWaits(proto, defineMethod);
   installRecording(proto, defineMethod);
+  // last: it wraps methods the installs above may have added (waitForRequest/Response)
+  installDefaultTimeout(proto, defineMethod);
   return page;
 }
 
