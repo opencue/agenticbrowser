@@ -98,6 +98,13 @@ describe("timeout.mjs", () => {
     assert.equal(page.calls[2][1].length, 2);
   });
 
+  it("waitForLoadState with options in the state slot is left for v2 to report", async () => {
+    const page = makePage();
+    page.setDefaultTimeout(8000);
+    await page.waitForLoadState({ timeout: 5000 });
+    assert.deepEqual(page.calls, [["waitForLoadState", [{ timeout: 5000 }]]]);
+  });
+
   it("does not touch methods without a timeout option", async () => {
     const page = makePage();
     page.setDefaultTimeout(8000);

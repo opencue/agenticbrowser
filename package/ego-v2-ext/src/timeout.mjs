@@ -77,6 +77,9 @@ export function withDefaultTimeout(name, args, index) {
     ("timeout" in args[1] || "polling" in args[1])
   )
     return args;
+  // waitForLoadState({ timeout }) puts options where v2 expects the state; v2
+  // reports that itself, so do not add a second options object behind it.
+  if (name === "waitForLoadState" && isPlainObject(args[0])) return args;
   const options = args[index];
   if (options !== undefined && !isPlainObject(options)) return args;
   if (options && options.timeout !== undefined) return args;
