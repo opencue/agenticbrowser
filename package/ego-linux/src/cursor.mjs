@@ -1125,6 +1125,26 @@ function renderOverlay(payload) {
     at: Date.now(),
   };
 
+  // The host outlives the heredoc that drew it (presence carries across CLI
+  // rounds), so once the agent stops, the cursor and badge would sit over the
+  // page indefinitely — on top of a report the user opened to read. Fade them
+  // out after a quiet spell and bring them back on the next render. Only the
+  // pixels go: the host and __egoState stay for the Spaces overview, and
+  // anything that keeps `at` fresh (a read sweep) keeps the overlay up.
+  const IDLE_FADE_MS = 8000;
+  host.style.opacity = "1";
+  clearTimeout(host.__egoIdleTimer);
+  const fadeWhenIdle = () => {
+    if (host.__egoLeaving) return;
+    const quiet = Date.now() - ((host.__egoState && host.__egoState.at) || 0);
+    if (quiet < IDLE_FADE_MS) {
+      host.__egoIdleTimer = setTimeout(fadeWhenIdle, IDLE_FADE_MS - quiet);
+      return;
+    }
+    host.style.opacity = "0";
+  };
+  host.__egoIdleTimer = setTimeout(fadeWhenIdle, IDLE_FADE_MS);
+
   // Last, so everything the sweep reaches for — the log, the badge, the state
   // it keeps fresh — already exists by the time it runs.
   if (readId && (!running || running.id !== readId)) startReadSweep(readId);
