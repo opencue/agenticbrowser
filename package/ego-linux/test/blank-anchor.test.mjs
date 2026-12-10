@@ -312,6 +312,76 @@ describe("the space's blank anchor tab is used, not stranded", () => {
     }
   });
 
+  it("does not add a default-context blank for an isolated space's last tab", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: "ctx",
+      targetIds: ["work-tab"],
+    });
+    const cdp = fakeLiveTargetsCdp(["work-tab"]);
+    const api = createTaskSpacesApi(cdp);
+    await mkdir(DATA_DIR, { recursive: true });
+    const preference = join(DATA_DIR, "visible-on-demand");
+    await writeFile(preference, "");
+    try {
+      await api.closeTaskSpace(1);
+      assert.ok(
+        !cdp.calls.some((call) => call.method === "Target.createTarget"),
+      );
+    } finally {
+      await rm(preference, { force: true });
+    }
+  });
+
+  it("keeps the launcher blank when the only other tab is in an isolated context", async () => {
+    await seed({ ...baseSpace, browserContextId: "iso", targetIds: [] });
+    const calls = [];
+    const cdp = {
+      calls,
+      async call(method, params) {
+        calls.push({ method, params });
+        if (method === "Target.getTargets") {
+          return {
+            targetInfos: [
+              {
+                type: "page",
+                targetId: "launcher-anchor",
+                url: "about:blank",
+                browserContextId: "default",
+              },
+              {
+                type: "page",
+                targetId: "agent-target",
+                url: "https://example.com/",
+                browserContextId: "iso",
+              },
+            ],
+          };
+        }
+        if (method === "Target.createTarget")
+          return { targetId: "agent-target" };
+        return {};
+      },
+    };
+    const api = createTaskSpacesApi(cdp);
+    await mkdir(DATA_DIR, { recursive: true });
+    const preference = join(DATA_DIR, "visible-on-demand");
+    await writeFile(preference, "");
+    try {
+      await api.rememberWindowAnchor("launcher-anchor");
+      await api.createTabInSelectedSpace(tabsApi(cdp), "https://example.com/");
+      assert.ok(
+        !calls.some(
+          (call) =>
+            call.method === "Target.closeTarget" &&
+            call.params.targetId === "launcher-anchor",
+        ),
+      );
+    } finally {
+      await rm(preference, { force: true });
+    }
+  });
+
   it("never adds a blank outside visible-on-demand mode", async () => {
     await seed({
       ...baseSpace,

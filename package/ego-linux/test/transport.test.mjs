@@ -358,3 +358,105 @@ test("a per-call abort stops waiting without retrying", async () => {
     assert.equal(socket.sent.length, 1);
   });
 });
+
+test("visible-on-demand holds a harness close and what follows it until the window check settles", async () => {
+  await withFakeSocket(
+    async (cdp, socket) => {
+      let release;
+      const checked = [];
+      cdp.setBeforeCloseTarget((targetId) => {
+        checked.push(targetId);
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      });
+      const send = (id, method, params) =>
+        cdp.sendRaw(JSON.stringify({ id, method, params }));
+      send(1, "Target.closeTarget", { targetId: "last-tab" });
+      send(2, "Target.getTargets", {});
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(checked, [["last-tab"]]);
+      assert.deepEqual(socket.sent, [], "nothing overtakes the held close");
+
+      release();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(
+        socket.sent.map(({ id }) => id),
+        [1, 2],
+      );
+    },
+    { visibleOnDemand: true },
+  );
+});
+
+test("a stuck window check cannot stall a harness close forever", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withFakeSocket(
+    async (cdp, socket) => {
+      cdp.setBeforeCloseTarget(() => new Promise(() => {}));
+      cdp.sendRaw(
+        JSON.stringify({
+          id: 1,
+          method: "Target.closeTarget",
+          params: { targetId: "last-tab" },
+        }),
+      );
+      await Promise.resolve();
+      assert.deepEqual(socket.sent, []);
+      t.mock.timers.tick(1500);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(
+        socket.sent.map(({ method }) => method),
+        ["Target.closeTarget"],
+      );
+    },
+    { visibleOnDemand: true },
+  );
+});
+
+test("outside visible-on-demand a harness close goes out at once", async () => {
+  await withFakeSocket(async (cdp, socket) => {
+    cdp.setBeforeCloseTarget(() => new Promise(() => {}));
+    cdp.sendRaw(
+      JSON.stringify({
+        id: 1,
+        method: "Target.closeTarget",
+        params: { targetId: "tab" },
+      }),
+    );
+    assert.deepEqual(
+      socket.sent.map(({ method }) => method),
+      ["Target.closeTarget"],
+    );
+  });
+});
+
+test("a close queued behind a held close counts the first one as closing", async () => {
+  await withFakeSocket(
+    async (cdp, socket) => {
+      const checked = [];
+      cdp.setBeforeCloseTarget(async (targetIds) => {
+        checked.push(targetIds);
+      });
+      const close = (id, targetId) =>
+        cdp.sendRaw(
+          JSON.stringify({
+            id,
+            method: "Target.closeTarget",
+            params: { targetId },
+          }),
+        );
+      close(1, "tab-a");
+      close(2, "tab-b");
+      for (let i = 0; i < 5; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.deepEqual(checked, [["tab-a"], ["tab-b", "tab-a"]]);
+      assert.deepEqual(
+        socket.sent.map(({ id }) => id),
+        [1, 2],
+      );
+    },
+    { visibleOnDemand: true },
+  );
+});

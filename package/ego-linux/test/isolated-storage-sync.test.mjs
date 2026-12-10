@@ -205,12 +205,14 @@ test(
       assert.ok(opened);
       const windowFor = (targetId) =>
         shim.cdp.call("Browser.getWindowForTarget", { targetId });
+      const openedWindow = (await windowFor(opened.targetId)).windowId;
       const space = await shim.ego.createTaskSpace("background agent");
       const { targetId } = await shim.ego.createTab("about:blank");
       assert.notEqual(targetId, opened.targetId);
-      assert.equal(
-        (await windowFor(targetId)).windowId,
-        (await windowFor(opened.targetId)).windowId,
+      assert.equal((await windowFor(targetId)).windowId, openedWindow);
+      // The launcher's blank only held the window; a real tab now does.
+      assert.ok(
+        !(await pages()).some((page) => page.targetId === opened.targetId),
       );
 
       const focusCalls = [];
@@ -232,10 +234,25 @@ test(
       }
 
       await shim.ego.closeTaskSpace(space.id);
-      assert.ok(
-        (await pages()).some(({ targetId }) => targetId === opened.targetId),
+      // Closing the last agent tab leaves a blank behind in the same window,
+      // because agents could not open a new one.
+      const closedBy = Date.now() + 2000;
+      while (
+        (await pages()).some((page) => page.targetId === targetId) &&
+        Date.now() < closedBy
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const remaining = await pages();
+      assert.equal(remaining.length, 1);
+      assert.equal(remaining[0].url, "about:blank");
+      assert.equal(
+        (await windowFor(remaining[0].targetId)).windowId,
+        openedWindow,
       );
-      await shim.cdp.call("Target.closeTarget", { targetId: opened.targetId });
+      await shim.cdp.call("Target.closeTarget", {
+        targetId: remaining[0].targetId,
+      });
       const deadline = Date.now() + 2000;
       while ((await pages()).length && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 25));
