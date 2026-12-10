@@ -300,6 +300,17 @@ export function createTaskSpacesApi(
       return false;
     }
     if (![...closing].some((id) => live.has(id))) return false;
+    // A blank in the default context cannot keep an isolated space's window
+    // open, and would map a window of its own instead.
+    if (
+      state.spaces.some(
+        (space) =>
+          space.browserContextId &&
+          (space.targetIds || []).some((id) => closing.has(id)),
+      )
+    ) {
+      return false;
+    }
     for (const id of live.keys()) if (!closing.has(id)) return false;
     try {
       const { targetId } = await cdp.call("Target.createTarget", {
@@ -359,7 +370,18 @@ export function createTaskSpacesApi(
     // Visible-on-demand: agents may not map a window, so the blank holds the
     // only one open until a real tab shares it. keepWindowOpen re-creates it
     // before that tab's window would close.
-    if (visibleOnDemand() && live.size < 2) return false;
+    if (visibleOnDemand()) {
+      // Only a default-context tab shares the launcher's window; an isolated
+      // space's tab lives in a window of its own context.
+      const isolated = new Set(
+        state.spaces.map((space) => space.browserContextId).filter(Boolean),
+      );
+      const sharesWindow = [...live.values()].some(
+        (other) =>
+          other.targetId !== targetId && !isolated.has(other.browserContextId),
+      );
+      if (!sharesWindow) return false;
+    }
     try {
       await cdp.call("Target.closeTarget", { targetId });
       delete state.windowAnchorTargetId;
@@ -1120,10 +1142,11 @@ export function createTaskSpacesApi(
     selectedContextId,
 
     /** Keep the window alive ahead of a harness-authored Target.closeTarget. */
-    async keepWindowBeforeClose(targetId) {
-      if (!visibleOnDemand() || !targetId) return false;
+    async keepWindowBeforeClose(targetIds) {
+      const ids = [].concat(targetIds || []).filter(Boolean);
+      if (!visibleOnDemand() || ids.length === 0) return false;
       return withStateLock(async (state) => {
-        const created = await keepWindowOpen(state, [targetId]);
+        const created = await keepWindowOpen(state, ids);
         if (created) await writeState(state);
         return created;
       });

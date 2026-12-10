@@ -111,6 +111,11 @@ class CdpCallTimeoutError extends Error {
   }
 }
 
+/** Longest a harness close waits for the visible-on-demand window check. */
+const CLOSE_WINDOW_CHECK_MS = 1500;
+/** How long a sent close counts as in flight for the next close's check. */
+const RECENT_CLOSE_MS = 2000;
+
 function callPolicy(method, options = {}) {
   const configuredTimeout = Number(options.timeoutMs);
   const timeoutMs =
@@ -169,6 +174,12 @@ export async function connectCdp(
   let downloadContextResolver = null;
   let pageControlGuard = null;
   let beforeCloseTarget = null;
+  // Harness sends wait here only while a close is held on its window check,
+  // so the browser still sees them in the harness's order.
+  const harnessQueue = [];
+  let harnessHeld = false;
+  // Closes already sent whose tabs may still be listed by Target.getTargets.
+  const recentCloses = new Set();
   let backgroundAgentTabs = false;
 
   /** Track which tab the harness last brought to the front, and which it drives. */
@@ -370,6 +381,60 @@ export async function connectCdp(
     );
   });
 
+  function pumpHarness() {
+    while (harnessQueue.length && !harnessHeld) {
+      const request = harnessQueue.shift();
+      const closing =
+        visibleOnDemand && beforeCloseTarget && closeTargetId(request);
+      if (!closing) {
+        socket.send(aimDownloadsAtCurrentSpace(request));
+        continue;
+      }
+      // Closing the last tab would close the only window, which agents may
+      // not re-open in visible-on-demand mode. Let the space layer leave a
+      // blank behind first — bounded, so a held state lock cannot stall the
+      // close; the close goes out whatever that step does. A check that
+      // finishes after the timeout can at worst add a blank with
+      // newWindow:false — which fails rather than maps a window once the old
+      // one is gone — and the next real tab retires it. Closes still in
+      // flight count as closing too, or two back-to-back closes of the last
+      // two tabs would each see the other as staying open.
+      harnessHeld = true;
+      let timer;
+      Promise.race([
+        Promise.resolve().then(() =>
+          beforeCloseTarget([closing, ...recentCloses]),
+        ),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, CLOSE_WINDOW_CHECK_MS);
+        }),
+      ])
+        .catch(() => {})
+        .then(() => {
+          clearTimeout(timer);
+          harnessHeld = false;
+          if (socket.readyState !== WebSocket.OPEN) {
+            // Never sent, so never answered: fail them the way the socket's
+            // own close fails every in-flight harness request.
+            harnessQueue.length = 0;
+            runtime?.onSendCDPMessageError?.(
+              "browser connection closed",
+              "EGO_CDP_CHANNEL_UNAVAILABLE",
+            );
+            return;
+          }
+          socket.send(aimDownloadsAtCurrentSpace(request));
+          recentCloses.add(closing);
+          const forget = setTimeout(
+            () => recentCloses.delete(closing),
+            RECENT_CLOSE_MS,
+          );
+          forget.unref?.();
+          pumpHarness();
+        });
+    }
+  }
+
   function closeTargetId(payload) {
     try {
       const message = JSON.parse(payload);
@@ -501,23 +566,8 @@ export async function connectCdp(
       noteActivation(normalized);
       const request = backgroundPayload(normalized);
       if (request === null) return;
-      const closing =
-        visibleOnDemand && beforeCloseTarget && closeTargetId(request);
-      if (closing) {
-        // Closing the last tab would close the only window, which agents may
-        // not re-open in visible-on-demand mode. Let the space layer leave a
-        // blank behind first; the close goes out whatever that step does.
-        Promise.resolve()
-          .then(() => beforeCloseTarget(closing))
-          .catch(() => {})
-          .then(() => {
-            if (socket.readyState === WebSocket.OPEN) {
-              socket.send(aimDownloadsAtCurrentSpace(request));
-            }
-          });
-        return;
-      }
-      socket.send(aimDownloadsAtCurrentSpace(request));
+      harnessQueue.push(request);
+      pumpHarness();
     },
 
     /** Run before a harness Target.closeTarget is sent (visible-on-demand only). */
