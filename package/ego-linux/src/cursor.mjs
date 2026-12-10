@@ -671,6 +671,7 @@ function renderOverlay(payload) {
     // immediately though: the agent has let go, whatever the pixels still say.
     if (host && !host.__egoLeaving) {
       host.__egoLeaving = true;
+      clearTimeout(host.__egoIdleTimer);
       host.__egoState = null;
       if (host.__egoSweep) host.__egoSweep.done = true;
       host.style.opacity = "0";
