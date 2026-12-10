@@ -98,6 +98,9 @@ export async function createEgoShim({
     if (targetId) void taskSpaces.noteActiveTarget(targetId).catch(() => {});
   });
   cdp.setPageControlGuard(() => taskSpaces.pageControlErrorSync());
+  cdp.setBeforeCloseTarget?.((targetId) =>
+    taskSpaces.keepWindowBeforeClose(targetId),
+  );
   // Downloads are armed per browser context, and a space owns one — so the
   // harness's context-less setDownloadBehavior has to be aimed at the space the
   // agent is actually in. See aimDownloadsAtCurrentSpace in transport.mjs.

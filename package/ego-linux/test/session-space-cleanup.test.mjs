@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 const SANDBOX = await mkdtemp(join(tmpdir(), "ego-session-space-cleanup-"));
 process.env.XDG_STATE_HOME = join(SANDBOX, "state");
+process.env.XDG_DATA_HOME = join(SANDBOX, "data");
 process.env.EGO_LINUX_SPACE_ABANDONED_SEC = "0";
 process.env.EGO_LINUX_SPACE_IDLE_MIN = "0";
 

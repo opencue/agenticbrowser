@@ -168,6 +168,7 @@ export async function connectCdp(
   let activeTargetWatcher = null;
   let downloadContextResolver = null;
   let pageControlGuard = null;
+  let beforeCloseTarget = null;
   let backgroundAgentTabs = false;
 
   /** Track which tab the harness last brought to the front, and which it drives. */
@@ -369,6 +370,17 @@ export async function connectCdp(
     );
   });
 
+  function closeTargetId(payload) {
+    try {
+      const message = JSON.parse(payload);
+      return message.method === "Target.closeTarget" && !message.sessionId
+        ? message.params?.targetId || null
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   function backgroundTargetParams(params = {}) {
     const background = { ...params, background: true, focus: false };
     if (!visibleOnDemand) return background;
@@ -488,7 +500,29 @@ export async function connectCdp(
       );
       noteActivation(normalized);
       const request = backgroundPayload(normalized);
-      if (request !== null) socket.send(aimDownloadsAtCurrentSpace(request));
+      if (request === null) return;
+      const closing =
+        visibleOnDemand && beforeCloseTarget && closeTargetId(request);
+      if (closing) {
+        // Closing the last tab would close the only window, which agents may
+        // not re-open in visible-on-demand mode. Let the space layer leave a
+        // blank behind first; the close goes out whatever that step does.
+        Promise.resolve()
+          .then(() => beforeCloseTarget(closing))
+          .catch(() => {})
+          .then(() => {
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(aimDownloadsAtCurrentSpace(request));
+            }
+          });
+        return;
+      }
+      socket.send(aimDownloadsAtCurrentSpace(request));
+    },
+
+    /** Run before a harness Target.closeTarget is sent (visible-on-demand only). */
+    setBeforeCloseTarget(hook) {
+      beforeCloseTarget = typeof hook === "function" ? hook : null;
     },
 
     /** Keep harness-authored tab switches logical until the user asks to see one. */

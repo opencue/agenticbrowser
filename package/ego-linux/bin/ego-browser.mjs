@@ -619,8 +619,8 @@ async function openPages(urls) {
       ({ targetId } = await shim.cdp.call("Target.createTarget", {
         url: "about:blank",
       }));
-      // The default mode may retire this blank after the first real agent tab.
-      // Visible-on-demand leaves the manually opened window alone.
+      // Retired after the first real agent tab. In visible-on-demand mode the
+      // space layer re-creates one before the window's last tab closes.
       await shim.rememberWindowAnchor(targetId);
     }
 
