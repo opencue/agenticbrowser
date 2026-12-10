@@ -134,6 +134,43 @@ function fakeLauncherAnchorCdp(anchorUrl) {
   };
 }
 
+function fakeLiveTargetsCdp(initial) {
+  const calls = [];
+  const live = [...initial];
+  return {
+    calls,
+    live,
+    async call(method, params) {
+      calls.push({ method, params });
+      if (method === "Target.getTargets") {
+        return {
+          targetInfos: live.map((targetId) => ({
+            type: "page",
+            targetId,
+            url:
+              targetId === "launcher-anchor"
+                ? "about:blank"
+                : "https://example.com/" + targetId,
+          })),
+        };
+      }
+      if (method === "Target.createTarget") {
+        const targetId =
+          params.url === "about:blank" && params.newWindow === false
+            ? "kept-blank"
+            : "agent-target";
+        live.push(targetId);
+        return { targetId };
+      }
+      if (method === "Target.closeTarget") {
+        const at = live.indexOf(params.targetId);
+        if (at !== -1) live.splice(at, 1);
+      }
+      return {};
+    },
+  };
+}
+
 const tabsApi = (cdp) => ({
   async createTab(url, browserContextId) {
     return cdp.call("Target.createTarget", { url, browserContextId });
@@ -189,7 +226,7 @@ describe("the space's blank anchor tab is used, not stranded", () => {
     assert.deepEqual(state.spaces[0].targetIds, ["agent-target"]);
   });
 
-  it("does not claim or close a manual window in visible-on-demand mode", async () => {
+  it("retires the launcher blank in visible-on-demand mode once a real tab shares its window", async () => {
     await seed({
       ...baseSpace,
       browserContextId: null,
@@ -198,18 +235,22 @@ describe("the space's blank anchor tab is used, not stranded", () => {
     });
     const cdp = fakeLauncherAnchorCdp("about:blank");
     const api = createTaskSpacesApi(cdp);
-    await api.rememberWindowAnchor("launcher-anchor");
     await mkdir(DATA_DIR, { recursive: true });
     const preference = join(DATA_DIR, "visible-on-demand");
     await writeFile(preference, "");
     try {
-      assert.equal(await api.rememberWindowAnchor("other-tab"), false);
+      assert.equal(await api.rememberWindowAnchor("launcher-anchor"), true);
       await api.createTabInSelectedSpace(
         tabsApi(cdp),
         "https://example.com/work",
       );
       assert.ok(
-        !cdp.calls.some((call) => call.method === "Target.closeTarget"),
+        cdp.calls.some(
+          (call) =>
+            call.method === "Target.closeTarget" &&
+            call.params.targetId === "launcher-anchor",
+        ),
+        "the blank is not left beside a real tab",
       );
       const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
       assert.equal(state.windowAnchorTargetId, undefined);
@@ -217,6 +258,70 @@ describe("the space's blank anchor tab is used, not stranded", () => {
     } finally {
       await rm(preference, { force: true });
     }
+  });
+
+  it("leaves a blank behind before closing the window's last tab in visible-on-demand mode", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: null,
+      targetIds: ["work-tab"],
+    });
+    const cdp = fakeLiveTargetsCdp(["work-tab"]);
+    const api = createTaskSpacesApi(cdp);
+    await mkdir(DATA_DIR, { recursive: true });
+    const preference = join(DATA_DIR, "visible-on-demand");
+    await writeFile(preference, "");
+    try {
+      await api.closeTaskSpace(1);
+      const create = cdp.calls.findIndex(
+        (call) => call.method === "Target.createTarget",
+      );
+      const close = cdp.calls.findIndex(
+        (call) =>
+          call.method === "Target.closeTarget" &&
+          call.params.targetId === "work-tab",
+      );
+      assert.ok(create !== -1 && close !== -1 && create < close);
+      assert.equal(cdp.calls[create].params.newWindow, false);
+      assert.equal(cdp.calls[create].params.url, "about:blank");
+      const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+      assert.equal(state.windowAnchorTargetId, "kept-blank");
+    } finally {
+      await rm(preference, { force: true });
+    }
+  });
+
+  it("does not add a blank when another tab keeps the window open", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: null,
+      targetIds: ["work-tab"],
+    });
+    const cdp = fakeLiveTargetsCdp(["work-tab", "user-tab"]);
+    const api = createTaskSpacesApi(cdp);
+    await mkdir(DATA_DIR, { recursive: true });
+    const preference = join(DATA_DIR, "visible-on-demand");
+    await writeFile(preference, "");
+    try {
+      await api.closeTaskSpace(1);
+      assert.ok(
+        !cdp.calls.some((call) => call.method === "Target.createTarget"),
+      );
+    } finally {
+      await rm(preference, { force: true });
+    }
+  });
+
+  it("never adds a blank outside visible-on-demand mode", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: null,
+      targetIds: ["work-tab"],
+    });
+    const cdp = fakeLiveTargetsCdp(["work-tab"]);
+    const api = createTaskSpacesApi(cdp);
+    await api.closeTaskSpace(1);
+    assert.ok(!cdp.calls.some((call) => call.method === "Target.createTarget"));
   });
 
   it("keeps a launcher-created tab after the user navigates it", async () => {

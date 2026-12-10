@@ -284,6 +284,48 @@ export function createTaskSpacesApi(
   }
 
   /**
+   * Visible-on-demand only: before the last page target closes, leave a blank
+   * one behind so the window survives — agents cannot open a new one. The
+   * blank is recorded as the window anchor and retired again by
+   * closeUnusedWindowAnchor once a real tab exists, so it is only ever on
+   * screen while there is nothing else to show. Caller persists `state`.
+   */
+  async function keepWindowOpen(state, closingIds) {
+    if (!visibleOnDemand()) return false;
+    const closing = new Set(closingIds);
+    let live;
+    try {
+      live = await livePageTargets();
+    } catch {
+      return false;
+    }
+    if (![...closing].some((id) => live.has(id))) return false;
+    for (const id of live.keys()) if (!closing.has(id)) return false;
+    try {
+      const { targetId } = await cdp.call("Target.createTarget", {
+        url: "about:blank",
+        background: true,
+        focus: false,
+        newWindow: false,
+      });
+      if (!targetId) return false;
+      state.windowAnchorTargetId = targetId;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Close one space's tabs without letting the last window disappear. */
+  async function closeTargets(state, targetIds) {
+    const ids = [...(targetIds || [])];
+    await keepWindowOpen(state, ids);
+    for (const targetId of ids) {
+      await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
+    }
+  }
+
+  /**
    * Remove the exact blank tab created by `ego-browser --open` once a real
    * agent tab exists. Closing that creator-stamped anchor lets Chrome hide its
    * last window when the final task space closes, while a later task can map a
@@ -296,11 +338,6 @@ export function createTaskSpacesApi(
   async function closeUnusedWindowAnchor(state) {
     const targetId = state.windowAnchorTargetId;
     if (typeof targetId !== "string" || !targetId) return false;
-    if (visibleOnDemand()) {
-      // An existing launcher anchor now belongs to the manually opened window.
-      delete state.windowAnchorTargetId;
-      return false;
-    }
     if (
       state.spaces.some((space) => (space.targetIds || []).includes(targetId))
     ) {
@@ -308,16 +345,21 @@ export function createTaskSpacesApi(
       return false;
     }
 
-    let target;
+    let live;
     try {
-      target = (await livePageTargets()).get(targetId);
+      live = await livePageTargets();
     } catch {
       return false;
     }
+    const target = live.get(targetId);
     if (!target || !isBlankUrl(target.url)) {
       delete state.windowAnchorTargetId;
       return false;
     }
+    // Visible-on-demand: agents may not map a window, so the blank holds the
+    // only one open until a real tab shares it. keepWindowOpen re-creates it
+    // before that tab's window would close.
+    if (visibleOnDemand() && live.size < 2) return false;
     try {
       await cdp.call("Target.closeTarget", { targetId });
       delete state.windowAnchorTargetId;
@@ -428,9 +470,7 @@ export function createTaskSpacesApi(
     if (doomed.length === 0) return false;
 
     for (const space of doomed) {
-      for (const targetId of space.targetIds) {
-        await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
-      }
+      await closeTargets(state, space.targetIds);
       if (space.browserContextId) await disposeContext(space.browserContextId);
     }
 
@@ -520,9 +560,7 @@ export function createTaskSpacesApi(
     if (doomed.length === 0) return stamped;
 
     for (const space of doomed) {
-      for (const targetId of space.targetIds || []) {
-        await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
-      }
+      await closeTargets(state, space.targetIds);
       if (space.browserContextId) await disposeContext(space.browserContextId);
     }
 
@@ -1081,11 +1119,19 @@ export function createTaskSpacesApi(
   return {
     selectedContextId,
 
+    /** Keep the window alive ahead of a harness-authored Target.closeTarget. */
+    async keepWindowBeforeClose(targetId) {
+      if (!visibleOnDemand() || !targetId) return false;
+      return withStateLock(async (state) => {
+        const created = await keepWindowOpen(state, [targetId]);
+        if (created) await writeState(state);
+        return created;
+      });
+    },
+
     /** Remember only the blank target this launcher invocation created. */
     async rememberWindowAnchor(targetId) {
-      if (visibleOnDemand() || typeof targetId !== "string" || !targetId) {
-        return false;
-      }
+      if (typeof targetId !== "string" || !targetId) return false;
       return withStateLock(async (state) => {
         state.windowAnchorTargetId = targetId;
         await writeState(state);
@@ -1207,9 +1253,7 @@ export function createTaskSpacesApi(
         if (doomed.length === 0) return { closed: 0 };
 
         for (const space of doomed) {
-          for (const targetId of space.targetIds || []) {
-            await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
-          }
+          await closeTargets(state, space.targetIds);
           if (space.browserContextId) {
             await disposeContext(space.browserContextId);
           }
@@ -1251,9 +1295,7 @@ export function createTaskSpacesApi(
         if (doomed.length === 0) return { closed: 0, skipped };
 
         for (const space of doomed) {
-          for (const targetId of space.targetIds || []) {
-            await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
-          }
+          await closeTargets(state, space.targetIds);
           if (space.browserContextId) {
             await disposeContext(space.browserContextId);
           }
@@ -1350,9 +1392,7 @@ export function createTaskSpacesApi(
     async closeTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "closeTaskSpace");
-        for (const targetId of space.targetIds) {
-          await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
-        }
+        await closeTargets(state, space.targetIds);
         if (space.browserContextId) {
           // Also drops an opt-in isolated space's private cookie/storage jar.
           await disposeContext(space.browserContextId);
