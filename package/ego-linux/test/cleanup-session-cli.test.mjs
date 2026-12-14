@@ -124,8 +124,7 @@ test("--cleanup-session stops an exact-session Next development server", (t) =>
       if (server.exitCode !== null || server.signalCode !== null) resolve();
       else server.once("exit", resolve);
     });
-  }),
-);
+  }));
 
 test("--cleanup-session --tabs-only closes only this session's spaces and preserves its dev server", (t) =>
   withDevServer(t, async (env, server) => {
@@ -135,15 +134,21 @@ test("--cleanup-session --tabs-only closes only this session's spaces and preser
       const stopped = await runCli(["--stop"], env);
       assert.equal(stopped.code, 0, stopped.stderr);
     }
-  }),
-);
+  }));
 
 async function checkTabsOnly(env, server) {
   const otherEnv = { ...env, CODEX_THREAD_ID: `${env.CODEX_THREAD_ID}-other` };
   for (const owner of [env, otherEnv]) {
     const name = JSON.stringify(owner.CODEX_THREAD_ID);
-    const opened = await runCli(["nodejs", "--headless", "-e",
-      `const task = await taskSpace(${name}); await task.page("p1").goto("data:text/html,cleanup");`], owner);
+    const opened = await runCli(
+      [
+        "nodejs",
+        "--headless",
+        "-e",
+        `const task = await taskSpace(${name}); await task.page("p1").goto("data:text/html,cleanup");`,
+      ],
+      owner,
+    );
     assert.equal(opened.code, 0, opened.stderr);
   }
 
@@ -157,5 +162,8 @@ async function checkTabsOnly(env, server) {
 
   const stateFile = join(env.XDG_STATE_HOME, APP_DIR, "task-spaces.json");
   const state = JSON.parse(await readFile(stateFile, "utf8"));
-  assert.deepEqual(state.spaces.map((space) => space.session), [otherEnv.CODEX_THREAD_ID]);
+  assert.deepEqual(
+    state.spaces.map((space) => space.session),
+    [otherEnv.CODEX_THREAD_ID],
+  );
 }

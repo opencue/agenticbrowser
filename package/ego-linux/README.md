@@ -167,19 +167,19 @@ for the image setup; do not register a separate search MCP server.
 
 Commands this port adds (upstream's app has no equivalent):
 
-| Command                               | What it does                                                         |
-| ------------------------------------- | -------------------------------------------------------------------- |
-| `ego-browser --doctor [--json]`       | inspect installation and runtime state without starting the browser  |
-| `ego-browser --cleanup-session`       | close the current agent session's spaces and development servers     |
+| Command                                     | What it does                                                                                |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `ego-browser --doctor [--json]`             | inspect installation and runtime state without starting the browser                         |
+| `ego-browser --cleanup-session`             | close the current agent session's spaces and development servers                            |
 | `ego-browser --cleanup-session --tabs-only` | close just the current agent session's agent-owned spaces; suitable for an end-of-turn hook |
-| `ego-browser --status`                | connection state of the backing browser                              |
-| `ego-browser --open`                  | open the shared agent browser window                                 |
-| `ego-browser --spaces`                | open the Spaces overview panel                                       |
-| `ego-browser --prewarm-spaces`        | prepare Spaces without opening a window                              |
-| `ego-browser --stop`                  | terminate the backing browser and clear its profile lock             |
-| `ego-browser --import-chrome-profile` | copy your real Chrome profile in, so agent tasks inherit your logins |
-| `ego-browser --install-desktop-entry` | add it to your app launcher (Start Menu on Windows)                  |
-| `ego-browser --headless`              | run the backing browser headless (first launch only)                 |
+| `ego-browser --status`                      | connection state of the backing browser                                                     |
+| `ego-browser --open`                        | open the shared agent browser window                                                        |
+| `ego-browser --spaces`                      | open the Spaces overview panel                                                              |
+| `ego-browser --prewarm-spaces`              | prepare Spaces without opening a window                                                     |
+| `ego-browser --stop`                        | terminate the backing browser and clear its profile lock                                    |
+| `ego-browser --import-chrome-profile`       | copy your real Chrome profile in, so agent tasks inherit your logins                        |
+| `ego-browser --install-desktop-entry`       | add it to your app launcher (Start Menu on Windows)                                         |
+| `ego-browser --headless`                    | run the backing browser headless (first launch only)                                        |
 
 ### Open windows only on demand
 
