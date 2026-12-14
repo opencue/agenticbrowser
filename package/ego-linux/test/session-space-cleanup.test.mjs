@@ -83,6 +83,71 @@ async function seed() {
 }
 
 describe("session cleanup: task-space ownership", () => {
+  it("retains a live failed-close target for another cleanup attempt", async () => {
+    await seed();
+    let attempts = 0;
+    const api = createTaskSpacesApi({
+      async call(method) {
+        if (method === "Target.closeTarget") return { success: ++attempts > 1 };
+        if (method === "Target.getTargets") {
+          return {
+            targetInfos: [
+              { targetId: "survivor", type: "page", url: "about:blank" },
+            ],
+          };
+        }
+        return {};
+      },
+    });
+    const cleanup = api.prepareFailedTaskSpaceCleanup();
+    const created = await api.createTaskSpace("retry close");
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    state.spaces.find(({ id }) => id === created.id).targetIds = ["survivor"];
+    await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
+    assert.equal(await cleanup(created.id), "partial");
+    const preserved = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.deepEqual(
+      preserved.spaces.find(({ id }) => id === created.id)?.targetIds,
+      ["survivor"],
+    );
+    assert.equal(await cleanup(created.id), true);
+    assert.equal(attempts, 2);
+  });
+
+  it("only closes a failed space allocated after this run began in this browser invocation", async () => {
+    await seed();
+    const calls = [];
+    const api = createTaskSpacesApi(fakeCdp(calls));
+    const retained = await api.createTaskSpace("retained by an earlier run");
+    const cleanupFailedTaskSpace = api.prepareFailedTaskSpaceCleanup();
+    const failed = await api.createTaskSpace("failed run");
+    const handedOff = await api.createTaskSpace("now belongs to the user");
+    const shared = await api.createTaskSpace("adopted in another process");
+    const otherApi = createTaskSpacesApi(fakeCdp(calls));
+    await otherApi.useTaskSpace(shared.id);
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    state.spaces.find(({ id }) => id === failed.id).targetIds = ["failed-tab"];
+    state.spaces.find(({ id }) => id === handedOff.id).ownership =
+      "agentDelegatedToUser";
+    await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
+
+    assert.equal(
+      await cleanupFailedTaskSpace(1),
+      false,
+      "pre-existing agent tab",
+    );
+    assert.equal(await cleanupFailedTaskSpace(4), false, "user-created space");
+    assert.equal(await cleanupFailedTaskSpace(retained.id), false);
+    assert.equal(await cleanupFailedTaskSpace(shared.id), false);
+    assert.equal(await cleanupFailedTaskSpace(handedOff.id), false);
+    assert.equal(await cleanupFailedTaskSpace(failed.id), true);
+    assert.equal(await cleanupFailedTaskSpace(failed.id), false, "idempotent");
+    assert.deepEqual(
+      calls.filter(([method]) => method === "Target.closeTarget"),
+      [["Target.closeTarget", { targetId: "failed-tab" }]],
+    );
+  });
+
   it("closes only agent-owned spaces created by the exact session", async () => {
     await seed();
     const calls = [];

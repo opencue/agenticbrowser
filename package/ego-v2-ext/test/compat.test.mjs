@@ -166,12 +166,13 @@ describe("v1 compatibility layer", () => {
     runtime = makeFakeRuntime();
   });
 
-  function createCompat() {
+  function createCompat(overrides = {}) {
     return createCompatInstance({
       taskSpace: runtime.taskSpace,
       claimTaskSpace: runtime.claimTaskSpace,
       takeOverTaskSpace: runtime.takeOverTaskSpace,
       listTaskSpaces: runtime.listTaskSpaces,
+      ...overrides,
     });
   }
 
@@ -279,7 +280,222 @@ describe("v1 compatibility layer", () => {
       setDefaultTimeout(undefined);
     });
 
-    it("does NOT call finish on error", async () => {
+    it("asks the port to clean up a failed one-shot run without hiding the original error", async () => {
+      const tried = [];
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async (id) => {
+          tried.push(id);
+          throw new Error("transport lost during cleanup");
+        },
+      });
+      const original = new Error("navigation timed out");
+      await assert.rejects(
+        globals.taskSpaces.run("retry", async () => {
+          throw original;
+        }),
+        (error) => error === original,
+      );
+      assert.deepEqual(tried, [runtime.createdSpaces.get("retry").spaceId]);
+    });
+
+    it("does not request failure cleanup for a handoff, hard stop, or an explicitly kept space", async () => {
+      const tried = [];
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async (id) => tried.push(id),
+      });
+      for (const [name, options, ownership, message] of [
+        ["handoff", {}, "agentDelegatedToUser", "test failure"],
+        ["hard stop", {}, "agent", "EGO_TASK_SPACE: user is controlling"],
+        ["debug", { complete: false }, "agent", "test failure"],
+        ["keep", { keep: ["p1"] }, "agent", "test failure"],
+      ]) {
+        const original = new Error(message);
+        await assert.rejects(
+          globals.taskSpaces.run(
+            name,
+            async (task) => {
+              task.ownership = ownership;
+              throw original;
+            },
+            options,
+          ),
+          (error) => error === original,
+        );
+      }
+      assert.deepEqual(tried, []);
+    });
+
+    it("keeps a retained task reusable, and retries a cleaned-up task in a fresh space", async () => {
+      const tried = [];
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async (id) => {
+          tried.push(id);
+          if (runtime.createdSpaces.get("retry")?.spaceId !== id) return false;
+          runtime.createdSpaces.delete("retry");
+          return true;
+        },
+      });
+      const original = new Error("test failure");
+      const fail = async () => {
+        throw original;
+      };
+      const { task: retained } = await globals.taskSpaces.run(
+        "retain",
+        async () => {},
+        { complete: false },
+      );
+      await assert.rejects(
+        globals.taskSpaces.run("retain", fail),
+        (error) => error === original,
+      );
+      assert.equal(await globals.taskSpaces.useOrCreate("retain"), retained);
+      assert.deepEqual(tried, []);
+
+      await assert.rejects(
+        globals.taskSpaces.run("not closed", fail),
+        (error) => error === original,
+      );
+      assert.equal(
+        await globals.taskSpaces.useOrCreate("not closed"),
+        runtime.createdSpaces.get("not closed"),
+      );
+
+      await assert.rejects(
+        globals.taskSpaces.run("retry", fail),
+        (error) => error === original,
+      );
+      const retry = await globals.taskSpaces.useOrCreate("retry");
+      assert.notEqual(retry.spaceId, tried.at(-1));
+      assert.equal(retry, runtime.createdSpaces.get("retry"));
+    });
+
+    it("restores the scoped timeout if the keep option cannot be read", async () => {
+      const { globals } = createCompat();
+      await assert.rejects(
+        globals.taskSpaces.run("bad keep", async () => {}, {
+          timeout: 5000,
+          get keep() {
+            throw new Error("bad keep option");
+          },
+        }),
+        /bad keep option/,
+      );
+      assert.equal(getDefaultTimeout(), undefined);
+      assert.equal(runtime.createdSpaces.get("bad keep")._finished, false);
+    });
+
+    it("resolves keep after the callback and ignores it for incomplete runs", async () => {
+      const { globals } = createCompat();
+      const options = {};
+      const { task } = await globals.taskSpaces.run(
+        "late keep",
+        async () => {
+          options.keep = ["p1"];
+        },
+        options,
+      );
+      assert.deepEqual(task._keep, ["p1"]);
+      await globals.taskSpaces.run("hold", async () => {}, {
+        complete: false,
+        get keep() {
+          assert.fail("unused keep option");
+        },
+      });
+    });
+
+    it("a shared task cannot be closed by the run that originally opened it", async () => {
+      const tried = [];
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async (id) => {
+          tried.push(id);
+          return true;
+        },
+      });
+      await assert.rejects(
+        globals.taskSpaces.run("shared", async (original) => {
+          const { task } = await globals.taskSpaces.run(
+            "shared",
+            async () => {},
+            { complete: false },
+          );
+          assert.equal(task, original);
+          throw new Error("outer failure");
+        }),
+        /outer failure/,
+      );
+      assert.equal(
+        await globals.taskSpaces.useOrCreate("shared"),
+        runtime.createdSpaces.get("shared"),
+      );
+      assert.deepEqual(tried, []);
+    });
+
+    it("waits for in-flight failure cleanup before acquiring the same name", async () => {
+      const started = Promise.withResolvers();
+      const finish = Promise.withResolvers();
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async (id) => {
+          started.resolve(id);
+          await finish.promise;
+          runtime.createdSpaces.delete("shared");
+          return true;
+        },
+      });
+      const failed = assert.rejects(
+        globals.taskSpaces.run(
+          "shared",
+          async () => {
+            throw new Error("outer failure");
+          },
+          { timeout: 200 },
+        ),
+        /outer failure/,
+      );
+      const oldId = await started.promise;
+      let acquired = false;
+      const reopened = globals.taskSpaces.run(
+        "shared",
+        async (task) => {
+          acquired = true;
+          assert.equal(getDefaultTimeout(), 500);
+          return task;
+        },
+        { timeout: 500, complete: false },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      try {
+        assert.equal(acquired, false);
+      } finally {
+        finish.resolve();
+      }
+      assert.notEqual((await reopened).task.spaceId, oldId);
+      await failed;
+      assert.equal(getDefaultTimeout(), undefined);
+    });
+
+    it("forgets the cached handle when cleanup fails after removing the space", async () => {
+      const original = new Error("navigation failure");
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async () => {
+          runtime.createdSpaces.delete("partial cleanup");
+          throw new Error("state write failed");
+        },
+      });
+      let oldId;
+      await assert.rejects(
+        globals.taskSpaces.run("partial cleanup", async (task) => {
+          oldId = task.spaceId;
+          throw original;
+        }),
+        (error) => error === original,
+      );
+      assert.notEqual(
+        (await globals.taskSpaces.useOrCreate("partial cleanup")).spaceId,
+        oldId,
+      );
+    });
+
+    it("keeps the existing behavior on runtimes without failure cleanup", async () => {
       const { globals } = createCompat();
       let error;
       try {

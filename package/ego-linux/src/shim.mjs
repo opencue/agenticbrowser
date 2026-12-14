@@ -254,6 +254,7 @@ export async function createEgoShim({
     },
     completeTaskSpace: taskSpaces.completeTaskSpace,
     closeTaskSpace: taskSpaces.closeTaskSpace,
+    prepareFailedTaskSpaceCleanup: taskSpaces.prepareFailedTaskSpaceCleanup,
 
     // --- The agent's cursor -------------------------------------------------
     animationHighlightMouseToPosition: (x, y) => cursor.moveTo(x, y),

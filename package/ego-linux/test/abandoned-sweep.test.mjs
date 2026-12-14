@@ -62,6 +62,7 @@ async function seed(createdAgo) {
           createdAt: at,
           touchedAt: at,
           ownership: "agent",
+          createdBy: "agent",
           targetIds: ["t-anchor"],
           urls: ["about:blank"],
         },
@@ -92,6 +93,42 @@ async function sweep(api) {
 }
 
 describe("a space swept for never being used says so", () => {
+  it("only reaps inactive, agent-created placeholders, including targetless ones", async () => {
+    delete process.env.EGO_LINUX_SPACE_ABANDONED_SEC;
+    await seed(5 * 60 * SECOND);
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    const anchor = state.spaces[0];
+    anchor.createdBy = "user";
+    state.spaces.push(
+      {
+        ...anchor,
+        id: 45,
+        name: "targetless",
+        createdBy: "agent",
+        pendingFirstTab: true,
+        targetIds: [],
+      },
+      {
+        ...anchor,
+        id: 46,
+        name: "recently reused",
+        createdBy: "agent",
+        pendingFirstTab: true,
+        targetIds: [],
+        touchedAt: Date.now(),
+      },
+    );
+    await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
+    const closed = [];
+    const after = await sweep(createTaskSpacesApi(fakeCdp(closed)));
+    assert.deepEqual(
+      after.spaces.map(({ id }) => id),
+      [44, 48, 46],
+    );
+    assert.deepEqual(closed, [], "the user's blank tab is never closed");
+    assert.equal(after.closedSpaces.at(-1)?.name, "targetless");
+  });
+
   it("does not mark the selected blank space used by another tab", async () => {
     await seed(5 * SECOND);
     const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));

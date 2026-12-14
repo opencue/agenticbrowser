@@ -328,12 +328,46 @@ export function createTaskSpacesApi(
   }
 
   /** Close one space's tabs without letting the last window disappear. */
-  async function closeTargets(state, targetIds) {
+  async function closeTargets(state, targetIds, beforeClose) {
     const ids = [...(targetIds || [])];
     await keepWindowOpen(state, ids);
+    if (beforeClose) await beforeClose();
+    const failed = [];
     for (const targetId of ids) {
-      await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
+      const result = await cdp
+        .call("Target.closeTarget", { targetId })
+        .catch(() => ({ success: false }));
+      if (result?.success === false) failed.push(targetId);
     }
+    return failed;
+  }
+
+  async function removeSpace(state, space) {
+    const failed = await closeTargets(state, space.targetIds, async () => {
+      // Keep target ownership durable until closure succeeds. If the final
+      // write fails, reconciliation will discard closed targets, not live ones.
+      delete space.pendingFirstTab;
+      await writeState(state);
+    });
+    if (failed.length > 0) {
+      const live = await livePageTargets().catch(() => null);
+      const remaining = live ? failed.filter((id) => live.has(id)) : failed;
+      if (remaining.length) {
+        space.targetIds = remaining;
+        space.activeTargetId = remaining.includes(space.activeTargetId)
+          ? space.activeTargetId
+          : remaining[0];
+        await writeState(state);
+        return false;
+      }
+    }
+    if (space.browserContextId) await disposeContext(space.browserContextId);
+    state.spaces = state.spaces.filter((candidate) => candidate !== space);
+    if (state.selectedId === space.id) state.selectedId = null;
+    await writeState(state);
+    if (pinnedSpaceId === space.id) pinnedSpaceId = null;
+    createdSpaceIds.delete(space.id);
+    return true;
   }
 
   /**
@@ -463,8 +497,8 @@ export function createTaskSpacesApi(
    * windows across the desktop, which is what users actually notice.
    *
    * Only a space that is not selected, has *never* held a real page, holds
-   * nothing but about:blank, and has had a grace period to receive its first
-   * one is swept. "Never held a page" is the load-bearing condition: a tab is
+   * only about:blank (or is waiting for its first tab) is swept after a grace
+   * period. "Never held a page" is the load-bearing condition: a tab is
    * momentarily about:blank on every navigation, so judging by the current url
    * alone would delete a working space mid-goto.
    *
@@ -478,14 +512,15 @@ export function createTaskSpacesApi(
     const now = Date.now();
     const doomed = state.spaces.filter((space) => {
       if (space.id === effectiveSelectedId(state)) return false;
-      if (space.ownership !== "agent") return false;
+      if (space.ownership !== "agent" || space.createdBy !== "agent")
+        return false;
       // Ever held a real page => not abandoned, only between pages.
       if (space.lastContentAt) return false;
-      if (!space.createdAt || now - space.createdAt < ABANDONED_AFTER_MS)
-        return false;
-      const tabs = (space.targetIds || [])
-        .map((id) => live.get(id))
-        .filter(Boolean);
+      const lastUse = space.touchedAt || space.createdAt;
+      if (!lastUse || now - lastUse < ABANDONED_AFTER_MS) return false;
+      const ids = space.targetIds || [];
+      if (ids.length === 0) return space.pendingFirstTab === true;
+      const tabs = ids.map((id) => live.get(id)).filter(Boolean);
       if (tabs.length === 0) return false;
       return tabs.every((target) => target.url === "about:blank");
     });
@@ -1302,6 +1337,26 @@ export function createTaskSpacesApi(
       });
     },
 
+    /** One-shot failures may close only spaces this invocation allocated after the run began. */
+    prepareFailedTaskSpaceCleanup() {
+      const alreadyCreated = new Set(createdSpaceIds);
+      return async (id, stillExclusive = () => true) => {
+        if (alreadyCreated.has(id) || !createdSpaceIds.has(id)) return false;
+        return withStateLock(async (state) => {
+          const space = state.spaces.find((candidate) => candidate.id === id);
+          if (
+            !stillExclusive() ||
+            space?.createdBy !== "agent" ||
+            space.ownership !== "agent" ||
+            space.reusedByAnotherInvocation
+          ) {
+            return false;
+          }
+          return (await removeSpace(state, space)) ? true : "partial";
+        });
+      };
+    },
+
     /** Close every still-agent-owned space created by one exact session. */
     async cleanupAgentSessionSpaces(session) {
       if (typeof session !== "string" || !session) {
@@ -1337,6 +1392,9 @@ export function createTaskSpacesApi(
     async useTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "useTaskSpace");
+        if (!createdSpaceIds.has(space.id)) {
+          space.reusedByAnotherInvocation = true;
+        }
         const readOnly = !isPanelProcess() && isUserControlled(space);
         state.selectedId = space.id;
         pinnedSpaceId = space.id;
@@ -1415,17 +1473,11 @@ export function createTaskSpacesApi(
     async closeTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "closeTaskSpace");
-        await closeTargets(state, space.targetIds);
-        if (space.browserContextId) {
-          // Also drops an opt-in isolated space's private cookie/storage jar.
-          await disposeContext(space.browserContextId);
+        if (!(await removeSpace(state, space))) {
+          return {
+            error: "Some task space tabs could not be closed. Try again.",
+          };
         }
-        state.spaces = state.spaces.filter(
-          (candidate) => candidate.id !== space.id,
-        );
-        if (state.selectedId === space.id) state.selectedId = null;
-        if (pinnedSpaceId === space.id) pinnedSpaceId = null;
-        await writeState(state);
         return { done: true };
       });
     },

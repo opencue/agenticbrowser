@@ -559,6 +559,14 @@ intermediate steps do not need to remain open.
 
 After `finish()`, do not operate any Page in the same script.
 
+For retries within one browser task, reuse the same TaskSpace and Page; do not
+open a new tab for each attempt. When using the compatibility
+`taskSpaces.run(...)` helper for a one-shot check, the Linux/Windows port also
+attempts to close a newly allocated, exclusively used, agent-owned space on
+ordinary callback failures. Hard stops, shared spaces, explicitly kept spaces,
+earlier rounds' spaces, and user handoffs skip this cleanup. Use
+`{ complete: false }` only if you intend to resume that same space yourself.
+
 ## User control
 
 Stop when the user takes control or the space is inactive or unassigned. Do not

@@ -66,6 +66,7 @@ function createCompatInstance({
   claimTaskSpace,
   takeOverTaskSpace,
   listTaskSpaces,
+  prepareFailedTaskSpaceCleanup,
   siteSkills,
   siteSkillsForUrl,
   runSiteTool,
@@ -77,6 +78,9 @@ function createCompatInstance({
   // One Page object is kept: v2 holds mouse/keyboard state on the instance.
   let activePage = null;
   const pendingTasks = new Map();
+  const failureCleanupOwners = new Map();
+  const acquiredSpaceIds = new Set();
+  const closingFailedSpaces = new Map();
   let pendingPage = null;
 
   function reset() {
@@ -132,6 +136,12 @@ function createCompatInstance({
    * creates a default task space named "default".
    */
   async function getOrCreateCurrentTask(nameOrId) {
+    // A caller arriving after failure cleanup has started must not receive the
+    // cached handle for a space whose tabs could already be closing.
+    let closing;
+    while ((closing = pendingFailedCleanup(nameOrId))) {
+      await closing;
+    }
     if (refersToCurrent(nameOrId)) return currentTask;
     const name = nameOrId ?? "default";
     let pending = pendingTasks.get(name);
@@ -142,6 +152,10 @@ function createCompatInstance({
       pendingTasks.set(name, pending);
     }
     return pending;
+  }
+
+  function pendingFailedCleanup(nameOrId) {
+    return closingFailedSpaces.get(nameOrId ?? currentTask?.id ?? "default");
   }
 
   async function ensurePage() {
@@ -308,26 +322,85 @@ function createCompatInstance({
   function createTaskSpacesObject() {
     return {
       async useOrCreate(nameOrId) {
-        return getOrCreateCurrentTask(nameOrId);
+        const task = await getOrCreateCurrentTask(nameOrId);
+        const id = task.spaceId ?? task.id;
+        acquiredSpaceIds.add(id);
+        failureCleanupOwners.delete(id);
+        return task;
       },
 
       async run(nameOrId, fn, options = {}) {
         if (typeof fn !== "function") {
           throw new Error("taskSpaces.run requires a callback function");
         }
+        let closing;
+        while ((closing = pendingFailedCleanup(nameOrId))) await closing;
         // v1: { timeout } narrows the page helpers' timeout for the callback only.
         const scoped =
           options.timeout !== undefined && options.timeout !== null;
         const previous = scoped
           ? setDefaultTimeout(options.timeout)
           : undefined;
-        let task, result;
-        try {
-          task = await getOrCreateCurrentTask(nameOrId);
-          // On error the space is left open for debugging, as in v1.
-          result = await fn(task);
-        } finally {
+        const run = Symbol();
+        let task, result, id, cleanupFailedTaskSpace;
+        const stillExclusive = () => failureCleanupOwners.get(id) === run;
+        let restoreTimeout = () => {
           if (scoped) setDefaultTimeout(previous);
+          restoreTimeout = () => {};
+        };
+        try {
+          if (
+            !refersToCurrent(nameOrId) &&
+            !pendingTasks.has(nameOrId ?? "default")
+          ) {
+            cleanupFailedTaskSpace = prepareFailedTaskSpaceCleanup?.();
+          }
+          task = await getOrCreateCurrentTask(nameOrId);
+          id = task.spaceId ?? task.id;
+          // An explicit reuse makes the original run ineligible for cleanup.
+          if (cleanupFailedTaskSpace && !acquiredSpaceIds.has(id)) {
+            failureCleanupOwners.set(id, run);
+          } else {
+            failureCleanupOwners.delete(id);
+          }
+          acquiredSpaceIds.add(id);
+          result = await fn(task);
+        } catch (error) {
+          restoreTimeout();
+          if (
+            !isHardStopError(error) &&
+            task?.ownership === "agent" &&
+            stillExclusive()
+          ) {
+            try {
+              if (options.complete !== false) {
+                const keep = toV2Keep(options.keep);
+                if (Array.isArray(keep) && keep.length === 0) {
+                  const cleanup = Promise.resolve()
+                    .then(async () => {
+                      // Partial closure also requires fresh page discovery.
+                      if (await cleanupFailedTaskSpace(id, stillExclusive)) {
+                        release(task);
+                      }
+                    })
+                    .catch(() => release(task));
+                  const keys = new Set([id, task.name, nameOrId ?? "default"]);
+                  for (const key of keys) closingFailedSpaces.set(key, cleanup);
+                  try {
+                    await cleanup;
+                  } finally {
+                    for (const key of keys) closingFailedSpaces.delete(key);
+                  }
+                }
+              }
+            } catch {
+              // Never mask the browser failure with a cleanup error.
+            }
+          }
+          throw error;
+        } finally {
+          if (stillExclusive()) failureCleanupOwners.delete(id);
+          restoreTimeout();
         }
 
         let completion;
@@ -435,7 +508,11 @@ function createCompatInstance({
  */
 export function installCompat(params) {
   const target = globalThis;
-  const { globals, _internals } = createCompatInstance(params);
+  const { globals, _internals } = createCompatInstance({
+    ...params,
+    prepareFailedTaskSpaceCleanup:
+      target.ego?.prepareFailedTaskSpaceCleanup?.bind(target.ego),
+  });
 
   // Only define globals if not already present (never shadow v2 names)
   for (const [name, value] of Object.entries(globals)) {
