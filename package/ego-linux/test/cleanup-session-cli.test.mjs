@@ -78,7 +78,7 @@ test("--cleanup-session --tabs-only closes only this session's spaces and preser
   await writeFile(standIn, "setTimeout(() => {}, 60_000);\n");
   const env = {
     ...process.env,
-    EGO_BROWSER_SESSION_ID: marker,
+    CODEX_THREAD_ID: marker,
     EGO_BROWSER_STATE_DIR: join(sandbox, "ego-browser-state"),
     EGO_LINUX_CDP_URL: "",
     EGO_LINUX_NOTIFY: "0",
@@ -86,6 +86,10 @@ test("--cleanup-session --tabs-only closes only this session's spaces and preser
     XDG_STATE_HOME: join(sandbox, "state"),
     EGO_LINUX_PROFILE: join(sandbox, "profile"),
   };
+  // Exercise Codex discovery even when the test itself runs inside an agent.
+  delete env.EGO_BROWSER_SESSION_ID;
+  delete env.CLAUDE_CODE_SESSION_ID;
+  delete env.CODEX_SESSION_ID;
   const server = spawn(
     process.execPath,
     [standIn, join(sandbox, "node_modules/next/dist/bin/next"), "dev"],
@@ -97,11 +101,11 @@ test("--cleanup-session --tabs-only closes only this session's spaces and preser
   });
 
   try {
-    const otherEnv = { ...env, EGO_BROWSER_SESSION_ID: `${marker}-other` };
-    const openSpace = ["nodejs", "--headless", "-e",
-      'const task = await taskSpace("cleanup fixture"); await task.page("p1").goto("data:text/html,cleanup");'];
+    const otherEnv = { ...env, CODEX_THREAD_ID: `${marker}-other` };
     for (const owner of [env, otherEnv]) {
-      const opened = await runCli(openSpace, owner);
+      const name = JSON.stringify(owner.CODEX_THREAD_ID);
+      const opened = await runCli(["nodejs", "--headless", "-e",
+        `const task = await taskSpace(${name}); await task.page("p1").goto("data:text/html,cleanup");`], owner);
       assert.equal(opened.code, 0, opened.stderr);
     }
 
