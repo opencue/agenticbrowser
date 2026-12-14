@@ -78,7 +78,7 @@ test("--cleanup-session stops an exact-session Next development server", async (
   await writeFile(standIn, "setTimeout(() => {}, 60_000);\n");
   const env = {
     ...process.env,
-    CODEX_THREAD_ID: marker,
+    EGO_BROWSER_SESSION_ID: marker,
     XDG_DATA_HOME: join(sandbox, "data"),
     XDG_STATE_HOME: join(sandbox, "state"),
     EGO_LINUX_PROFILE: join(sandbox, "profile"),
@@ -94,6 +94,12 @@ test("--cleanup-session stops an exact-session Next development server", async (
   });
 
   try {
+    const tabsOnly = await runCli(["--cleanup-session", "--tabs-only"], env);
+    assert.equal(tabsOnly.code, 0, tabsOnly.stderr);
+    assert.equal(JSON.parse(tabsOnly.stdout).serversMatched, 0);
+    assert.equal(server.exitCode, null);
+    assert.equal(server.signalCode, null);
+
     const result = await runCli(["--cleanup-session"], env);
     assert.equal(result.code, 0, result.stderr);
     const receipt = JSON.parse(result.stdout);
