@@ -89,8 +89,9 @@ Port commands:
   --doctor [--json]         inspect installation and runtime state without
                             starting or attaching to the browser
   --status                  show the backing browser's connection state
-  --cleanup-session         close this agent session's spaces and stop its
-                            recognised Next, Vite, and React dev servers
+  --cleanup-session [--tabs-only]
+                            close this agent session's agent-owned spaces;
+                            without --tabs-only, also stop its recognised dev servers
   --open                    open the shared agent browser window
   --spaces                  open the Spaces overview panel
   --prewarm-spaces          prepare Spaces without opening a window
@@ -721,7 +722,9 @@ async function main() {
     } catch (error) {
       spaceError = String(error?.message || error);
     }
-    const servers = await stopSessionDevServers(session);
+    const servers = argv.includes("--tabs-only")
+      ? { matched: 0, signaled: 0, stopped: 0, pids: [], remaining: [] }
+      : await stopSessionDevServers(session);
     process.stdout.write(
       `${JSON.stringify({
         session,
