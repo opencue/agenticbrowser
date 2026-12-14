@@ -332,21 +332,42 @@ export function createTaskSpacesApi(
     const ids = [...(targetIds || [])];
     await keepWindowOpen(state, ids);
     if (beforeClose) await beforeClose();
+    const failed = [];
     for (const targetId of ids) {
-      await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
+      const result = await cdp
+        .call("Target.closeTarget", { targetId })
+        .catch(() => ({ success: false }));
+      if (result?.success === false) failed.push(targetId);
     }
+    return failed;
   }
 
-  async function removeSpace(state, space) {
-    await closeTargets(state, space.targetIds, async () => {
+  async function removeSpace(state, space, { retryFailed = false } = {}) {
+    const selected = state.selectedId === space.id;
+    const failed = await closeTargets(state, space.targetIds, async () => {
       state.spaces = state.spaces.filter((candidate) => candidate !== space);
-      if (state.selectedId === space.id) state.selectedId = null;
+      if (selected) state.selectedId = null;
       // Do not destroy the persisted space's targets unless removal is durable.
       await writeState(state);
-      if (pinnedSpaceId === space.id) pinnedSpaceId = null;
-      createdSpaceIds.delete(space.id);
     });
+    if (retryFailed && failed.length > 0) {
+      const live = await livePageTargets().catch(() => null);
+      const remaining = live ? failed.filter((id) => live.has(id)) : failed;
+      if (remaining.length) {
+        space.targetIds = remaining;
+        space.activeTargetId = remaining.includes(space.activeTargetId)
+          ? space.activeTargetId
+          : remaining[0];
+        state.spaces.push(space);
+        if (selected) state.selectedId = space.id;
+        await writeState(state);
+        return false;
+      }
+    }
+    if (pinnedSpaceId === space.id) pinnedSpaceId = null;
+    createdSpaceIds.delete(space.id);
     if (space.browserContextId) await disposeContext(space.browserContextId);
+    return true;
   }
 
   /**
@@ -1331,8 +1352,7 @@ export function createTaskSpacesApi(
           ) {
             return false;
           }
-          await removeSpace(state, space);
-          return true;
+          return removeSpace(state, space, { retryFailed: true });
         });
       };
     },

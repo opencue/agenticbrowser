@@ -83,6 +83,37 @@ async function seed() {
 }
 
 describe("session cleanup: task-space ownership", () => {
+  it("retains a live failed-close target for another cleanup attempt", async () => {
+    await seed();
+    let attempts = 0;
+    const api = createTaskSpacesApi({
+      async call(method) {
+        if (method === "Target.closeTarget") return { success: ++attempts > 1 };
+        if (method === "Target.getTargets") {
+          return {
+            targetInfos: [
+              { targetId: "survivor", type: "page", url: "about:blank" },
+            ],
+          };
+        }
+        return {};
+      },
+    });
+    const cleanup = api.prepareFailedTaskSpaceCleanup();
+    const created = await api.createTaskSpace("retry close");
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    state.spaces.find(({ id }) => id === created.id).targetIds = ["survivor"];
+    await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
+    assert.equal(await cleanup(created.id), false);
+    const preserved = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.deepEqual(
+      preserved.spaces.find(({ id }) => id === created.id)?.targetIds,
+      ["survivor"],
+    );
+    assert.equal(await cleanup(created.id), true);
+    assert.equal(attempts, 2);
+  });
+
   it("only closes a failed space allocated after this run began in this browser invocation", async () => {
     await seed();
     const calls = [];
