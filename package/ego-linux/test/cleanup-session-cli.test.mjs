@@ -67,14 +67,14 @@ test("--cleanup-session is a safe no-op without an agent session", async () => {
   }
 });
 
-test("--cleanup-session --tabs-only closes only this session's spaces and preserves its dev server", async (t) => {
+async function withDevServer(t, run) {
   if (process.platform === "win32") {
     t.skip("procfs ownership proof is POSIX-only");
     return;
   }
   const sandbox = await mkdtemp(join(tmpdir(), "ego-cleanup-server-cli-"));
   const standIn = join(sandbox, "standin.mjs");
-  const marker = `cleanup-cli-${process.pid}-${Date.now()}`;
+  const marker = sandbox;
   await writeFile(standIn, "setTimeout(() => {}, 60_000);\n");
   const env = {
     ...process.env,
@@ -95,36 +95,26 @@ test("--cleanup-session --tabs-only closes only this session's spaces and preser
     [standIn, join(sandbox, "node_modules/next/dist/bin/next"), "dev"],
     { env, stdio: "ignore" },
   );
-  await new Promise((resolve, reject) => {
-    server.once("spawn", resolve);
-    server.once("error", reject);
-  });
-
   try {
-    const otherEnv = { ...env, CODEX_THREAD_ID: `${marker}-other` };
-    for (const owner of [env, otherEnv]) {
-      const name = JSON.stringify(owner.CODEX_THREAD_ID);
-      const opened = await runCli(["nodejs", "--headless", "-e",
-        `const task = await taskSpace(${name}); await task.page("p1").goto("data:text/html,cleanup");`], owner);
-      assert.equal(opened.code, 0, opened.stderr);
+    await new Promise((resolve, reject) => {
+      server.once("spawn", resolve);
+      server.once("error", reject);
+    });
+    await run(env, server);
+  } finally {
+    if (server.pid && server.exitCode === null && server.signalCode === null) {
+      server.kill("SIGKILL");
     }
+    await rm(sandbox, { recursive: true, force: true });
+  }
+}
 
-    const tabsOnly = await runCli(["--cleanup-session", "--tabs-only"], env);
-    assert.equal(tabsOnly.code, 0, tabsOnly.stderr);
-    const tabsReceipt = JSON.parse(tabsOnly.stdout);
-    assert.equal(tabsReceipt.spacesClosed, 1);
-    assert.equal(tabsReceipt.serversMatched, 0);
-    assert.equal(server.exitCode, null);
-    assert.equal(server.signalCode, null);
-
-    const otherCleanup = await runCli(["--cleanup-session", "--tabs-only"], otherEnv);
-    assert.equal(otherCleanup.code, 0, otherCleanup.stderr);
-    assert.equal(JSON.parse(otherCleanup.stdout).spacesClosed, 1, "other session's space survived");
-
+test("--cleanup-session stops an exact-session Next development server", (t) =>
+  withDevServer(t, async (env, server) => {
     const result = await runCli(["--cleanup-session"], env);
     assert.equal(result.code, 0, result.stderr);
     const receipt = JSON.parse(result.stdout);
-    assert.equal(receipt.spacesClosed, 0);
+    assert.equal(receipt.session, env.CODEX_THREAD_ID);
     assert.equal(receipt.serversMatched, 1);
     assert.equal(receipt.serversSignaled, 1);
     assert.equal(receipt.serversStopped, 1);
@@ -134,11 +124,37 @@ test("--cleanup-session --tabs-only closes only this session's spaces and preser
       if (server.exitCode !== null || server.signalCode !== null) resolve();
       else server.once("exit", resolve);
     });
-  } finally {
-    await runCli(["--stop"], env).catch(() => {});
-    if (server.exitCode === null && server.signalCode === null) {
-      server.kill("SIGKILL");
+  }),
+);
+
+test("--cleanup-session --tabs-only closes only this session's spaces and preserves its dev server", (t) =>
+  withDevServer(t, async (env, server) => {
+    try {
+      await checkTabsOnly(env, server);
+    } finally {
+      await runCli(["--stop"], env).catch(() => {});
     }
-    await rm(sandbox, { recursive: true, force: true });
+  }),
+);
+
+async function checkTabsOnly(env, server) {
+  const otherEnv = { ...env, CODEX_THREAD_ID: `${env.CODEX_THREAD_ID}-other` };
+  for (const owner of [env, otherEnv]) {
+    const name = JSON.stringify(owner.CODEX_THREAD_ID);
+    const opened = await runCli(["nodejs", "--headless", "-e",
+      `const task = await taskSpace(${name}); await task.page("p1").goto("data:text/html,cleanup");`], owner);
+    assert.equal(opened.code, 0, opened.stderr);
   }
-});
+
+  const tabsOnly = await runCli(["--cleanup-session", "--tabs-only"], env);
+  assert.equal(tabsOnly.code, 0, tabsOnly.stderr);
+  const tabsReceipt = JSON.parse(tabsOnly.stdout);
+  assert.equal(tabsReceipt.spacesClosed, 1);
+  assert.equal(tabsReceipt.serversMatched, 0);
+  assert.equal(server.exitCode, null);
+  assert.equal(server.signalCode, null);
+
+  const otherCleanup = await runCli(["--cleanup-session", "--tabs-only"], otherEnv);
+  assert.equal(otherCleanup.code, 0, otherCleanup.stderr);
+  assert.equal(JSON.parse(otherCleanup.stdout).spacesClosed, 1, "other session's space survived");
+}
