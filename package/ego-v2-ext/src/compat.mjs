@@ -378,6 +378,7 @@ function createCompatInstance({
                 if (Array.isArray(keep) && keep.length === 0) {
                   const cleanup = Promise.resolve()
                     .then(async () => {
+                      // Partial closure also requires fresh page discovery.
                       if (await cleanupFailedTaskSpace(id, stillExclusive)) {
                         release(task);
                       }

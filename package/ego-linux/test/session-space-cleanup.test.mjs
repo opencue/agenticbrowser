@@ -104,7 +104,7 @@ describe("session cleanup: task-space ownership", () => {
     const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
     state.spaces.find(({ id }) => id === created.id).targetIds = ["survivor"];
     await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
-    assert.equal(await cleanup(created.id), false);
+    assert.equal(await cleanup(created.id), "partial");
     const preserved = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
     assert.deepEqual(
       preserved.spaces.find(({ id }) => id === created.id)?.targetIds,

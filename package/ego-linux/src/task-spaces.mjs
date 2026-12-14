@@ -342,15 +342,14 @@ export function createTaskSpacesApi(
     return failed;
   }
 
-  async function removeSpace(state, space, { retryFailed = false } = {}) {
-    const selected = state.selectedId === space.id;
+  async function removeSpace(state, space) {
     const failed = await closeTargets(state, space.targetIds, async () => {
-      state.spaces = state.spaces.filter((candidate) => candidate !== space);
-      if (selected) state.selectedId = null;
-      // Do not destroy the persisted space's targets unless removal is durable.
+      // Keep target ownership durable until closure succeeds. If the final
+      // write fails, reconciliation will discard closed targets, not live ones.
+      delete space.pendingFirstTab;
       await writeState(state);
     });
-    if (retryFailed && failed.length > 0) {
+    if (failed.length > 0) {
       const live = await livePageTargets().catch(() => null);
       const remaining = live ? failed.filter((id) => live.has(id)) : failed;
       if (remaining.length) {
@@ -358,15 +357,16 @@ export function createTaskSpacesApi(
         space.activeTargetId = remaining.includes(space.activeTargetId)
           ? space.activeTargetId
           : remaining[0];
-        state.spaces.push(space);
-        if (selected) state.selectedId = space.id;
         await writeState(state);
         return false;
       }
     }
+    if (space.browserContextId) await disposeContext(space.browserContextId);
+    state.spaces = state.spaces.filter((candidate) => candidate !== space);
+    if (state.selectedId === space.id) state.selectedId = null;
+    await writeState(state);
     if (pinnedSpaceId === space.id) pinnedSpaceId = null;
     createdSpaceIds.delete(space.id);
-    if (space.browserContextId) await disposeContext(space.browserContextId);
     return true;
   }
 
@@ -1352,7 +1352,7 @@ export function createTaskSpacesApi(
           ) {
             return false;
           }
-          return removeSpace(state, space, { retryFailed: true });
+          return (await removeSpace(state, space)) ? true : "partial";
         });
       };
     },
@@ -1473,7 +1473,11 @@ export function createTaskSpacesApi(
     async closeTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "closeTaskSpace");
-        await removeSpace(state, space);
+        if (!(await removeSpace(state, space))) {
+          return {
+            error: "Some task space tabs could not be closed. Try again.",
+          };
+        }
         return { done: true };
       });
     },
