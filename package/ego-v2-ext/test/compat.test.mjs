@@ -442,25 +442,57 @@ describe("v1 compatibility layer", () => {
         },
       });
       const failed = assert.rejects(
-        globals.taskSpaces.run("shared", async () => {
-          throw new Error("outer failure");
-        }),
+        globals.taskSpaces.run(
+          "shared",
+          async () => {
+            throw new Error("outer failure");
+          },
+          { timeout: 200 },
+        ),
         /outer failure/,
       );
       const oldId = await started.promise;
       let acquired = false;
-      const reopened = globals.taskSpaces.useOrCreate("shared").then((task) => {
-        acquired = true;
-        return task;
-      });
+      const reopened = globals.taskSpaces.run(
+        "shared",
+        async (task) => {
+          acquired = true;
+          assert.equal(getDefaultTimeout(), 500);
+          return task;
+        },
+        { timeout: 500, complete: false },
+      );
       await new Promise((resolve) => setImmediate(resolve));
       try {
         assert.equal(acquired, false);
       } finally {
         finish.resolve();
       }
-      assert.notEqual((await reopened).spaceId, oldId);
+      assert.notEqual((await reopened).task.spaceId, oldId);
       await failed;
+      assert.equal(getDefaultTimeout(), undefined);
+    });
+
+    it("forgets the cached handle when cleanup fails after removing the space", async () => {
+      const original = new Error("navigation failure");
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async () => {
+          runtime.createdSpaces.delete("partial cleanup");
+          throw new Error("state write failed");
+        },
+      });
+      let oldId;
+      await assert.rejects(
+        globals.taskSpaces.run("partial cleanup", async (task) => {
+          oldId = task.spaceId;
+          throw original;
+        }),
+        (error) => error === original,
+      );
+      assert.notEqual(
+        (await globals.taskSpaces.useOrCreate("partial cleanup")).spaceId,
+        oldId,
+      );
     });
 
     it("keeps the existing behavior on runtimes without failure cleanup", async () => {

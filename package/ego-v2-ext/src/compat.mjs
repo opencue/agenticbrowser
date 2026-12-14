@@ -330,6 +330,8 @@ function createCompatInstance({
         if (typeof fn !== "function") {
           throw new Error("taskSpaces.run requires a callback function");
         }
+        let closing;
+        while ((closing = pendingFailedCleanup(nameOrId))) await closing;
         // v1: { timeout } narrows the page helpers' timeout for the callback only.
         const scoped =
           options.timeout !== undefined && options.timeout !== null;
@@ -339,9 +341,11 @@ function createCompatInstance({
         const run = Symbol();
         let task, result, id, cleanupFailedTaskSpace;
         const stillExclusive = () => failureCleanupOwners.get(id) === run;
+        let restoreTimeout = () => {
+          if (scoped) setDefaultTimeout(previous);
+          restoreTimeout = () => {};
+        };
         try {
-          let closing;
-          while ((closing = pendingFailedCleanup(nameOrId))) await closing;
           if (
             !refersToCurrent(nameOrId) &&
             !pendingTasks.has(nameOrId ?? "default")
@@ -358,6 +362,7 @@ function createCompatInstance({
           }
           result = await fn(task);
         } catch (error) {
+          restoreTimeout();
           if (
             !isHardStopError(error) &&
             task?.ownership === "agent" &&
@@ -373,7 +378,7 @@ function createCompatInstance({
                         release(task);
                       }
                     })
-                    .catch(() => {});
+                    .catch(() => release(task));
                   const keys = new Set([id, task.name, nameOrId ?? "default"]);
                   for (const key of keys) closingFailedSpaces.set(key, cleanup);
                   try {
@@ -390,7 +395,7 @@ function createCompatInstance({
           throw error;
         } finally {
           if (stillExclusive()) failureCleanupOwners.delete(id);
-          if (scoped) setDefaultTimeout(previous);
+          restoreTimeout();
         }
 
         let completion;
