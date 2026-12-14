@@ -79,6 +79,7 @@ function createCompatInstance({
   let activePage = null;
   const pendingTasks = new Map();
   const failureCleanupOwners = new Map();
+  const closingFailedSpaces = new Map();
   let pendingPage = null;
 
   function reset() {
@@ -134,6 +135,12 @@ function createCompatInstance({
    * creates a default task space named "default".
    */
   async function getOrCreateCurrentTask(nameOrId) {
+    // A caller arriving after failure cleanup has started must not receive the
+    // cached handle for a space whose tabs could already be closing.
+    let closing;
+    while ((closing = pendingFailedCleanup(nameOrId))) {
+      await closing;
+    }
     if (refersToCurrent(nameOrId)) return currentTask;
     const name = nameOrId ?? "default";
     let pending = pendingTasks.get(name);
@@ -144,6 +151,10 @@ function createCompatInstance({
       pendingTasks.set(name, pending);
     }
     return pending;
+  }
+
+  function pendingFailedCleanup(nameOrId) {
+    return closingFailedSpaces.get(nameOrId ?? currentTask?.id ?? "default");
   }
 
   async function ensurePage() {
@@ -329,6 +340,8 @@ function createCompatInstance({
         let task, result, id, cleanupFailedTaskSpace;
         const stillExclusive = () => failureCleanupOwners.get(id) === run;
         try {
+          let closing;
+          while ((closing = pendingFailedCleanup(nameOrId))) await closing;
           if (
             !refersToCurrent(nameOrId) &&
             !pendingTasks.has(nameOrId ?? "default")
@@ -353,12 +366,21 @@ function createCompatInstance({
             try {
               if (options.complete !== false) {
                 const keep = toV2Keep(options.keep);
-                if (
-                  Array.isArray(keep) &&
-                  keep.length === 0 &&
-                  (await cleanupFailedTaskSpace(id, stillExclusive))
-                ) {
-                  release(task);
+                if (Array.isArray(keep) && keep.length === 0) {
+                  const cleanup = Promise.resolve()
+                    .then(async () => {
+                      if (await cleanupFailedTaskSpace(id, stillExclusive)) {
+                        release(task);
+                      }
+                    })
+                    .catch(() => {});
+                  const keys = new Set([id, task.name, nameOrId ?? "default"]);
+                  for (const key of keys) closingFailedSpaces.set(key, cleanup);
+                  try {
+                    await cleanup;
+                  } finally {
+                    for (const key of keys) closingFailedSpaces.delete(key);
+                  }
                 }
               }
             } catch {

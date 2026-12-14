@@ -430,6 +430,39 @@ describe("v1 compatibility layer", () => {
       assert.deepEqual(tried, []);
     });
 
+    it("waits for in-flight failure cleanup before acquiring the same name", async () => {
+      const started = Promise.withResolvers();
+      const finish = Promise.withResolvers();
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async (id) => {
+          started.resolve(id);
+          await finish.promise;
+          runtime.createdSpaces.delete("shared");
+          return true;
+        },
+      });
+      const failed = assert.rejects(
+        globals.taskSpaces.run("shared", async () => {
+          throw new Error("outer failure");
+        }),
+        /outer failure/,
+      );
+      const oldId = await started.promise;
+      let acquired = false;
+      const reopened = globals.taskSpaces.useOrCreate("shared").then((task) => {
+        acquired = true;
+        return task;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      try {
+        assert.equal(acquired, false);
+      } finally {
+        finish.resolve();
+      }
+      assert.notEqual((await reopened).spaceId, oldId);
+      await failed;
+    });
+
     it("keeps the existing behavior on runtimes without failure cleanup", async () => {
       const { globals } = createCompat();
       let error;

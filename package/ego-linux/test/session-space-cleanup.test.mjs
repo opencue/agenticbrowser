@@ -91,6 +91,9 @@ describe("session cleanup: task-space ownership", () => {
     const cleanupFailedTaskSpace = api.prepareFailedTaskSpaceCleanup();
     const failed = await api.createTaskSpace("failed run");
     const handedOff = await api.createTaskSpace("now belongs to the user");
+    const shared = await api.createTaskSpace("adopted in another process");
+    const otherApi = createTaskSpacesApi(fakeCdp(calls));
+    await otherApi.useTaskSpace(shared.id);
     const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
     state.spaces.find(({ id }) => id === failed.id).targetIds = ["failed-tab"];
     state.spaces.find(({ id }) => id === handedOff.id).ownership =
@@ -104,6 +107,7 @@ describe("session cleanup: task-space ownership", () => {
     );
     assert.equal(await cleanupFailedTaskSpace(4), false, "user-created space");
     assert.equal(await cleanupFailedTaskSpace(retained.id), false);
+    assert.equal(await cleanupFailedTaskSpace(shared.id), false);
     assert.equal(await cleanupFailedTaskSpace(handedOff.id), false);
     assert.equal(await cleanupFailedTaskSpace(failed.id), true);
     assert.equal(await cleanupFailedTaskSpace(failed.id), false, "idempotent");

@@ -1323,7 +1323,8 @@ export function createTaskSpacesApi(
           if (
             !stillExclusive() ||
             space?.createdBy !== "agent" ||
-            space.ownership !== "agent"
+            space.ownership !== "agent" ||
+            space.reusedByAnotherInvocation
           ) {
             return false;
           }
@@ -1368,6 +1369,9 @@ export function createTaskSpacesApi(
     async useTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "useTaskSpace");
+        if (!createdSpaceIds.has(space.id)) {
+          space.reusedByAnotherInvocation = true;
+        }
         const readOnly = !isPanelProcess() && isUserControlled(space);
         state.selectedId = space.id;
         pinnedSpaceId = space.id;
