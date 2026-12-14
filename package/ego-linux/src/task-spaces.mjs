@@ -493,8 +493,7 @@ export function createTaskSpacesApi(
       // Ever held a real page => not abandoned, only between pages.
       if (space.lastContentAt) return false;
       const lastUse = space.touchedAt || space.createdAt;
-      if (!lastUse || now - lastUse < ABANDONED_AFTER_MS)
-        return false;
+      if (!lastUse || now - lastUse < ABANDONED_AFTER_MS) return false;
       const ids = space.targetIds || [];
       if (ids.length === 0) return space.pendingFirstTab === true;
       const tabs = ids.map((id) => live.get(id)).filter(Boolean);
@@ -1314,17 +1313,20 @@ export function createTaskSpacesApi(
       });
     },
 
-    /** One-shot failures may close only spaces allocated by this invocation. */
-    async cleanupFailedTaskSpace(id) {
-      if (!createdSpaceIds.has(id)) return false;
-      return withStateLock(async (state) => {
-        const space = state.spaces.find((candidate) => candidate.id === id);
-        if (space?.createdBy !== "agent" || space.ownership !== "agent") {
-          return false;
-        }
-        await removeSpace(state, space);
-        return true;
-      });
+    /** One-shot failures may close only spaces this invocation allocated after the run began. */
+    prepareFailedTaskSpaceCleanup() {
+      const alreadyCreated = new Set(createdSpaceIds);
+      return async (id) => {
+        if (alreadyCreated.has(id) || !createdSpaceIds.has(id)) return false;
+        return withStateLock(async (state) => {
+          const space = state.spaces.find((candidate) => candidate.id === id);
+          if (space?.createdBy !== "agent" || space.ownership !== "agent") {
+            return false;
+          }
+          await removeSpace(state, space);
+          return true;
+        });
+      };
     },
 
     /** Close every still-agent-owned space created by one exact session. */

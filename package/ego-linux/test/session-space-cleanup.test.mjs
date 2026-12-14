@@ -83,25 +83,34 @@ async function seed() {
 }
 
 describe("session cleanup: task-space ownership", () => {
-  it("only closes a failed space allocated by this exact browser invocation", async () => {
+  it("only closes a failed space allocated after this run began in this browser invocation", async () => {
     await seed();
     const calls = [];
     const api = createTaskSpacesApi(fakeCdp(calls));
+    const retained = await api.createTaskSpace("retained by an earlier run");
+    const cleanupFailedTaskSpace = api.prepareFailedTaskSpaceCleanup();
     const failed = await api.createTaskSpace("failed run");
     const handedOff = await api.createTaskSpace("now belongs to the user");
     const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
     state.spaces.find(({ id }) => id === failed.id).targetIds = ["failed-tab"];
-    state.spaces.find(({ id }) => id === handedOff.id).ownership = "agentDelegatedToUser";
+    state.spaces.find(({ id }) => id === handedOff.id).ownership =
+      "agentDelegatedToUser";
     await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
 
-    assert.equal(await api.cleanupFailedTaskSpace(1), false, "pre-existing agent tab");
-    assert.equal(await api.cleanupFailedTaskSpace(4), false, "user-created space");
-    assert.equal(await api.cleanupFailedTaskSpace(handedOff.id), false);
-    assert.equal(await api.cleanupFailedTaskSpace(failed.id), true);
-    assert.equal(await api.cleanupFailedTaskSpace(failed.id), false, "idempotent");
-    assert.deepEqual(calls.filter(([method]) => method === "Target.closeTarget"), [
-      ["Target.closeTarget", { targetId: "failed-tab" }],
-    ]);
+    assert.equal(
+      await cleanupFailedTaskSpace(1),
+      false,
+      "pre-existing agent tab",
+    );
+    assert.equal(await cleanupFailedTaskSpace(4), false, "user-created space");
+    assert.equal(await cleanupFailedTaskSpace(retained.id), false);
+    assert.equal(await cleanupFailedTaskSpace(handedOff.id), false);
+    assert.equal(await cleanupFailedTaskSpace(failed.id), true);
+    assert.equal(await cleanupFailedTaskSpace(failed.id), false, "idempotent");
+    assert.deepEqual(
+      calls.filter(([method]) => method === "Target.closeTarget"),
+      [["Target.closeTarget", { targetId: "failed-tab" }]],
+    );
   });
 
   it("closes only agent-owned spaces created by the exact session", async () => {

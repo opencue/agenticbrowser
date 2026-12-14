@@ -66,7 +66,7 @@ function createCompatInstance({
   claimTaskSpace,
   takeOverTaskSpace,
   listTaskSpaces,
-  cleanupFailedTaskSpace,
+  prepareFailedTaskSpaceCleanup,
   siteSkills,
   siteSkillsForUrl,
   runSiteTool,
@@ -322,16 +322,23 @@ function createCompatInstance({
         const previous = scoped
           ? setDefaultTimeout(options.timeout)
           : undefined;
-        const keep = toV2Keep(options.keep);
-        let task, result;
+        let task, result, keep, cleanupFailedTaskSpace;
         try {
+          keep = toV2Keep(options.keep);
+          if (
+            options.complete !== false &&
+            Array.isArray(keep) &&
+            keep.length === 0 &&
+            !refersToCurrent(nameOrId) &&
+            !pendingTasks.has(nameOrId ?? "default")
+          ) {
+            cleanupFailedTaskSpace = prepareFailedTaskSpaceCleanup?.();
+          }
           task = await getOrCreateCurrentTask(nameOrId);
           result = await fn(task);
         } catch (error) {
           if (
             !isHardStopError(error) &&
-            options.complete !== false &&
-            Array.isArray(keep) && keep.length === 0 &&
             task?.ownership === "agent" &&
             cleanupFailedTaskSpace
           ) {
@@ -455,7 +462,8 @@ export function installCompat(params) {
   const target = globalThis;
   const { globals, _internals } = createCompatInstance({
     ...params,
-    cleanupFailedTaskSpace: target.ego?.cleanupFailedTaskSpace?.bind(target.ego),
+    prepareFailedTaskSpaceCleanup:
+      target.ego?.prepareFailedTaskSpaceCleanup?.bind(target.ego),
   });
 
   // Only define globals if not already present (never shadow v2 names)

@@ -283,21 +283,26 @@ describe("v1 compatibility layer", () => {
     it("asks the port to clean up a failed one-shot run without hiding the original error", async () => {
       const tried = [];
       const { globals } = createCompat({
-        async cleanupFailedTaskSpace(id) {
+        prepareFailedTaskSpaceCleanup: () => async (id) => {
           tried.push(id);
           throw new Error("transport lost during cleanup");
         },
       });
       const original = new Error("navigation timed out");
-      await assert.rejects(globals.taskSpaces.run("retry", async () => {
-        throw original;
-      }), (error) => error === original);
+      await assert.rejects(
+        globals.taskSpaces.run("retry", async () => {
+          throw original;
+        }),
+        (error) => error === original,
+      );
       assert.deepEqual(tried, [runtime.createdSpaces.get("retry").spaceId]);
     });
 
     it("does not request failure cleanup for a handoff, hard stop, or an explicitly kept space", async () => {
       const tried = [];
-      const { globals } = createCompat({ cleanupFailedTaskSpace: async (id) => tried.push(id) });
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async (id) => tried.push(id),
+      });
       for (const [name, options, ownership, message] of [
         ["handoff", {}, "agentDelegatedToUser", "test failure"],
         ["hard stop", {}, "agent", "EGO_TASK_SPACE: user is controlling"],
@@ -305,12 +310,78 @@ describe("v1 compatibility layer", () => {
         ["keep", { keep: ["p1"] }, "agent", "test failure"],
       ]) {
         const original = new Error(message);
-        await assert.rejects(globals.taskSpaces.run(name, async (task) => {
-          task.ownership = ownership;
-          throw original;
-        }, options), (error) => error === original);
+        await assert.rejects(
+          globals.taskSpaces.run(
+            name,
+            async (task) => {
+              task.ownership = ownership;
+              throw original;
+            },
+            options,
+          ),
+          (error) => error === original,
+        );
       }
       assert.deepEqual(tried, []);
+    });
+
+    it("keeps a retained task reusable, and retries a cleaned-up task in a fresh space", async () => {
+      const tried = [];
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async (id) => {
+          tried.push(id);
+          if (runtime.createdSpaces.get("retry")?.spaceId !== id) return false;
+          runtime.createdSpaces.delete("retry");
+          return true;
+        },
+      });
+      const original = new Error("test failure");
+      const fail = async () => {
+        throw original;
+      };
+      const { task: retained } = await globals.taskSpaces.run(
+        "retain",
+        async () => {},
+        { complete: false },
+      );
+      await assert.rejects(
+        globals.taskSpaces.run("retain", fail),
+        (error) => error === original,
+      );
+      assert.equal(await globals.taskSpaces.useOrCreate("retain"), retained);
+      assert.deepEqual(tried, []);
+
+      await assert.rejects(
+        globals.taskSpaces.run("not closed", fail),
+        (error) => error === original,
+      );
+      assert.equal(
+        await globals.taskSpaces.useOrCreate("not closed"),
+        runtime.createdSpaces.get("not closed"),
+      );
+
+      await assert.rejects(
+        globals.taskSpaces.run("retry", fail),
+        (error) => error === original,
+      );
+      const retry = await globals.taskSpaces.useOrCreate("retry");
+      assert.notEqual(retry.spaceId, tried.at(-1));
+      assert.equal(retry, runtime.createdSpaces.get("retry"));
+    });
+
+    it("restores the scoped timeout if the keep option cannot be read", async () => {
+      const { globals } = createCompat();
+      await assert.rejects(
+        globals.taskSpaces.run("bad keep", async () => {}, {
+          timeout: 5000,
+          get keep() {
+            throw new Error("bad keep option");
+          },
+        }),
+        /bad keep option/,
+      );
+      assert.equal(getDefaultTimeout(), undefined);
+      assert.equal(runtime.createdSpaces.size, 0);
     });
 
     it("keeps the existing behavior on runtimes without failure cleanup", async () => {

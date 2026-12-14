@@ -121,7 +121,10 @@ describe("a space swept for never being used says so", () => {
     await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
     const closed = [];
     const after = await sweep(createTaskSpacesApi(fakeCdp(closed)));
-    assert.deepEqual(after.spaces.map(({ id }) => id), [44, 48, 46]);
+    assert.deepEqual(
+      after.spaces.map(({ id }) => id),
+      [44, 48, 46],
+    );
     assert.deepEqual(closed, [], "the user's blank tab is never closed");
     assert.equal(after.closedSpaces.at(-1)?.name, "targetless");
   });
