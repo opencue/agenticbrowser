@@ -404,9 +404,11 @@ describe("v1 compatibility layer", () => {
     });
 
     it("a shared task cannot be closed by the run that originally opened it", async () => {
+      const tried = [];
       const { globals } = createCompat({
-        prepareFailedTaskSpaceCleanup: () => async () => {
-          assert.fail("a later run retained the same space");
+        prepareFailedTaskSpaceCleanup: () => async (id) => {
+          tried.push(id);
+          return true;
         },
       });
       await assert.rejects(
@@ -425,6 +427,7 @@ describe("v1 compatibility layer", () => {
         await globals.taskSpaces.useOrCreate("shared"),
         runtime.createdSpaces.get("shared"),
       );
+      assert.deepEqual(tried, []);
     });
 
     it("keeps the existing behavior on runtimes without failure cleanup", async () => {
