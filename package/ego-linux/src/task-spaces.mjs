@@ -328,22 +328,25 @@ export function createTaskSpacesApi(
   }
 
   /** Close one space's tabs without letting the last window disappear. */
-  async function closeTargets(state, targetIds) {
+  async function closeTargets(state, targetIds, beforeClose) {
     const ids = [...(targetIds || [])];
     await keepWindowOpen(state, ids);
+    if (beforeClose) await beforeClose();
     for (const targetId of ids) {
       await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
     }
   }
 
   async function removeSpace(state, space) {
-    await closeTargets(state, space.targetIds);
+    await closeTargets(state, space.targetIds, async () => {
+      state.spaces = state.spaces.filter((candidate) => candidate !== space);
+      if (state.selectedId === space.id) state.selectedId = null;
+      // Do not destroy the persisted space's targets unless removal is durable.
+      await writeState(state);
+      if (pinnedSpaceId === space.id) pinnedSpaceId = null;
+      createdSpaceIds.delete(space.id);
+    });
     if (space.browserContextId) await disposeContext(space.browserContextId);
-    state.spaces = state.spaces.filter((candidate) => candidate !== space);
-    if (state.selectedId === space.id) state.selectedId = null;
-    if (pinnedSpaceId === space.id) pinnedSpaceId = null;
-    await writeState(state);
-    createdSpaceIds.delete(space.id);
   }
 
   /**

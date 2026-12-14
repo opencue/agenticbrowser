@@ -79,6 +79,7 @@ function createCompatInstance({
   let activePage = null;
   const pendingTasks = new Map();
   const failureCleanupOwners = new Map();
+  const acquiredSpaceIds = new Set();
   const closingFailedSpaces = new Map();
   let pendingPage = null;
 
@@ -322,7 +323,9 @@ function createCompatInstance({
     return {
       async useOrCreate(nameOrId) {
         const task = await getOrCreateCurrentTask(nameOrId);
-        failureCleanupOwners.delete(task.spaceId ?? task.id);
+        const id = task.spaceId ?? task.id;
+        acquiredSpaceIds.add(id);
+        failureCleanupOwners.delete(id);
         return task;
       },
 
@@ -355,11 +358,12 @@ function createCompatInstance({
           task = await getOrCreateCurrentTask(nameOrId);
           id = task.spaceId ?? task.id;
           // An explicit reuse makes the original run ineligible for cleanup.
-          if (cleanupFailedTaskSpace && !failureCleanupOwners.has(id)) {
+          if (cleanupFailedTaskSpace && !acquiredSpaceIds.has(id)) {
             failureCleanupOwners.set(id, run);
           } else {
             failureCleanupOwners.delete(id);
           }
+          acquiredSpaceIds.add(id);
           result = await fn(task);
         } catch (error) {
           restoreTimeout();
