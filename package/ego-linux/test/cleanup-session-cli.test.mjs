@@ -135,7 +135,7 @@ test("--cleanup-session --tabs-only closes only this session's spaces and preser
       else server.once("exit", resolve);
     });
   } finally {
-    await runCli(["--stop"], env);
+    await runCli(["--stop"], env).catch(() => {});
     if (server.exitCode === null && server.signalCode === null) {
       server.kill("SIGKILL");
     }
