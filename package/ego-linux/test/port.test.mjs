@@ -588,6 +588,28 @@ describe("script forms the usage guide documents", () => {
     assert.match(out, /taskSpace\(/);
     assert.doesNotMatch(out, /^---\n/);
   });
+
+  it("closes failed one-shot tasks but keeps a task retained by an earlier run", async () => {
+    const out = await runArgs([
+      "nodejs",
+      "-e",
+      `
+        const retained = 'retained failure ' + process.pid;
+        const disposable = 'disposable failure ' + process.pid;
+        const url = ${JSON.stringify(FIXTURE_URL)};
+        await taskSpaces.run(retained, () => page.goto(url), { complete: false });
+        await taskSpaces.run(retained, fail).catch(expectFailure);
+        await taskSpaces.run(disposable, async () => { await page.goto(url); fail(); }).catch(expectFailure);
+        console.log('failure cleanup:', JSON.stringify(
+          (await taskSpaces.list()).filter(({ name }) => [retained, disposable].includes(name)).map(({ name }) => name)
+        ));
+        await taskSpaces.complete(retained, { keep: false });
+        function fail() { throw new Error('test failure'); }
+        function expectFailure(error) { if (error.message !== 'test failure') throw error; }
+      `,
+    ]);
+    assert.match(out, /failure cleanup: \["retained failure \d+"\]/);
+  });
 });
 
 describe("v2 rounds", () => {

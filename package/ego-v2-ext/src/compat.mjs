@@ -78,6 +78,7 @@ function createCompatInstance({
   // One Page object is kept: v2 holds mouse/keyboard state on the instance.
   let activePage = null;
   const pendingTasks = new Map();
+  const failureCleanupOwners = new Map();
   let pendingPage = null;
 
   function reset() {
@@ -309,7 +310,9 @@ function createCompatInstance({
   function createTaskSpacesObject() {
     return {
       async useOrCreate(nameOrId) {
-        return getOrCreateCurrentTask(nameOrId);
+        const task = await getOrCreateCurrentTask(nameOrId);
+        failureCleanupOwners.delete(task.spaceId ?? task.id);
+        return task;
       },
 
       async run(nameOrId, fn, options = {}) {
@@ -322,29 +325,41 @@ function createCompatInstance({
         const previous = scoped
           ? setDefaultTimeout(options.timeout)
           : undefined;
-        let task, result, keep, cleanupFailedTaskSpace;
+        const run = Symbol();
+        let task, result, id, cleanupFailedTaskSpace;
+        const stillExclusive = () => failureCleanupOwners.get(id) === run;
         try {
-          keep = toV2Keep(options.keep);
           if (
-            options.complete !== false &&
-            Array.isArray(keep) &&
-            keep.length === 0 &&
             !refersToCurrent(nameOrId) &&
             !pendingTasks.has(nameOrId ?? "default")
           ) {
             cleanupFailedTaskSpace = prepareFailedTaskSpaceCleanup?.();
           }
           task = await getOrCreateCurrentTask(nameOrId);
+          id = task.spaceId ?? task.id;
+          // An explicit reuse makes the original run ineligible for cleanup.
+          if (cleanupFailedTaskSpace && !failureCleanupOwners.has(id)) {
+            failureCleanupOwners.set(id, run);
+          } else {
+            failureCleanupOwners.delete(id);
+          }
           result = await fn(task);
         } catch (error) {
           if (
             !isHardStopError(error) &&
             task?.ownership === "agent" &&
-            cleanupFailedTaskSpace
+            stillExclusive()
           ) {
             try {
-              if (await cleanupFailedTaskSpace(task.spaceId ?? task.id)) {
-                release(task);
+              if (options.complete !== false) {
+                const keep = toV2Keep(options.keep);
+                if (
+                  Array.isArray(keep) &&
+                  keep.length === 0 &&
+                  (await cleanupFailedTaskSpace(id, stillExclusive))
+                ) {
+                  release(task);
+                }
               }
             } catch {
               // Never mask the browser failure with a cleanup error.
@@ -352,6 +367,7 @@ function createCompatInstance({
           }
           throw error;
         } finally {
+          if (stillExclusive()) failureCleanupOwners.delete(id);
           if (scoped) setDefaultTimeout(previous);
         }
 
@@ -361,7 +377,7 @@ function createCompatInstance({
         } else if (task.ownership !== "agent") {
           completion = { done: false, skipped: "user-owned" };
         } else {
-          const receipt = await task.finish({ keep });
+          const receipt = await task.finish({ keep: toV2Keep(options.keep) });
           release(task);
           completion = { done: true, ...receipt };
         }

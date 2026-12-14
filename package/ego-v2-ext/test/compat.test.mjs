@@ -381,7 +381,50 @@ describe("v1 compatibility layer", () => {
         /bad keep option/,
       );
       assert.equal(getDefaultTimeout(), undefined);
-      assert.equal(runtime.createdSpaces.size, 0);
+      assert.equal(runtime.createdSpaces.get("bad keep")._finished, false);
+    });
+
+    it("resolves keep after the callback and ignores it for incomplete runs", async () => {
+      const { globals } = createCompat();
+      const options = {};
+      const { task } = await globals.taskSpaces.run(
+        "late keep",
+        async () => {
+          options.keep = ["p1"];
+        },
+        options,
+      );
+      assert.deepEqual(task._keep, ["p1"]);
+      await globals.taskSpaces.run("hold", async () => {}, {
+        complete: false,
+        get keep() {
+          assert.fail("unused keep option");
+        },
+      });
+    });
+
+    it("a shared task cannot be closed by the run that originally opened it", async () => {
+      const { globals } = createCompat({
+        prepareFailedTaskSpaceCleanup: () => async () => {
+          assert.fail("a later run retained the same space");
+        },
+      });
+      await assert.rejects(
+        globals.taskSpaces.run("shared", async (original) => {
+          const { task } = await globals.taskSpaces.run(
+            "shared",
+            async () => {},
+            { complete: false },
+          );
+          assert.equal(task, original);
+          throw new Error("outer failure");
+        }),
+        /outer failure/,
+      );
+      assert.equal(
+        await globals.taskSpaces.useOrCreate("shared"),
+        runtime.createdSpaces.get("shared"),
+      );
     });
 
     it("keeps the existing behavior on runtimes without failure cleanup", async () => {

@@ -1316,11 +1316,15 @@ export function createTaskSpacesApi(
     /** One-shot failures may close only spaces this invocation allocated after the run began. */
     prepareFailedTaskSpaceCleanup() {
       const alreadyCreated = new Set(createdSpaceIds);
-      return async (id) => {
+      return async (id, stillExclusive = () => true) => {
         if (alreadyCreated.has(id) || !createdSpaceIds.has(id)) return false;
         return withStateLock(async (state) => {
           const space = state.spaces.find((candidate) => candidate.id === id);
-          if (space?.createdBy !== "agent" || space.ownership !== "agent") {
+          if (
+            !stillExclusive() ||
+            space?.createdBy !== "agent" ||
+            space.ownership !== "agent"
+          ) {
             return false;
           }
           await removeSpace(state, space);
