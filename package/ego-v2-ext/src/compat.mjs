@@ -66,6 +66,7 @@ function createCompatInstance({
   claimTaskSpace,
   takeOverTaskSpace,
   listTaskSpaces,
+  cleanupFailedTaskSpace,
   siteSkills,
   siteSkillsForUrl,
   runSiteTool,
@@ -321,11 +322,28 @@ function createCompatInstance({
         const previous = scoped
           ? setDefaultTimeout(options.timeout)
           : undefined;
+        const keep = toV2Keep(options.keep);
         let task, result;
         try {
           task = await getOrCreateCurrentTask(nameOrId);
-          // On error the space is left open for debugging, as in v1.
           result = await fn(task);
+        } catch (error) {
+          if (
+            !isHardStopError(error) &&
+            options.complete !== false &&
+            Array.isArray(keep) && keep.length === 0 &&
+            task?.ownership === "agent" &&
+            cleanupFailedTaskSpace
+          ) {
+            try {
+              if (await cleanupFailedTaskSpace(task.spaceId ?? task.id)) {
+                release(task);
+              }
+            } catch {
+              // Never mask the browser failure with a cleanup error.
+            }
+          }
+          throw error;
         } finally {
           if (scoped) setDefaultTimeout(previous);
         }
@@ -336,7 +354,7 @@ function createCompatInstance({
         } else if (task.ownership !== "agent") {
           completion = { done: false, skipped: "user-owned" };
         } else {
-          const receipt = await task.finish({ keep: toV2Keep(options.keep) });
+          const receipt = await task.finish({ keep });
           release(task);
           completion = { done: true, ...receipt };
         }
@@ -435,7 +453,10 @@ function createCompatInstance({
  */
 export function installCompat(params) {
   const target = globalThis;
-  const { globals, _internals } = createCompatInstance(params);
+  const { globals, _internals } = createCompatInstance({
+    ...params,
+    cleanupFailedTaskSpace: target.ego?.cleanupFailedTaskSpace?.bind(target.ego),
+  });
 
   // Only define globals if not already present (never shadow v2 names)
   for (const [name, value] of Object.entries(globals)) {

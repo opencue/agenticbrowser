@@ -336,6 +336,16 @@ export function createTaskSpacesApi(
     }
   }
 
+  async function removeSpace(state, space) {
+    await closeTargets(state, space.targetIds);
+    if (space.browserContextId) await disposeContext(space.browserContextId);
+    state.spaces = state.spaces.filter((candidate) => candidate !== space);
+    if (state.selectedId === space.id) state.selectedId = null;
+    if (pinnedSpaceId === space.id) pinnedSpaceId = null;
+    await writeState(state);
+    createdSpaceIds.delete(space.id);
+  }
+
   /**
    * Remove the exact blank tab created by `ego-browser --open` once a real
    * agent tab exists. Closing that creator-stamped anchor lets Chrome hide its
@@ -463,8 +473,8 @@ export function createTaskSpacesApi(
    * windows across the desktop, which is what users actually notice.
    *
    * Only a space that is not selected, has *never* held a real page, holds
-   * nothing but about:blank, and has had a grace period to receive its first
-   * one is swept. "Never held a page" is the load-bearing condition: a tab is
+   * only about:blank (or is waiting for its first tab) is swept after a grace
+   * period. "Never held a page" is the load-bearing condition: a tab is
    * momentarily about:blank on every navigation, so judging by the current url
    * alone would delete a working space mid-goto.
    *
@@ -478,14 +488,16 @@ export function createTaskSpacesApi(
     const now = Date.now();
     const doomed = state.spaces.filter((space) => {
       if (space.id === effectiveSelectedId(state)) return false;
-      if (space.ownership !== "agent") return false;
+      if (space.ownership !== "agent" || space.createdBy !== "agent")
+        return false;
       // Ever held a real page => not abandoned, only between pages.
       if (space.lastContentAt) return false;
-      if (!space.createdAt || now - space.createdAt < ABANDONED_AFTER_MS)
+      const lastUse = space.touchedAt || space.createdAt;
+      if (!lastUse || now - lastUse < ABANDONED_AFTER_MS)
         return false;
-      const tabs = (space.targetIds || [])
-        .map((id) => live.get(id))
-        .filter(Boolean);
+      const ids = space.targetIds || [];
+      if (ids.length === 0) return space.pendingFirstTab === true;
+      const tabs = ids.map((id) => live.get(id)).filter(Boolean);
       if (tabs.length === 0) return false;
       return tabs.every((target) => target.url === "about:blank");
     });
@@ -1302,6 +1314,19 @@ export function createTaskSpacesApi(
       });
     },
 
+    /** One-shot failures may close only spaces allocated by this invocation. */
+    async cleanupFailedTaskSpace(id) {
+      if (!createdSpaceIds.has(id)) return false;
+      return withStateLock(async (state) => {
+        const space = state.spaces.find((candidate) => candidate.id === id);
+        if (space?.createdBy !== "agent" || space.ownership !== "agent") {
+          return false;
+        }
+        await removeSpace(state, space);
+        return true;
+      });
+    },
+
     /** Close every still-agent-owned space created by one exact session. */
     async cleanupAgentSessionSpaces(session) {
       if (typeof session !== "string" || !session) {
@@ -1415,17 +1440,7 @@ export function createTaskSpacesApi(
     async closeTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "closeTaskSpace");
-        await closeTargets(state, space.targetIds);
-        if (space.browserContextId) {
-          // Also drops an opt-in isolated space's private cookie/storage jar.
-          await disposeContext(space.browserContextId);
-        }
-        state.spaces = state.spaces.filter(
-          (candidate) => candidate.id !== space.id,
-        );
-        if (state.selectedId === space.id) state.selectedId = null;
-        if (pinnedSpaceId === space.id) pinnedSpaceId = null;
-        await writeState(state);
+        await removeSpace(state, space);
         return { done: true };
       });
     },

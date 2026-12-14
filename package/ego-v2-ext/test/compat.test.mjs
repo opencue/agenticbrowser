@@ -166,12 +166,13 @@ describe("v1 compatibility layer", () => {
     runtime = makeFakeRuntime();
   });
 
-  function createCompat() {
+  function createCompat(overrides = {}) {
     return createCompatInstance({
       taskSpace: runtime.taskSpace,
       claimTaskSpace: runtime.claimTaskSpace,
       takeOverTaskSpace: runtime.takeOverTaskSpace,
       listTaskSpaces: runtime.listTaskSpaces,
+      ...overrides,
     });
   }
 
@@ -279,7 +280,40 @@ describe("v1 compatibility layer", () => {
       setDefaultTimeout(undefined);
     });
 
-    it("does NOT call finish on error", async () => {
+    it("asks the port to clean up a failed one-shot run without hiding the original error", async () => {
+      const tried = [];
+      const { globals } = createCompat({
+        async cleanupFailedTaskSpace(id) {
+          tried.push(id);
+          throw new Error("transport lost during cleanup");
+        },
+      });
+      const original = new Error("navigation timed out");
+      await assert.rejects(globals.taskSpaces.run("retry", async () => {
+        throw original;
+      }), (error) => error === original);
+      assert.deepEqual(tried, [runtime.createdSpaces.get("retry").spaceId]);
+    });
+
+    it("does not request failure cleanup for a handoff, hard stop, or an explicitly kept space", async () => {
+      const tried = [];
+      const { globals } = createCompat({ cleanupFailedTaskSpace: async (id) => tried.push(id) });
+      for (const [name, options, ownership, message] of [
+        ["handoff", {}, "agentDelegatedToUser", "test failure"],
+        ["hard stop", {}, "agent", "EGO_TASK_SPACE: user is controlling"],
+        ["debug", { complete: false }, "agent", "test failure"],
+        ["keep", { keep: ["p1"] }, "agent", "test failure"],
+      ]) {
+        const original = new Error(message);
+        await assert.rejects(globals.taskSpaces.run(name, async (task) => {
+          task.ownership = ownership;
+          throw original;
+        }, options), (error) => error === original);
+      }
+      assert.deepEqual(tried, []);
+    });
+
+    it("keeps the existing behavior on runtimes without failure cleanup", async () => {
       const { globals } = createCompat();
       let error;
       try {
