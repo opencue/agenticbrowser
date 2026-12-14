@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -132,7 +132,8 @@ test("--cleanup-session --tabs-only closes only this session's spaces and preser
     try {
       await checkTabsOnly(env, server);
     } finally {
-      await runCli(["--stop"], env).catch(() => {});
+      const stopped = await runCli(["--stop"], env);
+      assert.equal(stopped.code, 0, stopped.stderr);
     }
   }),
 );
@@ -154,7 +155,7 @@ async function checkTabsOnly(env, server) {
   assert.equal(server.exitCode, null);
   assert.equal(server.signalCode, null);
 
-  const otherCleanup = await runCli(["--cleanup-session", "--tabs-only"], otherEnv);
-  assert.equal(otherCleanup.code, 0, otherCleanup.stderr);
-  assert.equal(JSON.parse(otherCleanup.stdout).spacesClosed, 1, "other session's space survived");
+  const stateFile = join(env.XDG_STATE_HOME, APP_DIR, "task-spaces.json");
+  const state = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.deepEqual(state.spaces.map((space) => space.session), [otherEnv.CODEX_THREAD_ID]);
 }
