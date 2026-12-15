@@ -2284,6 +2284,40 @@ test("a delegated handle waits for a usable inventory before resuming control", 
   });
 });
 
+test("a delayed takeover cannot capture a later handback", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const services = { ledger, async handOffTaskSpace() {} };
+    const original = taskForRound(fixture, "round-a", services);
+    await openTestPage(original, "https://example.test/one");
+    await original.handOff();
+    const retrying = Promise.withResolvers();
+    const retry = Promise.withResolvers();
+    const delayed = createTaskSpaceHandle(
+      { id: 7, name: "research", ownership: "agentDelegatedToUser" },
+      {
+        ...fixture.services,
+        ...services,
+        async listTabs() {
+          return [];
+        },
+        async sleep() {
+          retrying.resolve();
+          await retry.promise;
+        },
+      },
+    );
+    const observed = assert.rejects(
+      captureTaskSpaceUserBoundary(delayed),
+      /task control changed again/,
+    );
+    await retrying.promise;
+    await taskForRound(fixture, "round-b", services).handOff();
+    retry.resolve();
+    await observed;
+  });
+});
+
 test("observing user control revokes old Pages and captures the handback only once", async () => {
   await withFixture(async (fixture) => {
     let ownsControl = false;
@@ -3439,6 +3473,28 @@ test("takeover on the blank SDK anchor returns it as an operable userPage", asyn
     assert.equal(userPage.openedBy, "agent");
     await userPage.goto("https://example.test/after-takeover");
     assert.equal(await userPage.url(), "https://example.test/after-takeover");
+  });
+});
+
+test("finish keeps its last blank anchor when the other tab closes during cleanup", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let readsBeforeUserCloses;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        if (readsBeforeUserCloses === 0) fixture.tabs.delete("user");
+        if (readsBeforeUserCloses !== undefined) readsBeforeUserCloses--;
+        return fixture.services.listTabs();
+      },
+    });
+    const agent = await openTestPage(task, "https://example.test/agent");
+    await agent.close();
+    const [anchor] = await task.tabs();
+    fixture.addExternalTab("user", "https://example.test/user");
+    readsBeforeUserCloses = 2;
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    assert.deepEqual(calls, ["finish"]);
+    assert.equal(fixture.tabs.has(anchor.targetId), true);
   });
 });
 

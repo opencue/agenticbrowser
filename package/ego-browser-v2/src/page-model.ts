@@ -955,15 +955,16 @@ const taskSignalToken = Symbol("taskSignal");
 const taskInterceptionsToken = Symbol("taskInterceptions");
 const taskControlSignalToken = Symbol("taskControlSignal");
 const touchRoundToken = Symbol("touchRound");
+type UserBoundary = {
+  captured: boolean;
+  page?: Page | UnmanagedPage;
+  persist?: Promise<void>;
+};
 type TaskLifetime = {
   operations: AbortController;
   control: AbortController;
   interceptions: Set<ReleaseInterception>;
-  userBoundary?: {
-    captured: boolean;
-    page?: Page | UnmanagedPage;
-    persist?: Promise<void>;
-  };
+  userBoundary?: UserBoundary;
 };
 type ReleaseInterception = (reason?: Error) => Promise<void>;
 type TaskAuthority = {
@@ -1309,6 +1310,7 @@ class TaskSpace {
   #backgroundDiscoveryInitialized = false;
   readonly #authority: TaskAuthority;
   readonly #lifetime: TaskLifetime;
+  readonly #initialBoundary?: UserBoundary;
   #control: AbortSignal;
 
   constructor(
@@ -1357,6 +1359,7 @@ class TaskSpace {
     if (descriptor.ownership === "agentDelegatedToUser") {
       this.#markUserBoundary(userControl);
     }
+    this.#initialBoundary = this.#lifetime.userBoundary;
     this.#control =
       descriptor.ownership === "user"
         ? AbortSignal.abort(
@@ -1605,7 +1608,14 @@ class TaskSpace {
         "the user-page boundary is captured automatically by claim/takeover",
       );
     }
-    if (pendingOnly && this.#lifetime.userBoundary?.captured !== false) return;
+    if (pendingOnly && this.#initialBoundary?.captured !== false) {
+      this[taskControlSignalToken].throwIfAborted();
+      return;
+    }
+    if (!this.#initialBoundary && !this.#lifetime.userBoundary) {
+      this.#markUserBoundary(new Error("task control is not ready"));
+    }
+    const boundary = this.#initialBoundary ?? this.#lifetime.userBoundary!;
     const deadline = this.#services.now() + CREATED_SPACE_TAB_TIMEOUT_MS;
     while (true) {
       this.#assertUnfinished();
@@ -1613,10 +1623,7 @@ class TaskSpace {
         this.id,
         () => {
           this.#assertUnfinished();
-          if (!this.#lifetime.userBoundary) {
-            this.#markUserBoundary(new Error("task control is not ready"));
-          }
-          return this.#captureUserBoundary();
+          return this.#captureUserBoundary(boundary);
         },
         { signal: this[taskSignalToken] },
       );
@@ -1631,8 +1638,9 @@ class TaskSpace {
     }
   }
 
-  #markUserBoundary(reason: Error): boolean {
-    if (this.#lifetime.userBoundary?.captured === false) return false;
+  #markUserBoundary(reason: Error, replace = false): boolean {
+    if (!replace && this.#lifetime.userBoundary?.captured === false)
+      return false;
     this.#lifetime.userBoundary = { captured: false };
     this.#lifetime.control.abort(reason);
     this.#lifetime.control = new AbortController();
@@ -1660,9 +1668,17 @@ class TaskSpace {
     this.#control = this.#lifetime.control.signal;
   }
 
-  async #captureUserBoundary(): Promise<boolean> {
+  async #captureUserBoundary(
+    boundary = this.#lifetime.userBoundary!,
+  ): Promise<boolean> {
     // Control came back to the agent: an earlier terminal status is stale.
-    const boundary = this.#lifetime.userBoundary!;
+    const assertCurrent = () => {
+      this.#assertUnfinished();
+      if (this.#lifetime.userBoundary !== boundary) {
+        throw new Error("task control changed again while capturing handback");
+      }
+    };
+    assertCurrent();
     if (boundary.captured) {
       this.#acceptUserBoundary();
       this.#userPage = boundary.page;
@@ -1673,6 +1689,7 @@ class TaskSpace {
     await this.#repairTerminalLedger();
     const before = await this.#readPageInventory();
     const tabs = await this.#services.listTabs();
+    assertCurrent();
     if (tabs.length === 0) {
       return false;
     }
@@ -1695,6 +1712,7 @@ class TaskSpace {
       });
       ledger = await this.#services.ledger.read(this.id);
     }
+    assertCurrent();
     this.#acceptUserBoundary();
     this.#userPage = active
       ? tabInventory(this, this.#services, ledger, tabs).find(
@@ -1813,6 +1831,7 @@ class TaskSpace {
       new Error(
         `task space ${this.id} was handed off; wait for control and obtain new Pages`,
       ),
+      true,
     );
   }
 
@@ -1964,17 +1983,18 @@ class TaskSpace {
   async #closeAgentUnmanagedTabs(targetIds: string[]): Promise<string[]> {
     if (targetIds.length === 0) return [];
     const leftOpen: string[] = [];
-    let live = new Set(
+    const observed = new Set(
       (await this.#services.listTabs()).map((tab) => tab.targetId),
     );
     for (const targetId of targetIds) {
-      if (!live.has(targetId)) continue;
+      if (!observed.has(targetId)) continue;
       const current = await this.#services.listTabs();
+      if (!current.some((tab) => tab.targetId === targetId)) continue;
       if (!blankTabIds(current).includes(targetId)) {
         leftOpen.push(targetId);
         continue;
       }
-      if (live.size <= 1) {
+      if (!current.some((tab) => tab.targetId !== targetId)) {
         leftOpen.push(targetId);
         continue;
       }
@@ -1996,9 +2016,6 @@ class TaskSpace {
       }
       this.#services.invalidateSession(targetId);
       this.#services.pageRefs.clear(targetId);
-      live = new Set(
-        (await this.#services.listTabs()).map((tab) => tab.targetId),
-      );
     }
     return leftOpen;
   }
