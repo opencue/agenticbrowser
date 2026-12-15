@@ -1336,7 +1336,7 @@ class TaskSpace {
   #backgroundDiscoveryInitialized = false;
   readonly #authority: TaskAuthority;
   readonly #lifetime: TaskLifetime;
-  readonly #initialBoundary?: UserBoundary;
+  #initialBoundary?: UserBoundary;
   #control: AbortSignal;
 
   constructor(
@@ -1693,6 +1693,9 @@ class TaskSpace {
   #acceptUserBoundary(): void {
     this.#ownership = "agent";
     this.#control = this.#lifetime.control.signal;
+    // Pin the original pending boundary only until this handle accepts it.
+    // A later handoff must be able to capture its new boundary.
+    this.#initialBoundary = undefined;
   }
 
   async #captureUserBoundary(

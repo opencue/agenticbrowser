@@ -2451,6 +2451,30 @@ test("a delegated handle waits for a usable inventory before resuming control", 
   });
 });
 
+test("a reused handle can capture a second handback after accepting the first", async () => {
+  await withFixture(async (fixture) => {
+    const services = {
+      ...fixture.services,
+      ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
+      async handOffTaskSpace() {},
+    };
+    const original = taskForRound(fixture, "round-a", services);
+    await openTestPage(original, "https://example.test/one");
+    await original.handOff();
+    const task = createTaskSpaceHandle(
+      { id: 7, name: "research", ownership: "agentDelegatedToUser" },
+      services,
+    );
+    await captureTaskSpaceUserBoundary(task);
+    const stale = task.userPage();
+    await task.handOff();
+    await captureTaskSpaceUserBoundary(task);
+    assert.equal(task.ownership, "agent");
+    assert.equal(await task.userPage().url(), "https://example.test/one");
+    await assert.rejects(() => stale.url(), /handed off/);
+  });
+});
+
 test("a delayed takeover cannot capture a later handback", async () => {
   await withFixture(async (fixture) => {
     const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
@@ -9577,6 +9601,56 @@ test("Page click reports the last transient state after its timeout", async () =
       ),
       false,
     );
+  });
+});
+
+test("Page click waits for shared navigation and dispatches before a later navigation", async () => {
+  await withFixture(async (fixture) => {
+    const navigationStarted = Promise.withResolvers();
+    const finishNavigation = Promise.withResolvers();
+    const clickQueued = Promise.withResolvers();
+    const seen = [];
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Page.navigate" && params.url.endsWith("/held")) {
+          seen.push("first navigation");
+          navigationStarted.resolve();
+          await finishNavigation.promise;
+        }
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          params.type === "mousePressed"
+        )
+          seen.push("click");
+        if (method === "Page.navigate" && params.url.endsWith("/later"))
+          seen.push("later navigation");
+        return fixture.services.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const first = await openTestPage(task, "https://example.test/first");
+    const input = await openTestPage(task, "https://example.test/input");
+    const last = await openTestPage(task, "https://example.test/last");
+    const gate = fixture.services.gate;
+    const withPage = gate.withPage.bind(gate);
+    gate.withPage = (page, run, options) => {
+      const job = withPage(page, run, options);
+      if (page.targetId === input.targetId) clickQueued.resolve();
+      return job;
+    };
+
+    const navigation = first.goto("https://example.test/held");
+    await navigationStarted.promise;
+    const click = input.click("#button");
+    await clickQueued.promise;
+    const later = last.goto("https://example.test/later");
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(seen, ["first navigation"]);
+    } finally {
+      finishNavigation.resolve();
+      await Promise.all([navigation, click, later]);
+    }
+    assert.deepEqual(seen, ["first navigation", "click", "later navigation"]);
   });
 });
 

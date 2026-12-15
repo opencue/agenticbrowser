@@ -509,9 +509,19 @@ export class PageLedgerStore {
         const previouslyManaged = new Set(
           Object.values(current.pages).map((page) => page.targetId),
         );
+        const previouslyUnlabeled = new Set([
+          ...Object.keys(current.unmanagedTargets),
+          ...current.retainedTargets,
+        ]);
         for (const targetId of unlabeledTargets(ledger, live, blank)) {
-          // Don't resurrect a Page another writer already removed.
-          if (previouslyManaged.has(targetId)) continue;
+          // Don't resurrect any target another writer already removed.
+          if (
+            previouslyManaged.has(targetId) ||
+            (previouslyUnlabeled.has(targetId) &&
+              !retained.has(targetId) &&
+              !Object.hasOwn(ledger.unmanagedTargets, targetId))
+          )
+            continue;
           // A tab's appearance in a list—even after agent control began—is
           // not evidence the SDK opened it. Explicit creation and attributed
           // target events register their origin separately.

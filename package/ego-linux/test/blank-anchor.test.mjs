@@ -401,6 +401,31 @@ describe("the space's blank anchor tab is used, not stranded", () => {
     assert.equal(disk.spaces[0].activeTargetId, "anchor");
   });
 
+  it("uses the original guard even if its caller changes it during close", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: undefined,
+      targetIds: ["live"],
+      activeTargetId: "live",
+    });
+    const page = { type: "page", targetId: "live", url: "about:blank" };
+    const guard = { spaceId: 1, targetIds: ["live"], blankTargetIds: [] };
+    const api = createTaskSpacesApi({
+      async call(method) {
+        if (method === "Target.getTargets") return { targetInfos: [page] };
+        if (method === "Target.getTargetInfo") return { targetInfo: page };
+        if (method === "Target.closeTarget") guard.targetIds.length = 0;
+        // Chrome may acknowledge the close while a Page is still alive.
+        return { success: true };
+      },
+    });
+    assert.deepEqual(await api.closeTaskSpaceIfUnchanged(guard), {
+      closed: false,
+    });
+    const disk = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.deepEqual(disk.spaces[0].targetIds, ["live"]);
+  });
+
   it("keeps an isolated context registered and tracks late user tabs until explicit close", async () => {
     await seed(baseSpace);
     const calls = [];

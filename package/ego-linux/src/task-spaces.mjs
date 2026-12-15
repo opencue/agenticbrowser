@@ -1587,10 +1587,15 @@ export function createTaskSpacesApi(
     },
 
     async closeTaskSpaceIfUnchanged(guard) {
+      const request = {
+        spaceId: guard.spaceId,
+        targetIds: [...guard.targetIds],
+        blankTargetIds: [...guard.blankTargetIds],
+      };
       return withStateLock(async (state) => {
         const space = await requireSpace(
           state,
-          guard.spaceId,
+          request.spaceId,
           "closeTaskSpaceIfUnchanged",
         );
         if (
@@ -1599,7 +1604,7 @@ export function createTaskSpacesApi(
         ) {
           return { closed: false };
         }
-        return { closed: await removeSpace(state, space, guard) };
+        return { closed: await removeSpace(state, space, request) };
       });
     },
 

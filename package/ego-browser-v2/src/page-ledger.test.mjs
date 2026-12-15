@@ -778,6 +778,28 @@ test("reconciliation preserves a Page added after its inventory was captured", a
   });
 });
 
+test("reconciliation cannot relabel a closed unmanaged target from a stale inventory", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    const writer = new PageLedgerStore({ rootDir });
+    await store.addPage(4, "live");
+    await store.keepUnmanaged(4, "old-anchor", "agent");
+    const before = await store.read(4);
+    await writer.reconcile(4, ["live"], {
+      confirmedClosedTargetIds: new Set(["old-anchor"]),
+    });
+
+    const reconciled = await store.reconcile(4, ["live", "old-anchor", "new"], {
+      before,
+      assignLabels: true,
+    });
+    assert.deepEqual(
+      Object.values(reconciled.pages).map(({ targetId }) => targetId),
+      ["live", "new"],
+    );
+  });
+});
+
 test("reconciliation leaves the ledger unchanged when every target is live", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
