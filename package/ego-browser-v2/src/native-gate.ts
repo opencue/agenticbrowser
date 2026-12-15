@@ -137,6 +137,7 @@ export class NativeOperationGate {
         page.targetId,
         options.sessionTimeoutMs,
       );
+      options.signal?.throwIfAborted();
       return operation({
         spaceId: page.spaceId,
         targetId: page.targetId,

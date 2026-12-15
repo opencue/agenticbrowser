@@ -108,6 +108,77 @@ async function selectFreshSpace(ego, name = "research") {
   return created;
 }
 
+for (const guarded of [false, true]) {
+  test(`pending raw CDP creation defers ${guarded ? "guarded" : "explicit"} close until retry`, async () => {
+    await withBridge(
+      async ({ ego, registry, hostConnection, agentConnection, targets }) => {
+        const { id } = await selectFreshSpace(ego);
+        const [original] = registry.get(id).targetIds;
+        const close = (targetIds) =>
+          guarded
+            ? ego.closeTaskSpaceIfUnchanged({
+                spaceId: id,
+                targetIds,
+                blankTargetIds: [],
+              })
+            : ego.closeTaskSpace();
+
+        ego.sendCDPMessage(
+          JSON.stringify({
+            id: 0,
+            method: "Target.createTarget",
+            params: { url: "about:blank" },
+          }),
+        );
+        const deferred = await close([original]);
+        if (guarded) assert.deepEqual(deferred, { closed: false });
+        else assert.match(deferred.error, /could not be closed/);
+        assert.equal(
+          hostConnection.requests.some(
+            ({ method }) => method === "Target.closeTarget",
+          ),
+          false,
+        );
+        assert.deepEqual(registry.get(id).targetIds, [original]);
+
+        targets.push({
+          targetId: "raw-result",
+          type: "page",
+          url: "about:blank",
+          title: "",
+        });
+        agentConnection.emit(
+          JSON.stringify({ id: 0, result: { targetId: "raw-result" } }),
+        );
+        assert.deepEqual(
+          await close([original, "raw-result"]),
+          guarded ? { closed: true } : {},
+        );
+        assert.equal(registry.get(id), undefined);
+        assert.deepEqual(targets, []);
+      },
+    );
+  });
+}
+
+test("a synchronous send failure does not leave a pending raw creation", async () => {
+  await withBridge(async ({ ego, registry, agentConnection }) => {
+    const { id } = await selectFreshSpace(ego);
+    agentConnection.sendRaw = () => {
+      throw new Error("transport closed");
+    };
+    assert.throws(
+      () =>
+        ego.sendCDPMessage(
+          JSON.stringify({ id: 1, method: "Target.createTarget" }),
+        ),
+      /transport closed/,
+    );
+    assert.deepEqual(await ego.closeTaskSpace(), {});
+    assert.equal(registry.get(id), undefined);
+  });
+});
+
 test("createTaskSpace returns the shape the runtime normalizes", async () => {
   await withBridge(async ({ ego }) => {
     const created = await ego.createTaskSpace("research");

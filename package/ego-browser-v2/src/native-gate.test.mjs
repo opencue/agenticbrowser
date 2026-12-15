@@ -128,6 +128,37 @@ test("NativeOperationGate resolves an explicit page session inside the space loc
   assert.deepEqual(log, ["select:7", "attach:target-a", "run:session-a"]);
 });
 
+for (const nested of [false, true]) {
+  test(`an abort during session attachment stops the Page callback (nested=${nested})`, async () => {
+    const started = deferred();
+    const attachment = deferred();
+    const controller = new AbortController();
+    let callbackRan = false;
+    const gate = new NativeOperationGate({
+      async selectSpace() {},
+      ensureSession() {
+        started.resolve();
+        return attachment.promise;
+      },
+    });
+    const withPage = () =>
+      gate.withPage(
+        { spaceId: 7, targetId: "target-a" },
+        () => {
+          callbackRan = true;
+        },
+        { signal: controller.signal },
+      );
+    const work = nested ? gate.withSpace(7, withPage) : withPage();
+    await started.promise;
+    controller.abort(new Error("attachment cancelled"));
+    attachment.resolve("session-a");
+    await assert.rejects(work, /attachment cancelled/);
+    assert.equal(callbackRan, false);
+    assert.equal(await gate.withSpace(8, () => "recovered"), "recovered");
+  });
+}
+
 test("NativeOperationGate reuses same-space ownership for nested operations", async () => {
   const log = [];
   const gate = new NativeOperationGate({

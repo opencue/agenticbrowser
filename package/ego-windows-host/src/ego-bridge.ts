@@ -73,6 +73,8 @@ export function createEgoBridge(options: BridgeOptions) {
   // mapped to the space that sent them: the selection can change before the
   // reply arrives.
   const sniffedCreates = new Map<number, number>();
+  const hasOutstandingCreate = (spaceId: number) =>
+    [...sniffedCreates.values()].includes(spaceId);
 
   async function targetIsGone(targetId: string): Promise<boolean> {
     try {
@@ -131,15 +133,22 @@ export function createEgoBridge(options: BridgeOptions) {
       } catch {
         parsed = null;
       }
+      const createId =
+        parsed?.method === "Target.createTarget" ? parsed.id : undefined;
       if (
         parsed?.method === "Target.activateTarget" &&
         parsed.params?.targetId
       ) {
         registry.setActive(parsed.params.targetId);
-      } else if (parsed?.method === "Target.createTarget" && parsed.id) {
-        sniffedCreates.set(parsed.id, space.id);
+      } else if (createId !== undefined) {
+        sniffedCreates.set(createId, space.id);
       }
-      agentConnection.sendRaw(payload);
+      try {
+        agentConnection.sendRaw(payload);
+      } catch (error) {
+        if (createId !== undefined) sniffedCreates.delete(createId);
+        throw error;
+      }
     },
 
     async listTabs() {
@@ -299,7 +308,9 @@ export function createEgoBridge(options: BridgeOptions) {
         return USER_IN_CONTROL;
       }
       const unchanged = () =>
-        registry.current() === space && space.ownership === "agent";
+        registry.current() === space &&
+        space.ownership === "agent" &&
+        !hasOutstandingCreate(space.id);
       const remaining = new Set(space.targetIds);
       for (const targetId of remaining) {
         if (
@@ -325,7 +336,9 @@ export function createEgoBridge(options: BridgeOptions) {
       const blanks = new Set(guard.blankTargetIds);
       const current = () => {
         const space = registry.current();
-        return space?.id === guard.spaceId && space.ownership === "agent"
+        return space?.id === guard.spaceId &&
+          space.ownership === "agent" &&
+          !hasOutstandingCreate(space.id)
           ? space
           : null;
       };
@@ -458,7 +471,7 @@ export function createEgoBridge(options: BridgeOptions) {
     ) {
       registry.untrackTarget(data.params.targetId);
     }
-    if (data?.id && sniffedCreates.has(data.id)) {
+    if (typeof data?.id === "number" && sniffedCreates.has(data.id)) {
       const spaceId = sniffedCreates.get(data.id);
       sniffedCreates.delete(data.id);
       const targetId = data.result?.targetId;

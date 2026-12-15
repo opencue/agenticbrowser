@@ -508,6 +508,7 @@ test("a committed navigation releases requests orphaned by the replaced document
     );
     emit(mainSession, "Network.responseReceived", { requestId: "old-css" });
     request(mainSession, "no-loader", "page-main", undefined, "Other", "x:");
+    request(mainSession, "empty-loader", "page-main", "", "XHR", "empty:");
     request(mainSession, "sibling", "same-process-child", "C1", "Script", "s");
     request(
       "session:frame-oopif",
@@ -521,7 +522,7 @@ test("a committed navigation releases requests orphaned by the replaced document
     request(mainSession, "L2", "page-main", "L2", "Document", "https://a/2");
     assert.equal(
       networkActivity(sessions).inflight,
-      5,
+      6,
       "a navigation that has not committed releases nothing",
     );
 
@@ -537,6 +538,7 @@ test("a committed navigation releases requests orphaned by the replaced document
         "Other x:",
         "Script s",
         "Stylesheet c.css",
+        "XHR empty:",
         "XHR https://b/api",
       ],
       "only the replaced document's requests in that frame are released",
@@ -546,6 +548,7 @@ test("a committed navigation releases requests orphaned by the replaced document
       "L2",
       "new-css",
       "no-loader",
+      "empty-loader",
       "sibling",
       "oopif-xhr",
     ]) {

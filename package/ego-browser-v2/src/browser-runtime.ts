@@ -1513,7 +1513,7 @@ function recordNetworkEvent(targetId: string, target, data): void {
       ...(typeof data.params?.frameId === "string"
         ? { frameId: data.params.frameId }
         : {}),
-      ...(typeof data.params?.loaderId === "string"
+      ...(typeof data.params?.loaderId === "string" && data.params.loaderId
         ? { loaderId: data.params.loaderId }
         : {}),
       ...(typeof data.params?.type === "string"
