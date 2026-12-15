@@ -1169,7 +1169,7 @@ test("created-space initialization times out when no default tab appears", async
   });
 });
 
-test("background target discovery adopts a delayed popup and reports its opener", async () => {
+test("background target discovery waits for the lease that emits a popup event", async () => {
   await withFixture(async (fixture) => {
     resetPageNotices();
     const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
@@ -1180,14 +1180,35 @@ test("background target discovery adopts a delayed popup and reports its opener"
       openerId: source.targetId,
     });
 
-    fixture.emitBrowserEvent("Target.targetCreated", {
-      targetInfo: {
-        targetId: "target-delayed",
-        type: "page",
-        url: "https://example.test/delayed",
-        openerId: source.targetId,
+    const discoveryStarted = Promise.withResolvers();
+    const addPage = ledger.addPage.bind(ledger);
+    ledger.addPage = (...args) => {
+      discoveryStarted.resolve();
+      return addPage(...args);
+    };
+    await fixture.services.gate.withSpace(
+      7,
+      async () => {
+        fixture.emitBrowserEvent("Target.targetCreated", {
+          targetInfo: {
+            targetId: "target-delayed",
+            type: "page",
+            url: "https://example.test/delayed",
+            openerId: source.targetId,
+          },
+        });
+        const adoptedEarly = await Promise.race([
+          discoveryStarted.promise.then(() => true),
+          new Promise((resolve) => setTimeout(() => resolve(false), 20)),
+        ]);
+        assert.equal(
+          adoptedEarly,
+          false,
+          "popup adoption must not overlap the emitting lease",
+        );
       },
-    });
+      { mode: "shared" },
+    );
 
     // The ledger write can become visible before discovery publishes its notice.
     await fixture.services.gate.withSpace(7, () => undefined);
@@ -1868,7 +1889,8 @@ test("regaining control after handOff in the same round reports ready again", as
       await resumed.page(page.label).url();
 
       assert.match(await roundStatusLine(), /^\[7 "research" ready: /);
-      await page.close();
+      await assert.rejects(() => page.url(), /handed off/);
+      await resumed.page(page.label).close();
     }
   });
 });
@@ -1882,11 +1904,45 @@ test("waitForControl after handOff reports the space ready again", async () => {
         return true;
       },
     });
-    await openTestPage(task, "https://example.test/one");
+    const page = await openTestPage(task, "https://example.test/one");
+    const sibling = taskForRound(fixture, "round-a");
     await task.handOff();
+    fixture.calls.length = 0;
+    await assert.rejects(() => sibling.tabs(), /handed off/);
+    assert.deepEqual(fixture.calls, []);
     await task.waitForControl();
+    await assert.rejects(() => page.url(), /handed off/);
+    await assert.rejects(() => sibling.page(page.label).url(), /handed off/);
+    assert.equal(await task.page(page.label).url(), "https://example.test/one");
 
     assert.match(await roundStatusLine(), /^\[7 "research" ready: /);
+  });
+});
+
+test("handoff cancels Page actions already queued on a sibling handle", async () => {
+  await withFixture(async (fixture) => {
+    const handingOff = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const task = taskForRound(fixture, "round-a", {
+      async handOffTaskSpace() {
+        handingOff.resolve();
+        await release.promise;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    const siblingPage = taskForRound(fixture, "round-a").page(page.label);
+    const handoff = task.handOff();
+    await handingOff.promise;
+    fixture.calls.length = 0;
+    const move = assert.rejects(
+      () => siblingPage.mouse.move(10, 10),
+      /handed off/,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    release.resolve();
+    await handoff;
+    await move;
+    assert.deepEqual(fixture.calls, []);
   });
 });
 
@@ -1896,7 +1952,14 @@ test("waitForControl after handOff reports the space ready again", async () => {
  */
 function delayedReadTask(fixture) {
   const store = new PageLedgerStore({ rootDir: fixture.rootDir });
-  const probe = { blockRead: 0, release: () => {}, reconciles: 0, tabLists: 0 };
+  const probe = {
+    blockRead: 0,
+    release: () => {},
+    reading: Promise.withResolvers(),
+    reconciles: 0,
+    tabLists: 0,
+    ownership: "agent",
+  };
   const ledger = new Proxy(store, {
     get(target, name) {
       const value = Reflect.get(target, name, target);
@@ -1905,6 +1968,7 @@ function delayedReadTask(fixture) {
           if (probe.blockRead > 0 && --probe.blockRead === 0) {
             await new Promise((resolve) => {
               probe.release = resolve;
+              probe.reading.resolve();
             });
           }
           return value.apply(target, args);
@@ -1921,6 +1985,9 @@ function delayedReadTask(fixture) {
   });
   const task = taskForRound(fixture, "round-a", {
     ledger,
+    async taskSpaceOwnership() {
+      return probe.ownership;
+    },
     async listTabs() {
       probe.tabLists += 1;
       return fixture.services.listTabs();
@@ -1949,8 +2016,25 @@ test("a timed-out round status refresh starts no browser call or ledger write", 
     resetSink();
     const { task, probe } = delayedReadTask(fixture);
     await openTestPage(task, "https://example.test/one");
-    // The second read is the one inside reconciliation.
-    await expireRefreshDuringRead(probe, 2);
+    await expireRefreshDuringRead(probe, 1);
+  });
+});
+
+test("the round status does not list tabs after ownership changes during a ledger read", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const { task, probe } = delayedReadTask(fixture);
+    await openTestPage(task, "https://example.test/one");
+    probe.blockRead = 1;
+    probe.tabLists = 0;
+    probe.reconciles = 0;
+    const status = roundStatusLine();
+    await probe.reading.promise;
+    probe.ownership = "agentDelegatedToUser";
+    probe.release();
+    assert.equal(await status, '[7 "research" user_control]');
+    assert.equal(probe.tabLists, 0);
+    assert.equal(probe.reconciles, 0);
   });
 });
 
@@ -6597,6 +6681,34 @@ test("FileChooser.setFiles uses the current Page session after reconnect", async
         params.backendNodeId === 92,
     );
     assert.equal(uploadCall[3], "fresh-upload-session");
+  });
+});
+
+test("FileChooser.setFiles disposes its interception when session admission fails", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload");
+    fixture.openFileChooserOnNextClick({ backendNodeId: 92 });
+    const pending = page.waitForFileChooser();
+    await page.click("#open-upload");
+    const chooser = await pending;
+    const gate = fixture.services.gate;
+    const withPage = gate.withPage;
+    gate.withPage = async () => {
+      throw new Error("session attach failed");
+    };
+    try {
+      await assert.rejects(
+        () => chooser.setFiles("/tmp/one.txt"),
+        /session attach failed/,
+      );
+      assert.equal(
+        fixture.calls.filter(([kind]) => kind === "disposeFileChooser").length,
+        1,
+      );
+    } finally {
+      gate.withPage = withPage;
+    }
   });
 });
 

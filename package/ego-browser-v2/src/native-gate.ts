@@ -28,9 +28,11 @@ export type WithSpaceOptions = {
   mode?: GateMode;
   /** A caller that gave up while queued never selects the space. */
   signal?: AbortSignal;
+  /** Queue a fire-and-forget browser event even if it came from an active lease. */
+  background?: boolean;
 };
 
-export type WithPageOptions = WithSpaceOptions & {
+export type WithPageOptions = Omit<WithSpaceOptions, "background"> & {
   /** Budget for attaching and preparing the Page session. */
   sessionTimeoutMs?: number;
 };
@@ -104,7 +106,9 @@ export class NativeOperationGate {
       throw new TypeError("withSpace requires an operation function");
     }
     const mode = options.mode ?? "exclusive";
-    const nested = this.#nested(spaceId, mode, undefined, options.signal);
+    const nested = options.background
+      ? undefined
+      : this.#nested(spaceId, mode, undefined, options.signal);
     if (nested) return nested.then(() => operation({ spaceId }));
     return this.#runInSpace(spaceId, undefined, options, () =>
       operation({ spaceId }),

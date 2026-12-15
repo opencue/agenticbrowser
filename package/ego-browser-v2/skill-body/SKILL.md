@@ -537,20 +537,9 @@ system.
 
 ### Browser permission requests
 
-Browser permissions that CDP supports can be set before the site asks; the
-setting lasts only for the current round. Set the permission type in
-`permission`; use `denied` for requests unrelated to the task, and `granted`
-only after the user explicitly allows it. This example uses geolocation:
-
-```js
-const { targetInfo } = await page.cdp("Target.getTargetInfo");
-await page.cdp("Browser.setPermission", {
-  permission: { name: "geolocation" },
-  setting: "denied",
-  origin: new URL(await page.url()).origin,
-  browserContextId: targetInfo.browserContextId,
-});
-```
+Leave site permission prompts to the user. CDP permission overrides can persist
+in the browser context across rounds; the runtime does not undo them. Do not
+change permissions in the user's browser as a way to dismiss a prompt.
 
 ### Space names and resuming
 

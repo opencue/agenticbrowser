@@ -936,7 +936,7 @@ const taskControlSignalToken = Symbol("taskControlSignal");
 const touchRoundToken = Symbol("touchRound");
 type TaskLifetime = {
   operations: AbortController;
-  discovery: AbortController;
+  control: AbortController;
   fileChoosers: Set<FileChooserInterception>;
 };
 type TaskAuthority = {
@@ -951,7 +951,7 @@ const taskAuthorities = new WeakMap<
 function newTaskLifetime(): TaskLifetime {
   return {
     operations: new AbortController(),
-    discovery: new AbortController(),
+    control: new AbortController(),
     fileChoosers: new Set(),
   };
 }
@@ -1162,6 +1162,7 @@ class TaskSpace {
   readonly #authorities: Map<number, TaskAuthority>;
   readonly #authority: TaskAuthority;
   readonly #lifetime: TaskLifetime;
+  #control: AbortSignal;
 
   constructor(descriptor: TaskSpaceDescriptor, services: PageModelServices) {
     this.taskId = descriptor.taskId;
@@ -1184,6 +1185,7 @@ class TaskSpace {
     }
     this.#authority = authority;
     this.#lifetime = authority.lifetime;
+    this.#control = this.#lifetime.control.signal;
   }
 
   /** Stable task-space identifier. `id` remains as a compatibility alias. */
@@ -1203,15 +1205,16 @@ class TaskSpace {
     operation: () => T | Promise<T>,
     options?: WithSpaceOptions,
   ): Promise<T> {
-    this.#assertUnfinished();
+    const signal = this[taskControlSignalToken];
+    signal.throwIfAborted();
     return this.#services.gate.withSpace(
       this.id,
       () => {
-        this.#assertUnfinished();
+        signal.throwIfAborted();
         this[touchRoundToken]();
         return operation();
       },
-      { ...options, signal: this[taskSignalToken] },
+      { ...options, signal },
     );
   }
 
@@ -1229,10 +1232,7 @@ class TaskSpace {
   }
 
   get [taskControlSignalToken](): AbortSignal {
-    return AbortSignal.any([
-      this[taskSignalToken],
-      this.#lifetime.discovery.signal,
-    ]);
+    return AbortSignal.any([this[taskSignalToken], this.#control]);
   }
 
   /** List this space in the round-end status line. Internal. */
@@ -1244,7 +1244,7 @@ class TaskSpace {
 
   /** The tab active at the most recent claim/takeover boundary, if any. */
   userPage(): Page | UnmanagedPage | undefined {
-    this.#assertUnfinished();
+    this[taskControlSignalToken].throwIfAborted();
     this[touchRoundToken]();
     return this.#userPage;
   }
@@ -1266,37 +1266,36 @@ class TaskSpace {
    * Never read tabs under user control. Check before queuing (so we do not
    * select a space the user already controls) and again after acquiring it.
    */
-  async #roundStatus(signal: AbortSignal): Promise<RoundSpaceStatus> {
+  async #roundStatus(deadline: AbortSignal): Promise<RoundSpaceStatus> {
     const status = await this.#statusWithoutTabs();
     if (status) return status;
+    const signal = AbortSignal.any([deadline, this[taskControlSignalToken]]);
     signal.throwIfAborted();
     return this.#services.gate.withSpace(
       this.id,
       async () => {
         signal.throwIfAborted();
-        const status = await this.#statusWithoutTabs();
-        if (status) return status;
+        const before = await this.#readPageInventory();
         signal.throwIfAborted();
-        const before =
-          typeof this.#services.ledger.read === "function"
-            ? await this.#services.ledger.read(this.id)
-            : undefined;
-        // A slow read must not lead to a browser call or ledger write after
-        // the refresh has run out of time, on either branch below.
+        const beforeTabs = await this.#statusWithoutTabs();
+        if (beforeTabs) return beforeTabs;
+        signal.throwIfAborted();
+        const tabs = await this.#services.listTabs();
+        signal.throwIfAborted();
+        const afterTabs = await this.#statusWithoutTabs();
+        if (afterTabs) return afterTabs;
         signal.throwIfAborted();
         if (before && !before.initialized) {
           // Reconciling would set the control baseline and turn tabs opened
           // later into agent Pages. Report the labeled Pages read-only instead.
-          const tabs = await this.#services.listTabs();
-          signal.throwIfAborted();
           return readyRoundStatus(before, tabs);
         }
-        const { ledger, tabs } = await this.#reconcilePages(signal);
+        const ledger = await this.#reconcilePageInventory(before, tabs, signal);
         return readyRoundStatus(ledger, tabs);
       },
       // Exclusive: reconciling with a tab list read before a parallel
       // navigation registered its popup would delete that popup's label.
-      { signal: AbortSignal.any([signal, this[taskSignalToken]]) },
+      { signal },
     );
   }
 
@@ -1362,7 +1361,7 @@ class TaskSpace {
       return;
     }
     this.#backgroundDiscoveryInitialized = true;
-    const signal = this.#lifetime.discovery.signal;
+    const signal = this.#control;
     if (signal.aborted || this[finishedTaskToken]) return;
     this.#stopBrowserEvents = this.#services.subscribeBrowserEvents((event) => {
       this.#handleBrowserEvent(event, signal);
@@ -1467,7 +1466,10 @@ class TaskSpace {
     });
   }
 
-  /** Wait until this space is controllable without taking control from the user. */
+  /**
+   * Wait until this space is controllable without taking control from the
+   * user. After handoff, obtain new Page handles from the resumed TaskSpace.
+   */
   async waitForControl(options: WaitForControlOptions = {}): Promise<void> {
     validatePublicApiOptions("TaskSpace.waitForControl", options);
     const intervalMs = options.interval ?? CONTROL_POLL_INTERVAL_MS;
@@ -1475,14 +1477,34 @@ class TaskSpace {
     const deadline = this.#services.now() + timeoutMs;
 
     while (true) {
-      const available = await this.#withOpenSpace(
-        () => this.#services.probeAgentControl(),
-        SHARED,
+      this.#assertUnfinished();
+      const available = await this.#services.gate.withSpace(
+        this.id,
+        async () => {
+          this.#assertUnfinished();
+          if (!(await this.#services.probeAgentControl())) return false;
+          this.#assertUnfinished();
+          if (this.#control.aborted) {
+            const restartDiscovery = this.#backgroundDiscoveryInitialized;
+            this.#control = this.#lifetime.control.signal;
+            this.#userPage = undefined;
+            this.#backgroundDiscoveryInitialized = false;
+            if (restartDiscovery) return "restart-discovery";
+          }
+          return true;
+        },
+        { ...SHARED, signal: this[taskSignalToken] },
       );
       if (available) {
+        this[taskControlSignalToken].throwIfAborted();
         // Control is back: an earlier user_control status no longer holds.
         forgetRoundSpaceStatus(this.id);
         this[touchRoundToken]();
+        if (available === "restart-discovery") {
+          await this.initializeBackgroundPageDiscovery(
+            initializeTaskSpaceToken,
+          );
+        }
         return;
       }
 
@@ -1503,8 +1525,12 @@ class TaskSpace {
       try {
         await this.#services.handOffTaskSpace();
         recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
-        this.#lifetime.discovery.abort();
-        this.#lifetime.discovery = new AbortController();
+        this.#lifetime.control.abort(
+          new Error(
+            `task space ${this.id} was handed off; wait for control and obtain new Pages`,
+          ),
+        );
+        this.#lifetime.control = new AbortController();
       } catch (error) {
         await this.#services.ledger.cancelUserControl(this.spaceId);
         throw error;
@@ -1678,7 +1704,7 @@ class TaskSpace {
         { cause: error },
       );
     } finally {
-      this.#lifetime.discovery.abort();
+      this.#lifetime.control.abort();
       clearSpacePageNotices(this.spaceId);
       clearSpaceHostNavigationTimeouts(
         this.#services.hostNavigationTimeouts,
@@ -1924,21 +1950,28 @@ class TaskSpace {
     });
   }
 
-  async #reconcilePages(signal?: AbortSignal): Promise<{
+  async #reconcilePages(): Promise<{
     ledger: PageLedger;
     tabs: RuntimeTab[];
   }> {
+    const before = await this.#readPageInventory();
+    const tabs = await this.#services.listTabs();
+    return { ledger: await this.#reconcilePageInventory(before, tabs), tabs };
+  }
+
+  #readPageInventory(): Promise<PageLedger | undefined> {
     // Some embedders provide a minimal ledger port. Adoption still works
     // without the optional before-image; only the round notice is skipped.
-    const before =
-      typeof this.#services.ledger.read === "function"
-        ? await this.#services.ledger.read(this.id)
-        : undefined;
-    // The round-end refresh passes a signal: once it fires, start no further
-    // browser call or ledger write.
-    signal?.throwIfAborted();
-    const tabs = await this.#services.listTabs();
-    signal?.throwIfAborted();
+    return typeof this.#services.ledger.read === "function"
+      ? this.#services.ledger.read(this.id)
+      : Promise.resolve(undefined);
+  }
+
+  async #reconcilePageInventory(
+    before: PageLedger | undefined,
+    tabs: RuntimeTab[],
+    signal?: AbortSignal,
+  ): Promise<PageLedger> {
     const ledger = await this.#services.ledger.reconcile(
       this.id,
       tabs.map((tab) => tab.targetId),
@@ -1970,7 +2003,7 @@ class TaskSpace {
     if (this.ownership === "agent") {
       recordRoundSpaceStatus(this.id, readyRoundStatus(ledger, tabs));
     }
-    return { ledger, tabs };
+    return ledger;
   }
 
   async #adoptDiscoveredChildPage(
@@ -2039,9 +2072,12 @@ class TaskSpace {
         this.id,
         async () => {
           signal.throwIfAborted();
-          if (await this.#statusWithoutTabs()) return;
           const before = await this.#services.ledger.read(this.id);
+          if (await this.#statusWithoutTabs()) return;
+          signal.throwIfAborted();
           const tabs = await this.#services.listTabs();
+          if (await this.#statusWithoutTabs()) return;
+          signal.throwIfAborted();
           const tab = tabs.find(
             (candidate) => candidate.targetId === info.targetId,
           );
@@ -2052,7 +2088,7 @@ class TaskSpace {
             url: tab.url || info.url,
           });
         },
-        { ...SHARED, signal },
+        { background: true, signal },
       )
       .catch(() => {
         // The next task.tabs() reconciliation remains the fallback.
@@ -2222,6 +2258,8 @@ class FileChooser {
       );
       return {};
     } catch (error) {
+      // Admission can fail before the in-lease finally runs.
+      await this.#release(asError(error)).catch(() => {});
       if (isPageDialogOpenedError(error)) {
         return { dialog: error.dialog };
       }
@@ -2280,6 +2318,7 @@ class Page {
   readonly keyboard: PageKeyboard;
   readonly #task: TaskSpace;
   readonly #services: PageModelServices;
+  readonly #control: AbortSignal;
   #targetId?: string;
   #openedBy?: PageOrigin;
   #pendingFileChooser?: PendingFileChooser;
@@ -2296,6 +2335,7 @@ class Page {
     this.spaceId = task.id;
     this.#task = task;
     this.#services = services;
+    this.#control = task[taskControlSignalToken];
     this.#targetId = entry?.targetId;
     this.#openedBy = entry?.openedBy;
     this.keyboard = new PageKeyboard(
@@ -2641,6 +2681,9 @@ class Page {
       );
     }
     validatePublicApiOptions("Page.waitForEvent", options);
+    if (this.#control.aborted) {
+      return Promise.reject(this.#control.reason);
+    }
     const timeoutMs = options.timeout ?? 10_000;
     if (event === "download") return this.#waitForDownload(timeoutMs);
 
@@ -2653,6 +2696,7 @@ class Page {
         if (settled) return;
         settled = true;
         unsubscribe();
+        this.#control.removeEventListener("abort", onControlEnded);
         if (timer) clearTimeout(timer);
         operation();
       };
@@ -2669,6 +2713,8 @@ class Page {
         });
       };
       const unsubscribe = subscribeUnhandledPageNotices(onNotice);
+      const onControlEnded = () => finish(() => reject(this.#control.reason));
+      this.#control.addEventListener("abort", onControlEnded, { once: true });
       timer = setTimeout(() => {
         finish(() =>
           reject(
@@ -3301,7 +3347,7 @@ class Page {
           return {
             page,
             interception,
-            signal: this.#task[taskControlSignalToken],
+            signal: this.#control,
             release,
           };
         });
@@ -3382,7 +3428,7 @@ class Page {
         await this.#services.ledger.closePage(this.spaceId, this.label);
         removeRoundStatusPage(this.spaceId, this.label);
       },
-      { signal: this.#task[taskSignalToken] },
+      { signal: this.#control },
     );
   }
 
@@ -3392,6 +3438,7 @@ class Page {
         `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
       );
     }
+    this.#control.throwIfAborted();
   }
 
   async #resolve(): Promise<PageTarget> {
@@ -4028,8 +4075,8 @@ class Page {
       {
         ...options,
         signal: options?.signal
-          ? AbortSignal.any([options.signal, this.#task[taskSignalToken]])
-          : this.#task[taskSignalToken],
+          ? AbortSignal.any([options.signal, this.#control])
+          : this.#control,
       },
     );
   }
