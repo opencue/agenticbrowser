@@ -139,6 +139,7 @@ test("a newly created space atomically replaces stale state with agent page p1",
       releasedLabels: [],
       initialized: true,
       userControlPending: false,
+      controlGeneration: 0,
       unmanagedTargets: {},
       retainedTargets: [],
       budgetTracked: true,
@@ -347,6 +348,7 @@ test("writes use a complete ledger document", async () => {
       releasedLabels: [],
       initialized: true,
       userControlPending: false,
+      controlGeneration: 0,
       unmanagedTargets: {},
       retainedTargets: [],
       budgetTracked: true,
@@ -1203,6 +1205,55 @@ test("reconcile fast path does not keep a stale user-control boundary after an i
       p1: { targetId: "target-agent", openedBy: "agent", createdInTask: true },
       p2: { targetId: "target-user", openedBy: "unknown" },
     });
+  });
+});
+
+test("reconcile rejects stale inventories after handoff and reclaim restore the flags", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.initializeCreatedSpace(4, "target-agent");
+    const before = await store.read(4);
+    const writer = new PageLedgerStore({ rootDir });
+    await writer.beginUserControl(4);
+    await writer.reconcile(4, ["target-agent"], { assignLabels: true });
+
+    for (const inventory of [["target-agent"], ["stale-target"]]) {
+      await assert.rejects(
+        store.reconcile(4, inventory, { before, assignLabels: true }),
+        /changed control during tab reconciliation/,
+      );
+    }
+    assert.equal((await store.getPage(4, "p1")).targetId, "target-agent");
+  });
+});
+
+test("retiring a legacy retained target drops its old blank-anchor provenance", async () => {
+  await withTempLedger(async (rootDir) => {
+    await writeFile(
+      join(rootDir, "space-4.json"),
+      JSON.stringify({
+        spaceId: 4,
+        nextLabel: 1,
+        usedLabels: [],
+        initialized: true,
+        userControlPending: true,
+        pages: {},
+        unmanagedTargets: { "old-target": "agent" },
+        retainedTargets: ["old-target"],
+      }),
+    );
+    const store = new PageLedgerStore({ rootDir });
+    const boundary = await store.reconcile(4, ["user-target"], {
+      assignLabels: true,
+      completeInventory: true,
+    });
+    assert.deepEqual(boundary.retainedTargets, []);
+    assert.deepEqual(boundary.unmanagedTargets, {});
+    await store.reconcile(4, ["user-target", "old-target"], {
+      assignLabels: true,
+      blankTargetIds: ["old-target"],
+    });
+    assert.equal((await store.getPage(4, "p2")).openedBy, "unknown");
   });
 });
 

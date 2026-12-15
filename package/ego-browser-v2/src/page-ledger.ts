@@ -40,6 +40,7 @@ export type PageLedger = {
   releasedLabels: string[];
   initialized: boolean;
   userControlPending: boolean;
+  controlGeneration: number;
   /**
    * Tabs that are not Pages. Current runtimes record only the SDK's blank
    * anchor tabs here (origin "agent"); "unknown" entries come from earlier
@@ -248,6 +249,7 @@ export class PageLedgerStore {
         if (page.refs) page.refs = { nextRef: page.refs.nextRef, refs: [] };
       }
       ledger.userControlPending = true;
+      ledger.controlGeneration++;
     });
   }
 
@@ -365,6 +367,7 @@ export class PageLedgerStore {
   async beginUserControl(spaceId: number): Promise<void> {
     await this.#update(spaceId, (ledger) => {
       ledger.userControlPending = true;
+      ledger.controlGeneration++;
     });
   }
 
@@ -442,9 +445,9 @@ export class PageLedgerStore {
         current.userControlPending);
     const assertUnchangedControl = (ledger: PageLedger) => {
       if (
-        options.assignLabels &&
-        (ledger.userControlPending !== current.userControlPending ||
-          ledger.initialized !== current.initialized)
+        ledger.controlGeneration !== current.controlGeneration ||
+        ledger.userControlPending !== current.userControlPending ||
+        ledger.initialized !== current.initialized
       ) {
         throw new Error(
           `task space ${spaceId} changed control during tab reconciliation; retry`,
@@ -460,7 +463,7 @@ export class PageLedgerStore {
       // Another writer may have changed the ledger since the inventory began.
       const latest = options.before ? await this.read(spaceId) : current;
       options.signal?.throwIfAborted();
-      assertUnchangedControl(latest);
+      if (options.assignLabels) assertUnchangedControl(latest);
       return latest;
     }
 
@@ -486,7 +489,8 @@ export class PageLedgerStore {
           if (
             current.unmanagedTargets[targetId] ===
               ledger.unmanagedTargets[targetId] &&
-            confirmedMissing(targetId, ledger.unmanagedTargets[targetId])
+            (retiredRetained.has(targetId) ||
+              confirmedMissing(targetId, ledger.unmanagedTargets[targetId]))
           ) {
             delete ledger.unmanagedTargets[targetId];
           }
@@ -849,6 +853,7 @@ function emptyLedger(spaceId: number, browserInstanceId?: string): PageLedger {
     releasedLabels: [],
     initialized: false,
     userControlPending: false,
+    controlGeneration: 0,
     unmanagedTargets: {},
     retainedTargets: [],
     budgetTracked: true,
@@ -919,6 +924,7 @@ function validateLedger(
   const userControlPending =
     stored.userControlPending ??
     (legacyHandoffBaseline !== undefined && legacyHandoffBaseline !== null);
+  const controlGeneration = stored.controlGeneration ?? 0;
   const unmanagedTargets = stored.unmanagedTargets ?? {};
   const retainedTargets = stored.retainedTargets ?? [];
   // An earlier runtime discarded the ledger at finish(), so its agent Pages
@@ -943,6 +949,8 @@ function validateLedger(
     ) ||
     typeof initialized !== "boolean" ||
     typeof userControlPending !== "boolean" ||
+    !Number.isSafeInteger(controlGeneration) ||
+    controlGeneration < 0 ||
     (legacyHandoffBaseline !== undefined &&
       legacyHandoffBaseline !== null &&
       (!Array.isArray(legacyHandoffBaseline) ||
@@ -1012,6 +1020,7 @@ function validateLedger(
     releasedLabels: [...releasedLabels],
     initialized,
     userControlPending,
+    controlGeneration,
     unmanagedTargets: normalizedUnmanagedTargets,
     retainedTargets: [...retainedTargets],
     budgetTracked: true,

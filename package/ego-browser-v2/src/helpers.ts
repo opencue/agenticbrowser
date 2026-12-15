@@ -649,7 +649,8 @@ export async function handOffTaskSpace(nameOrId?: string | number) {
   }
   return withSelection(async () => {
     const verifiedAt = taskSpaceLookupVersion();
-    const locator = nameOrId ?? selectedNativeTaskSpace(ego);
+    const locator =
+      nameOrId === undefined ? selectedNativeTaskSpace(ego) : nameOrId;
     const match =
       locator === undefined
         ? undefined
@@ -684,9 +685,8 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
   }
   const task = await withSelection(async () => {
     const verifiedAt = taskSpaceLookupVersion();
-    const selected =
-      nameOrId === undefined ? selectedNativeTaskSpace(ego) : undefined;
-    const locator = nameOrId ?? selected;
+    const locator =
+      nameOrId === undefined ? selectedNativeTaskSpace(ego) : nameOrId;
     const descriptor =
       locator === undefined
         ? undefined
@@ -781,6 +781,11 @@ export async function waitForAgentControl(
       return probeCurrentAgentControl();
     });
     if (available) return;
+    if (!match) {
+      throw new Error(
+        "waitForAgentControl cannot verify the selected task space; specify its name or id",
+      );
+    }
     if (Date.now() >= deadline) {
       throw new Error(`waitForAgentControl timed out after ${timeout}s`);
     }

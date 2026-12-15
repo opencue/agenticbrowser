@@ -1550,6 +1550,23 @@ test("selected-space takeover rejects a remembered space missing from the list",
   );
 });
 
+test("a null control locator never acts on the selected native space", async () => {
+  const unexpected = () => assert.fail("must not mutate native selection");
+  await withEgo(
+    { handOffTaskSpace: unexpected, takeOverTaskSpace: unexpected },
+    async () => {
+      await assert.rejects(
+        () => handOffTaskSpace(null),
+        /numeric id, got null/,
+      );
+      await assert.rejects(
+        () => takeOverTaskSpace(null),
+        /numeric id, got null/,
+      );
+    },
+  );
+});
+
 test("useOrCreateTaskSpace rejects unknown ownership", async () => {
   await withEgo(
     {
@@ -1603,6 +1620,29 @@ test("waitForAgentControl accepts the currently selected space without a locator
       },
     },
     () => waitForAgentControl(undefined, { timeout: 0 }),
+  );
+  assert.equal(probes, 1);
+});
+
+test("an unbound control wait cannot report success against a later selection", async () => {
+  let probes = 0;
+  await withEgo(
+    {
+      async snapshot() {
+        if (++probes === 1) {
+          throw Object.assign(new Error("user control"), {
+            error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+          });
+        }
+        return { content: "" };
+      },
+    },
+    async () => {
+      await assert.rejects(
+        () => waitForAgentControl(undefined, { interval: 0, timeout: 1 }),
+        /specify its name or id/,
+      );
+    },
   );
   assert.equal(probes, 1);
 });
