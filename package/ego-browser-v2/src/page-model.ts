@@ -94,6 +94,7 @@ import {
   resolveElementBackendNode,
 } from "./element-resolver.js";
 import { invokeEgo, probeAgentControl } from "./ego-errors.js";
+import { runtimeStateDir } from "./env.js";
 import {
   withPage as defaultWithPage,
   withSpace as defaultWithSpace,
@@ -537,8 +538,8 @@ type PageModelServices = {
   browserTargetClosed(targetId: string): Promise<boolean>;
   probeAgentControl(): Promise<boolean>;
   /**
-   * Native ownership of a space for the round-end status: `null` when the
-   * space no longer exists, `undefined` when it cannot be determined.
+   * Native ownership: `null` when the listing omits the space, `undefined`
+   * when the listing itself is unavailable.
    */
   taskSpaceOwnership?(spaceId: number): Promise<string | null | undefined>;
   handOffTaskSpace(): Promise<void>;
@@ -1195,11 +1196,22 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
   hostNavigationTimeouts: new Map<string, number>(),
 };
 
-/**
- * Create a TaskSpace object around a resolved native task-space descriptor.
- * The helper layer owns name/id resolution; this layer owns page identity and
- * routes every browser operation through the native operation gate.
- */
+/** Legacy native hosts may implicitly destroy a space when its last tab closes. */
+async function mayCloseLegacyLastTab(
+  services: PageModelServices,
+  spaceId: number,
+  tabs: RuntimeTabInventory,
+  targetId: string,
+): Promise<boolean> {
+  if (tabs.verifiedScope !== undefined || tabs.retainLastTab) return false;
+  const browserIds = await services.browserTabIds();
+  return (
+    browserIds?.size === 1 &&
+    browserIds.has(targetId) &&
+    (await services.taskSpaceOwnership?.(spaceId)) === "agent"
+  );
+}
+
 let controlVersion = 0;
 type LookupBoundary = number | { verifiedAt: number };
 
@@ -1231,12 +1243,20 @@ export function createTaskSpaceHandle(
   // ego lite imports the SDK before it evaluates the submitted script. Resolve
   // environment-backed settings lazily so SDK callers can configure a round
   // before their first taskSpace() call.
-  defaultLedger ||= new PageLedgerStore({
-    browserInstanceId: runtimeInstanceId,
-  });
+  let ledger = overrides.ledger;
+  if (!ledger) {
+    const rootDir = runtimeStateDir();
+    if (defaultLedger?.rootDir !== rootDir) {
+      defaultLedger = new PageLedgerStore({
+        rootDir,
+        browserInstanceId: runtimeInstanceId,
+      });
+    }
+    ledger = defaultLedger;
+  }
   const services = {
     ...baseDefaultServices,
-    ledger: defaultLedger,
+    ledger,
     pageBudget: configuredPageBudget(),
     ...overrides,
   };
@@ -1451,14 +1471,14 @@ class TaskSpace {
       ? await this.#services.taskSpaceOwnership(this.id)
       : this.ownership;
     deadline?.throwIfAborted();
-    if (ownership === null || ownership === "user") {
+    // listTaskSpaces can temporarily omit a live space. Report uncertainty
+    // without revoking handles or scheduling removal of its ledger.
+    if (ownership === "user") {
       if (observed === this.#authority.version && !this[finishedTaskToken]) {
-        this.#revokeLifetime(ownership === "user");
+        this.#revokeLifetime(true);
         await this.#disposeInterceptions();
       }
-      return ownership === null
-        ? { state: "closed", pages: [] }
-        : { state: "finished", pages: null };
+      return { state: "finished", pages: null };
     }
     if (ownership === "agentDelegatedToUser") {
       if (observed === this.#authority.version && !this[finishedTaskToken]) {
@@ -1493,6 +1513,7 @@ class TaskSpace {
         const afterTabs = await this.#statusWithoutTabs(deadline);
         if (afterTabs) return afterTabs;
         signal.throwIfAborted();
+        this.#assertInventoryScope(tabs);
         if (before && !before.initialized) {
           // Reconciling would set the control baseline and turn tabs opened
           // later into agent Pages. Report the labeled Pages read-only instead.
@@ -1909,15 +1930,17 @@ class TaskSpace {
       const { ledger, completeInventory } = await this.#reconcilePageInventory(
         before,
         tabs,
+        undefined,
+        false,
+        true,
       );
       const visibleTargets = new Set(tabs.map((tab) => tab.targetId));
       if (
-        tabs.verifiedScope === false ||
-        (!completeInventory &&
-          Object.values(ledger.pages).some(
-            (page) =>
-              page.openedBy === "agent" && !visibleTargets.has(page.targetId),
-          ))
+        !completeInventory &&
+        Object.values(ledger.pages).some(
+          (page) =>
+            page.openedBy === "agent" && !visibleTargets.has(page.targetId),
+        )
       ) {
         throw new Error(
           `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
@@ -1989,9 +2012,18 @@ class TaskSpace {
       // must always stay registered with their last existing tab.
       const allowLastClose =
         nothingLeft &&
+        completeInventory &&
+        !hasKnownProtectedTabs &&
         tabs.verifiedScope === undefined &&
         [...ledgerTargetIds(ledger)].every((id) => visibleTargets.has(id));
-      const closePolicy = tabs.retainLastTab
+      // When an old host cannot account for all tabs, retain the last result
+      // rather than guessing that closing it is safe or adding a blank tab.
+      const retainLegacyResult =
+        nothingLeft &&
+        tabs.verifiedScope === undefined &&
+        !completeInventory &&
+        !hasKnownProtectedTabs;
+      const closePolicy = tabs.retainLastTab || retainLegacyResult
         ? "keep-last"
         : allowLastClose
           ? "allow-last"
@@ -2025,7 +2057,10 @@ class TaskSpace {
       }
       if (
         closePolicy === "allow-last" &&
-        (await this.#services.taskSpaceOwnership?.(this.spaceId)) === null
+        (await this.#services.taskSpaceOwnership?.(this.spaceId)) === null &&
+        (await Promise.all(
+          tabs.map((tab) => this.#services.browserTargetClosed(tab.targetId)),
+        )).every(Boolean)
       ) {
         return this.#closedReceipt(
           closedManagedLabels,
@@ -2103,8 +2138,9 @@ class TaskSpace {
         continue;
       }
       if (
-        !allowLastClose &&
-        !current.some((tab) => tab.targetId !== targetId)
+        !current.some((tab) => tab.targetId !== targetId) &&
+        (!allowLastClose ||
+          !(await mayCloseLegacyLastTab(this.#services, this.id, current, targetId)))
       ) {
         leftOpen.push(targetId);
         continue;
@@ -2433,12 +2469,22 @@ class TaskSpace {
       : Promise.resolve(undefined);
   }
 
+  #assertInventoryScope(tabs: RuntimeTabInventory): void {
+    if (tabs.verifiedScope === false) {
+      throw new Error(
+        `task space ${this.id} has an incomplete tab inventory; retry after verifying its tabs`,
+      );
+    }
+  }
+
   async #reconcilePageInventory(
     before: PageLedger | undefined,
     tabs: RuntimeTabInventory,
     signal?: AbortSignal,
     afterUserControl = false,
+    verifyLegacyScope = false,
   ): Promise<{ ledger: PageLedger; completeInventory: boolean }> {
+    this.#assertInventoryScope(tabs);
     const live = new Set(tabs.map((tab) => tab.targetId));
     const boundary =
       afterUserControl || !before?.initialized || before.userControlPending;
@@ -2447,11 +2493,13 @@ class TaskSpace {
     );
     const verifiedScope = tabs.verifiedScope;
     const browserIds =
-      verifiedScope !== false && live.size > 0 && boundary && !verifiedScope
+      live.size > 0 &&
+      (boundary || verifyLegacyScope) &&
+      verifiedScope === undefined
         ? await this.#services.browserTabIds()
         : undefined;
     const confirmedClosed = new Set<string>();
-    if (verifiedScope !== false && live.size > 0) {
+    if (live.size > 0) {
       await Promise.all(
         missing.map(async (targetId) => {
           if (await this.#services.browserTargetClosed(targetId)) {
@@ -3905,8 +3953,18 @@ class Page {
           this.#services.pageRefs.clear(page.targetId);
           throw new Error(`page ${this.label} was closed`);
         }
-        if (tabs.length <= 1 && policy === "keep-last") return false;
-        if (tabs.length <= 1 && policy === "replace-last") {
+        const lastVisibleTab = !tabs.some((tab) => tab.targetId !== page.targetId);
+        if (
+          lastVisibleTab &&
+          (policy === "keep-last" ||
+            (policy === "allow-last" &&
+              !(await mayCloseLegacyLastTab(
+                this.#services, this.spaceId, tabs, page.targetId,
+              ))))
+        ) {
+          return false;
+        }
+        if (lastVisibleTab && policy === "replace-last") {
           // ego lite destroys a task space when its last tab closes, so open a
           // blank anchor first. It is SDK-owned: recording it as an agent-origin
           // unmanaged tab keeps reconcile from adopting it as a managed Page and
@@ -4434,12 +4492,13 @@ class Page {
     const proof = tabs.verifiedScope;
     const baseline =
       proof === undefined ? await this.#services.browserTabIds() : undefined;
-    if (proof !== true && !baseline) {
-      return { dispose() {}, collect: async () => [] };
-    }
     const before = new Set(baseline);
     for (const tab of tabs) before.add(tab.targetId);
-    if (!discovering) return this.#pollingPopupWatch(openerTargetId, before);
+    if (!discovering) {
+      return proof === true || baseline
+        ? this.#pollingPopupWatch(openerTargetId, before)
+        : { dispose() {}, collect: async () => [] };
+    }
     const created = new Map<string, string>();
     const stop = this.#services.subscribeBrowserEvents((event) => {
       const info = event?.params?.targetInfo;
@@ -4545,10 +4604,16 @@ class Page {
     let tabs = await this.#services.listTabs();
     for (let attempt = 0; attempt < POPUP_TAB_LIST_RETRIES; attempt += 1) {
       const known = new Set(tabs.map((tab) => tab.targetId));
-      if ([...created.keys()].every((targetId) => known.has(targetId))) break;
+      if (
+        tabs.verifiedScope !== false &&
+        [...created.keys()].every((targetId) => known.has(targetId))
+      ) {
+        break;
+      }
       await this.#services.sleep(POPUP_TAB_LIST_RETRY_MS);
       tabs = await this.#services.listTabs();
     }
+    if (tabs.verifiedScope === false) return [];
     const popups: PopupReceiptEntry[] = [];
     for (const [targetId, eventUrl] of created) {
       const tab = tabs.find((candidate) => candidate.targetId === targetId);

@@ -18,6 +18,7 @@ DEBUG_DIR="$HOME/Library/Application Support/Citro Labs/debug"
 EGO_SHARE="$HOME/.local/share/ego"
 APP_ENTRY="$EGO_SHARE/ego-skills"
 DEV_ENTRY="$HOME/.local/share/ego-skill-dev/ego-browser"
+MUTATION_LOCK="$HOME/.local/share/ego-skill-dev/.mutation-lock"
 AGENT_LINKS=("$HOME/.claude/skills/ego-browser" "$HOME/.agents/skills/ego-browser" "$HOME/.codex/skills/ego-browser")
 MARKER=".ego-skill-dev"
 # The CLI of the ego lite version that is running; PATH's ego-browser may
@@ -31,6 +32,17 @@ usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 guide_head() {
   [ -x "$CLI" ] || { echo "  (ego lite CLI not found at $CLI)"; return; }
   "$CLI" skill 2>&1 | head -2 | sed 's/^/  /' || true
+}
+
+lock_mutation() {
+  local parent
+  parent=$(dirname "$MUTATION_LOCK")
+  [ ! -L "$parent" ] || die "refusing to lock a symlinked dev directory: $parent"
+  mkdir -p "$parent"
+  mkdir "$MUTATION_LOCK" 2>/dev/null ||
+    die "another install or restore holds $MUTATION_LOCK (if interrupted, remove it only after confirming the operation stopped)"
+  trap 'rmdir "$MUTATION_LOCK"' EXIT
+  trap 'exit 1' HUP INT TERM
 }
 
 install() (
@@ -47,6 +59,7 @@ install() (
     || die "not inside an ego-lite checkout: ${repo:-$PWD}"
   local pkg="$repo/package/ego-browser-v2"
   [ -f "$pkg/package.json" ] || die "$repo has no package/ego-browser-v2"
+  lock_mutation
 
   if [ -L "$DEV_ENTRY" ] || [ -L "$(dirname "$DEV_ENTRY")" ] || [ -L "$DEV_ENTRY/$MARKER" ]; then
     die "refusing to synchronize a symlinked dev Skill: $DEV_ENTRY"
@@ -110,6 +123,7 @@ install() (
       { echo "Recovery copy retained at $skill_stage" >&2; status=1; }
     restore_stage "$sdk_stage" "$DEBUG_DIR" ||
       { echo "Recovery copy retained at $sdk_stage" >&2; status=1; }
+    rmdir "$MUTATION_LOCK" || status=1
     exit "$status"
   }
   trap finish_install EXIT
@@ -191,7 +205,8 @@ status() {
   guide_head
 }
 
-restore() {
+restore() (
+  lock_mutation
   if [ ! -L "$DEBUG_DIR" ] && [ ! -L "$DEBUG_DIR/$MARKER" ] && [ -f "$DEBUG_DIR/$MARKER" ]; then
     rm -rf "$DEBUG_DIR"
     echo "Removed the debug SDK; ego lite uses its bundled SDK again"
@@ -206,7 +221,7 @@ restore() {
   done
   echo "ego-browser skill now prints:"
   guide_head
-}
+)
 
 case "${1:-}" in
   install) shift; install "$@" ;;

@@ -613,10 +613,15 @@ export async function completeTaskSpace(
         () => invokeEgo("completeTaskSpace", () => ego.completeTaskSpace()),
       );
     } else {
-      const selected =
+      let selected =
         match.ownership === "user"
           ? await claimResolvedTaskSpace(match, "completeTaskSpace")
           : match;
+      if (match.ownership === "user" && selected.ownership === undefined) {
+        // Older hosts can return only the ID. Recheck that exact space
+        // rather than treating an incomplete claim reply as authorization.
+        selected = await findTaskSpace(match.id, "completeTaskSpace");
+      }
       if (selected.ownership !== "agent") {
         throw new Error(
           "completeTaskSpace cannot close this space without Agent control; use takeOverTaskSpace first for delegated spaces",
@@ -642,7 +647,7 @@ export async function completeTaskSpace(
  * Hand off a task space back to the user, hiding the agent overlay.
  * User-owned spaces are skipped (the user already controls them) and resolve
  * `{ done: false, skipped: "user-owned" }`.
- * @param {string|number} [nameOrId] Task space id or name. If provided, switches to that space first.
+ * @param {string|number} [nameOrId] Task space id or name. If omitted, uses the SDK's current selection.
  * @returns {Promise<{done: boolean, skipped?: "user-owned"}>} `{ done: true }` when control was handed off; `{ done: false, skipped: "user-owned" }` when nothing was done.
  */
 export async function handOffTaskSpace(nameOrId?: string | number) {
@@ -650,35 +655,32 @@ export async function handOffTaskSpace(nameOrId?: string | number) {
   if (!ego || typeof ego.handOffTaskSpace !== "function") {
     throw new Error("handOffTaskSpace requires ego.handOffTaskSpace");
   }
+  const locator =
+    nameOrId === undefined ? selectedNativeTaskSpace(ego) : nameOrId;
+  if (locator === undefined) {
+    throw new Error(
+      "handOffTaskSpace cannot verify the selected task space; specify its name or id",
+    );
+  }
+  const verifiedAt = taskSpaceLookupVersion();
   return withSelection(async () => {
-    const verifiedAt = taskSpaceLookupVersion();
-    const locator =
-      nameOrId === undefined ? selectedNativeTaskSpace(ego) : nameOrId;
-    const match =
-      locator === undefined
-        ? undefined
-        : await findTaskSpace(locator, "handOffTaskSpace");
-    if (match?.ownership === "user") {
+    const match = await findTaskSpace(locator, "handOffTaskSpace");
+    if (match.ownership === "user") {
       return { done: false, skipped: "user-owned" as const };
     }
-    if (match) await selectTaskSpace(ego, match, "handOffTaskSpace");
-    const handOff = () =>
-      invokeEgo("handOffTaskSpace", () => ego.handOffTaskSpace());
-    if (!match) {
-      await handOff();
-    } else {
-      await legacyTaskSpaceHandoff(
-        createTaskSpaceHandle(match, {}, { verifiedAt }),
-        handOff,
-      );
-    }
+    assertTaskSpaceLookupVersion(match.id, verifiedAt);
+    await selectTaskSpace(ego, match, "handOffTaskSpace");
+    await legacyTaskSpaceHandoff(
+      createTaskSpaceHandle(match, {}, { verifiedAt }),
+      () => invokeEgo("handOffTaskSpace", () => ego.handOffTaskSpace()),
+    );
     return { done: true };
   });
 }
 
 /**
  * Take over a task space, showing the agent overlay to indicate work has resumed.
- * @param {string|number} [nameOrId] Task space id or name. If provided, switches to that space first.
+ * @param {string|number} [nameOrId] Task space id or name. If omitted, uses the SDK's current selection.
  * @returns {Promise<import('./page-model.js').TaskSpace|void>} A TaskSpace when a name or id is provided; otherwise preserves the selected-space form's void result.
  */
 export async function takeOverTaskSpace(nameOrId?: string | number) {
@@ -686,30 +688,29 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
   if (!ego || typeof ego.takeOverTaskSpace !== "function") {
     throw new Error("takeOverTaskSpace requires ego.takeOverTaskSpace");
   }
+  const locator =
+    nameOrId === undefined ? selectedNativeTaskSpace(ego) : nameOrId;
+  if (locator === undefined) {
+    throw new Error(
+      "takeOverTaskSpace cannot verify the selected task space; specify its name or id",
+    );
+  }
+  const verifiedAt = taskSpaceLookupVersion();
   const task = await withSelection(async () => {
-    const verifiedAt = taskSpaceLookupVersion();
-    const locator =
-      nameOrId === undefined ? selectedNativeTaskSpace(ego) : nameOrId;
-    const descriptor =
-      locator === undefined
-        ? undefined
-        : await findTaskSpace(locator, "takeOverTaskSpace");
-    if (descriptor) {
-      const id = taskSpaceNumericId(descriptor, "takeOverTaskSpace");
-      assertTaskSpaceLookupVersion(id, verifiedAt);
-      if (descriptor.ownership === "user") {
-        throw buildEgoError(
-          { error_code: "EGO_TASK_SPACE_INACTIVE" },
-          "takeOverTaskSpace",
-        );
-      }
-      await selectTaskSpace(ego, descriptor, "takeOverTaskSpace");
-      assertTaskSpaceLookupVersion(id, verifiedAt);
+    const descriptor = await findTaskSpace(locator, "takeOverTaskSpace");
+    const id = taskSpaceNumericId(descriptor, "takeOverTaskSpace");
+    assertTaskSpaceLookupVersion(id, verifiedAt);
+    if (descriptor.ownership === "user") {
+      throw buildEgoError(
+        { error_code: "EGO_TASK_SPACE_INACTIVE" },
+        "takeOverTaskSpace",
+      );
     }
+    await selectTaskSpace(ego, descriptor, "takeOverTaskSpace");
+    assertTaskSpaceLookupVersion(id, verifiedAt);
     const result = await invokeEgo("takeOverTaskSpace", () =>
       ego.takeOverTaskSpace(),
     );
-    if (!descriptor) return undefined;
     return createTaskSpaceHandle(
       {
         ...descriptor,
@@ -723,7 +724,6 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
       { verifiedAt },
     );
   });
-  if (!task) return;
   // An already-controlled space does not start a new user boundary.
   await captureTaskSpaceUserBoundary(task, {
     pendingOnly: task.ownership === "agent",

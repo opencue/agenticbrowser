@@ -2199,6 +2199,24 @@ test("Page.close cannot change tabs using an explicitly partial inventory", asyn
   });
 });
 
+test("duplicate entries do not count as a second live tab when closing a Page", async () => {
+  await withFixture(async (fixture) => {
+    let duplicate = false;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        if (duplicate && tabs.length === 1) tabs.push(tabs[0]);
+        return tabs;
+      },
+    });
+    const original = await openTestPage(task, "https://example.test/work");
+    duplicate = true;
+    await original.close();
+    assert.equal(fixture.tabs.has(original.targetId), false);
+    assert.equal(fixture.tabs.size, 1, "the native space keeps its anchor");
+  });
+});
+
 test("finish does not close an initialized space when a previously unseen tab is omitted", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];
@@ -2215,7 +2233,8 @@ test("finish does not close an initialized space when a previously unseen tab is
 
     const receipt = await task.finish({ keep: [] });
     assert.equal(receipt.closedSpace, false);
-    assert.deepEqual(receipt.closedManagedLabels, [agent.label]);
+    assert.deepEqual(receipt.keptManagedLabels, [agent.label]);
+    assert.equal(fixture.tabs.size, 2, "no blank replacement");
     assert.deepEqual(lifecycleCalls, ["finish"]);
     assert.equal(fixture.tabs.has("unseen-user"), true);
   });
@@ -2684,7 +2703,53 @@ test("the round status checks ownership before reading tabs", async () => {
     await assert.rejects(() => task.tabs(), /under user control/);
     touchTaskSpaceForRound(task);
     ownership = null;
-    assert.equal(await roundStatusLine(), '[7 "research" closed]');
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" unknown (status check failed, check listTaskSpaces())]',
+    );
+  });
+});
+
+test("an omitted space in the round-status listing retains its live Page handles", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    let listed = true;
+    const task = taskForRound(fixture, "round-a", {
+      async taskSpaceOwnership() {
+        return listed ? "agent" : null;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/work");
+    listed = false;
+    assert.match(await roundStatusLine(), /unknown \(status check failed/);
+    listed = true;
+    assert.equal(await page.url(), "https://example.test/work");
+  });
+});
+
+test("an explicitly unverified tab listing cannot assign labels or report ready", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    let verified = true;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        return Object.assign(await fixture.services.listTabs(), {
+          verifiedScope: verified,
+        });
+      },
+    });
+    await openTestPage(task, "https://example.test/work");
+    fixture.addExternalTab("unverified", "https://example.test/user");
+    verified = false;
+    const store = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const before = await store.read(7);
+    await assert.rejects(() => task.tabs(), /incomplete tab inventory/);
+    await assert.rejects(() => task.newPage(), /incomplete tab inventory/);
+    assert.match(await roundStatusLine(), /unknown \(status check failed/);
+    assert.deepEqual(await store.read(7), before);
+    assert.equal(fixture.tabs.size, 2);
+    verified = true;
+    assert.ok((await task.pages()).some((page) => page.targetId === "unverified"));
   });
 });
 
@@ -9676,7 +9741,35 @@ test("isolated finish hands back the existing result rather than creating a blan
   });
 });
 
-test("legacy finish closes only the known agent target when a user tab is hidden", async () => {
+test("legacy finish retains its last tab when the final browser inventory changes", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let recheck = false;
+    let checks = 0;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return [...(await fixture.services.listTabs())];
+      },
+      async browserTabIds() {
+        const ids = await fixture.services.browserTabIds();
+        if (recheck && ++checks === 2) {
+          fixture.addExternalTab("recently-opened", "https://example.test/user");
+          ids.add("recently-opened");
+        }
+        return ids;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/temporary");
+    recheck = true;
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.equal(fixture.tabs.has(page.targetId), true);
+    assert.equal(fixture.tabs.has("recently-opened"), true);
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
+test("legacy finish keeps the last result without a blank replacement when an unseen tab is hidden", async () => {
   await withFixture(async (fixture) => {
     const calls = [];
     const { task } = finishFixtureTask(fixture, calls, {
@@ -9686,10 +9779,10 @@ test("legacy finish closes only the known agent target when a user tab is hidden
         );
       },
     });
-    await openTestPage(task, "https://example.test/temporary");
+    const agent = await openTestPage(task, "https://example.test/temporary");
     fixture.addExternalTab("hidden-user", "https://example.test/user");
     assert.equal((await task.finish({ keep: [] })).closedSpace, false);
-    assert.deepEqual([...fixture.tabs.keys()], ["hidden-user"]);
+    assert.deepEqual([...fixture.tabs.keys()], [agent.targetId, "hidden-user"]);
     assert.deepEqual(calls, ["finish"]);
   });
 });
@@ -10184,6 +10277,32 @@ test("a popup reported by Target.targetCreated is adopted without a settle delay
       "the popup Page is usable from the receipt",
     );
     assert.deepEqual(fixture.sleepDurations.slice(sleepsBefore), []);
+  });
+});
+
+test("a popup with a matching creation event survives an unavailable baseline", async () => {
+  await withFixture(async (fixture) => {
+    let verified = true;
+    const listTabs = fixture.services.listTabs;
+    const task = taskForRound(fixture, "round-a", {
+      async browserTabIds() {},
+      async listTabs() {
+        const tabs = await listTabs();
+        tabs.verifiedScope = verified;
+        return tabs;
+      },
+      async cdp(method, ...args) {
+        const result = await fixture.services.cdp(method, ...args);
+        if (method === "Input.dispatchMouseEvent") verified = true;
+        return result;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/source");
+    fixture.openPopupOnNextClick("https://example.test/recovered");
+    verified = false;
+    const receipt = await page.click("#open-popup");
+    assert.equal(receipt.popups.length, 1);
+    assert.equal(await task.page(receipt.popups[0].label).url(), "https://example.test/recovered");
   });
 });
 

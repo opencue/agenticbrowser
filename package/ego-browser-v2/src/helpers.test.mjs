@@ -4,7 +4,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { withSpace } from "../dist/src/native-gate.js";
+import {
+  selectNativeTaskSpace,
+  withSelection,
+  withSpace,
+} from "../dist/src/native-gate.js";
 import { PageLedgerStore, runtimeInstanceId } from "../dist/src/page-ledger.js";
 import * as helperExports from "../dist/src/helpers.js";
 import {
@@ -253,6 +257,41 @@ test("taskSpace returns the new object model for a resolved space", async () => 
       assert.equal(task.close, undefined);
     },
   );
+});
+
+test("new handles use the restored state directory after an isolated round", async () => {
+  const isolated = await mkdtemp(join(tmpdir(), "ego-browser-isolated-"));
+  const space = { id: 87, name: "state-root", ownership: "agent" };
+  let tabs;
+  try {
+    await withEgo(
+      {
+        async listTaskSpaces() {
+          return { taskSpaces: [space] };
+        },
+        async useTaskSpace() {},
+        async listTabs() {
+          return { tabs, verifiedScope: true };
+        },
+      },
+      async () => {
+        process.env.EGO_BROWSER_STATE_DIR = isolated;
+        tabs = [{ targetId: "isolated-tab", active: true }];
+        await (await useTaskSpace(87)).tabs();
+        process.env.EGO_BROWSER_STATE_DIR = stateDir;
+        tabs = [{ targetId: "regular-tab", active: true }];
+        await (await useTaskSpace(87)).tabs();
+
+        const read = (rootDir) =>
+          new PageLedgerStore({ rootDir, browserInstanceId: runtimeInstanceId }).read(87);
+        assert.equal((await read(isolated)).pages.p1.targetId, "isolated-tab");
+        assert.equal((await read(stateDir)).pages.p1.targetId, "regular-tab");
+      },
+    );
+  } finally {
+    process.env.EGO_BROWSER_STATE_DIR = stateDir;
+    await rm(isolated, { recursive: true, force: true });
+  }
 });
 
 test("taskSpace creates a new space with an explicit browser profile", async () => {
@@ -1411,6 +1450,38 @@ test("legacy close requires explicitly taking control of a delegated space", asy
   );
 });
 
+test("legacy close verifies ownership after a claim that only returns an ID", async () => {
+  for (const claimedOwnership of ["agent", "user"]) {
+    let ownership = "user";
+    let closes = 0;
+    await withEgo(
+      {
+        async listTaskSpaces() {
+          return { taskSpaces: [{ id: 7, name: "work", ownership }] };
+        },
+        async claimTaskSpace() {
+          ownership = claimedOwnership;
+          return { id: 7 };
+        },
+        async useTaskSpace() {},
+        async closeTaskSpace() {
+          closes++;
+        },
+      },
+      async () => {
+        const close = () => completeTaskSpace(7, { keep: false });
+        if (claimedOwnership === "agent") {
+          assert.deepEqual(await close(), { done: true });
+          assert.equal(closes, 1);
+        } else {
+          await assert.rejects(close, /without Agent control/);
+          assert.equal(closes, 0);
+        }
+      },
+    );
+  }
+});
+
 test("completeTaskSpace keep true skips user-owned spaces and reports it", async () => {
   const calls = [];
   await withEgo(
@@ -1543,6 +1614,98 @@ test("selected-space legacy handoff and takeover share v2 control boundaries", a
       );
       assert.equal(user.openedBy, "unknown");
       await assert.rejects(() => page.url(), /handed off/);
+    },
+  );
+});
+
+for (const [label, change, ownership] of [
+  ["handoff", handOffTaskSpace, "agent"],
+  ["takeover", takeOverTaskSpace, "agentDelegatedToUser"],
+]) {
+  test(`implicit ${label} stays bound while another selection is queued`, async () => {
+    let active;
+    const spaces = [
+      { id: 84, name: "original", ownership: "agent" },
+      { id: 85, name: "next", ownership: "agent" },
+    ];
+    const changed = [];
+    await withEgo(
+      {
+        async listTaskSpaces() {
+          return { taskSpaces: spaces };
+        },
+        async useTaskSpace(id) {
+          active = id;
+        },
+        async listTabs() {
+          return { tabs: [{ targetId: `tab-${active}`, active: true }] };
+        },
+        async handOffTaskSpace() {
+          changed.push(active);
+        },
+        async takeOverTaskSpace() {
+          changed.push(active);
+          spaces.find(({ id }) => id === active).ownership = "agent";
+        },
+      },
+      async () => {
+        await withSpace(84, () => {});
+        spaces[0].ownership = ownership;
+        let resume;
+        const held = new Promise((resolve) => (resume = resolve));
+        const switching = withSelection(async () => {
+          await held;
+          await selectNativeTaskSpace(globalThis.ego, 85, "test switch");
+        });
+        const changing = change();
+        resume();
+        await Promise.all([switching, changing]);
+        assert.deepEqual(changed, [84]);
+      },
+    );
+  });
+}
+
+test("implicit control mutations require a known selection", async () => {
+  const unexpected = () => assert.fail("must not mutate an unbound space");
+  await withEgo(
+    { handOffTaskSpace: unexpected, takeOverTaskSpace: unexpected },
+    async () => {
+      await assert.rejects(() => handOffTaskSpace(), /cannot verify/);
+      await assert.rejects(() => takeOverTaskSpace(), /cannot verify/);
+    },
+  );
+});
+
+test("a second takeover without a locally observed handoff captures the new user tab", async () => {
+  const space = { id: 86, name: "takeover-twice", ownership: "agentDelegatedToUser" };
+  let tabs = [{ targetId: "first-user-tab", active: true }];
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return { taskSpaces: [space] };
+      },
+      async useTaskSpace() {},
+      async listTabs() {
+        return { tabs };
+      },
+      async takeOverTaskSpace() {
+        const previousOwnership = space.ownership;
+        space.ownership = "agent";
+        return { previousOwnership };
+      },
+    },
+    async () => {
+      const first = await takeOverTaskSpace(86);
+      assert.equal(first.userPage().targetId, "first-user-tab");
+      space.ownership = "agentDelegatedToUser";
+      tabs = [
+        { targetId: "first-user-tab" },
+        { targetId: "second-user-tab", active: true },
+      ];
+      const second = await takeOverTaskSpace(86);
+      assert.equal(second.userPage().targetId, "second-user-tab");
+      assert.throws(() => first.userPage(), /under user control/);
     },
   );
 });

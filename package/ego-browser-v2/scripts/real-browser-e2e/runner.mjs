@@ -332,6 +332,7 @@ export async function runRealBrowserE2e() {
       explicitScreenshotPath,
       environmentScreenshotPath,
       metadataPath,
+      ownerPid: process.pid,
       taskName,
       tempDir,
       uploadPath,

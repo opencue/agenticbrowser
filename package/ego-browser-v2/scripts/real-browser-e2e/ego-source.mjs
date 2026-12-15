@@ -4,6 +4,13 @@ const SDK_ENV_NAMES = [
   "EGO_BROWSER_RESPONSE_TIMEOUT_MS",
 ];
 const SDK_ENV_SLOT = 'Symbol.for("ego-browser.real-e2e.saved-env")';
+const RESTORE_SDK_ENV = `
+  for (const [name, value] of Object.entries(saved.values)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  delete globalThis[slot];
+`;
 
 /**
  * A script that restores the SDK Node process's pre-suite configuration.
@@ -19,18 +26,46 @@ const SDK_ENV_SLOT = 'Symbol.for("ego-browser.real-e2e.saved-env")';
  * round status.
  */
 export function resetSdkEnvironmentSource(taskName) {
-  return `
+  return `{
     const slot = ${SDK_ENV_SLOT};
     const saved = globalThis[slot];
     if (saved && saved.taskName === ${JSON.stringify(taskName)}) {
-      for (const [name, value] of Object.entries(saved.values)) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-      delete globalThis[slot];
+      ${RESTORE_SDK_ENV}
       cliLog(JSON.stringify({ sdkEnvironmentReset: Object.keys(saved.values) }));
     }
-  `;
+  }`;
+}
+
+export function sdkEnvironmentSource({ taskName, tempDir, ownerPid }) {
+  return `{
+    const slot = ${SDK_ENV_SLOT};
+    const saved = globalThis[slot];
+    const ownerPid = ${JSON.stringify(ownerPid)};
+    const taskName = ${JSON.stringify(taskName)};
+    if (saved && saved.taskName !== taskName) {
+      try {
+        process.kill(saved.ownerPid, 0);
+      } catch (error) {
+        // ESRCH proves the runner exited, including after SIGKILL. A missing
+        // PID or an inaccessible process is not proof of an abandoned lease.
+        if (error?.code === "ESRCH") {
+          ${RESTORE_SDK_ENV}
+        }
+      }
+      if (globalThis[slot]) {
+        throw new Error("another real-browser e2e suite already owns the SDK environment");
+      }
+    }
+    globalThis[slot] ??= {
+      taskName,
+      ownerPid,
+      values: Object.fromEntries(${JSON.stringify(SDK_ENV_NAMES)}.map(
+        (name) => [name, process.env[name]]
+      )),
+    };
+    process.env.EGO_BROWSER_STATE_DIR = join(${JSON.stringify(tempDir)}, "runtime-state");
+    process.env.EGO_BROWSER_PAGE_BUDGET = "3";
+  }`;
 }
 
 export function egoSource(body, context) {
@@ -73,19 +108,7 @@ export function egoSource(body, context) {
     // to the SDK Node process. Set isolated test configuration before the first
     // taskSpace() call; page-model reads these values lazily. The runner
     // restores them after the last case (see resetSdkEnvironmentSource).
-    const envSlot = ${SDK_ENV_SLOT};
-    const previousEnv = globalThis[envSlot];
-    if (previousEnv && previousEnv.taskName !== taskName) {
-      throw new Error("another real-browser e2e suite already owns the SDK environment");
-    }
-    globalThis[envSlot] ??= {
-      taskName,
-      values: Object.fromEntries(${JSON.stringify(SDK_ENV_NAMES)}.map(
-        (name) => [name, process.env[name]]
-      )),
-    };
-    process.env.EGO_BROWSER_STATE_DIR = join(tempDir, "runtime-state");
-    process.env.EGO_BROWSER_PAGE_BUDGET = "3";
+    ${sdkEnvironmentSource(context)}
 
     // Ledger files are scoped by browser instance (this isolated state
     // directory belongs to the one ego lite instance under test) and

@@ -345,7 +345,9 @@ export function createTaskSpacesApi(
     const scoped = space.targetIds || [];
     return (
       expected.size > 0 &&
+      expected.size === guard.targetIds.length &&
       expected.size === scoped.length &&
+      new Set(scoped).size === scoped.length &&
       scoped.every((id) => expected.has(id) && live.has(id)) &&
       guard.blankTargetIds.every(
         (id) => expected.has(id) && live.get(id)?.url === "about:blank",

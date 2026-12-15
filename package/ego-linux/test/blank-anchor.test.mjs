@@ -208,6 +208,45 @@ const baseSpace = {
 };
 
 describe("the space's blank anchor tab is used, not stranded", () => {
+  it("rejects a guarded close whose tracked IDs repeat and omit a live target", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: undefined,
+      targetIds: ["anchor", "anchor"],
+    });
+    const live = new Map(
+      ["anchor", "outside"].map((targetId) => [
+        targetId,
+        { type: "page", targetId, url: "about:blank" },
+      ]),
+    );
+    const closed = [];
+    const api = createTaskSpacesApi({
+      async call(method, params) {
+        if (method === "Target.getTargets") {
+          return { targetInfos: [...live.values()] };
+        }
+        if (method === "Target.getTargetInfo") {
+          if (!live.has(params.targetId))
+            throw new Error("No target with given id found");
+          return { targetInfo: live.get(params.targetId) };
+        }
+        if (method === "Target.closeTarget") {
+          closed.push(params.targetId);
+          live.delete(params.targetId);
+        }
+        return {};
+      },
+    });
+    const result = await api.closeTaskSpaceIfUnchanged({
+      spaceId: 1,
+      targetIds: ["anchor", "outside"],
+      blankTargetIds: [],
+    });
+    assert.deepEqual(closed, []);
+    assert.deepEqual(result, { closed: false });
+  });
+
   it("rechecks every guarded anchor before closing other tabs", async () => {
     await seed({
       ...baseSpace,
