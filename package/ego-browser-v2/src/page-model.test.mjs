@@ -9131,16 +9131,17 @@ test("close leaves an anchor tab and the next page gets a new label", async () =
 
 test("close keeps an agent Page whose target is temporarily absent from its scope", async () => {
   await withFixture(async (fixture) => {
-    const task = taskForRound(fixture, "round-a");
-    const page = await openTestPage(task, "https://example.test/first");
     const listTabs = fixture.services.listTabs;
-    let hidden = true;
-    fixture.services.listTabs = async () =>
-      (await listTabs()).filter(
-        (tab) => !hidden || tab.targetId !== page.targetId,
-      );
+    let hiddenId;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        return (await listTabs()).filter((tab) => tab.targetId !== hiddenId);
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/first");
+    hiddenId = page.targetId;
     await assert.rejects(() => page.close(), /was not visible; retry/);
-    hidden = false;
+    hiddenId = undefined;
     assert.equal((await task.tabs())[0].label, page.label);
   });
 });
@@ -9635,8 +9636,7 @@ test("a popup reported by Target.targetCreated is adopted without a settle delay
 
 test("a target created outside this task space is not adopted as a popup", async () => {
   await withFixture(async (fixture) => {
-    const task = taskForRound(fixture, "round-a");
-    const page = await openTestPage(task, "https://example.test/source");
+    let openerId;
     const baseCdp = fixture.services.cdp;
     fixture.services.cdp = async (method, params, sessionId, timeoutMs) => {
       if (method === "Input.dispatchMouseEvent") {
@@ -9646,12 +9646,16 @@ test("a target created outside this task space is not adopted as a popup", async
             targetId: "target-elsewhere",
             type: "page",
             url: "https://example.test/elsewhere",
+            openerId,
           },
         });
       }
       return baseCdp(method, params, sessionId, timeoutMs);
     };
 
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/source");
+    openerId = page.targetId;
     const receipt = await page.click("#plain-button");
 
     assert.deepEqual(
@@ -9693,12 +9697,6 @@ test("without target discovery the action boundary falls back to tab polling", a
 test("polling does not adopt a browser tab absent only from its initial scoped inventory", async () => {
   await withFixture(async (fixture) => {
     fixture.setTargetDiscovery(false);
-    const task = taskForRound(fixture, "round-a");
-    const page = await openTestPage(task, "https://example.test/source");
-    const openerId = [...fixture.tabs.keys()].at(-1);
-    fixture.addExternalTab("target-user", "https://example.test/existing", {
-      openerId,
-    });
     const listTabs = fixture.services.listTabs;
     let seen = false;
     fixture.services.listTabs = async () => {
@@ -9710,14 +9708,18 @@ test("polling does not adopt a browser tab absent only from its initial scoped i
       if (method === "Input.dispatchMouseEvent") seen = true;
       return cdp(method, ...args);
     };
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/source");
+    fixture.addExternalTab("target-user", "https://example.test/existing", {
+      openerId: page.targetId,
+    });
     assert.deepEqual(await page.click("#plain-button"), {});
+    assert.equal(seen, true);
   });
 });
 
 test("target discovery does not attribute a scoped tab with no opener", async () => {
   await withFixture(async (fixture) => {
-    const task = taskForRound(fixture, "round-a");
-    const page = await openTestPage(task, "https://example.test/source");
     const cdp = fixture.services.cdp;
     fixture.services.cdp = async (method, ...args) => {
       if (method === "Input.dispatchMouseEvent") {
@@ -9729,7 +9731,10 @@ test("target discovery does not attribute a scoped tab with no opener", async ()
       }
       return cdp(method, ...args);
     };
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/source");
     assert.deepEqual(await page.click("#plain-button"), {});
+    assert.ok(fixture.tabs.has("target-unattributed"));
   });
 });
 
