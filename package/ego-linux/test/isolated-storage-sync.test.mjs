@@ -207,13 +207,27 @@ test(
         shim.cdp.call("Browser.getWindowForTarget", { targetId });
       const openedWindow = (await windowFor(opened.targetId)).windowId;
       const space = await shim.ego.createTaskSpace("background agent");
+      await open();
+      await Promise.all([open(), open()]);
+      assert.deepEqual(
+        (await pages()).map((page) => page.targetId),
+        [opened.targetId],
+        "opening from a targetless space reuses the visible tab",
+      );
       const { targetId } = await shim.ego.createTab("about:blank");
       assert.notEqual(targetId, opened.targetId);
       assert.equal((await windowFor(targetId)).windowId, openedWindow);
       // The launcher's blank only held the window; a real tab now does.
-      assert.ok(
-        !(await pages()).some((page) => page.targetId === opened.targetId),
-      );
+      const anchorClosedBy = Date.now() + 2000;
+      while (
+        (await pages()).some((page) => page.targetId === opened.targetId)
+      ) {
+        assert.ok(
+          Date.now() < anchorClosedBy,
+          "the launcher anchor did not close",
+        );
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
 
       const focusCalls = [];
       const call = shim.cdp.call.bind(shim.cdp);
