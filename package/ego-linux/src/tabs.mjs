@@ -61,6 +61,7 @@ export function createTabsApi(
       // context, so they fall back to the tracked target ids, which are exact
       // for tabs the shim opened.
       const scope = getScope ? await getScope() : null;
+      let scopeFallback = false;
       if (scope) {
         const scoped = pages.filter((target) =>
           scope.browserContextId
@@ -73,6 +74,7 @@ export function createTabsApi(
         // spaces retain the old fallback while a tracked target is momentarily
         // absent during navigation.
         if (scoped.length > 0 || scope.targetIds.size === 0) pages = scoped;
+        else scopeFallback = true;
       }
 
       const order = await mruOrder();
@@ -94,6 +96,10 @@ export function createTabsApi(
           ? hinted
           : pages[0]?.targetId;
       return {
+        ...(scopeFallback ? { scopeFallback: true } : {}),
+        ...(!scopeFallback && scope?.browserContextId
+          ? { verifiedScope: true }
+          : {}),
         tabs: pages.map((target, index) => ({
           targetId: target.targetId,
           title: target.title || "",

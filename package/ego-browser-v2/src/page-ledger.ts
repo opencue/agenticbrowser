@@ -124,6 +124,10 @@ type ReconcileOptions = {
    */
   assignLabels?: boolean;
   afterUserControl?: boolean;
+  /** False when the scoped tab inventory cannot prove a control baseline. */
+  completeInventory?: boolean;
+  /** Independent browser-level target list, used to confirm tab closure. */
+  browserLiveTargetIds?: ReadonlySet<string>;
   /** Ledger read before obtaining the tab inventory, when available. */
   before?: PageLedger;
   /**
@@ -382,12 +386,6 @@ export class PageLedgerStore {
       // An empty first inventory cannot establish the control baseline.
       return latest;
     }
-    const hasMissingPage = Object.values(current.pages).some(
-      (page) => page.openedBy === "agent" && !live.has(page.targetId),
-    );
-    const hasMissingUnmanaged = Object.entries(current.unmanagedTargets).some(
-      ([targetId, origin]) => origin === "agent" && !live.has(targetId),
-    );
     const blank = options.blankTargetIds
       ? new Set(options.blankTargetIds)
       : undefined;
@@ -395,6 +393,16 @@ export class PageLedgerStore {
       !ledger.initialized ||
       options.afterUserControl === true ||
       ledger.userControlPending;
+    const confirmedMissing = (targetId: string, origin: PageOrigin) =>
+      !live.has(targetId) &&
+      (options.browserLiveTargetIds?.has(targetId) === false ||
+        (origin === "agent" && !atUserBoundary(current)));
+    const hasMissingPage = Object.values(current.pages).some((page) =>
+      confirmedMissing(page.targetId, page.openedBy),
+    );
+    const hasMissingUnmanaged = Object.entries(current.unmanagedTargets).some(
+      ([targetId, origin]) => confirmedMissing(targetId, origin),
+    );
     const usedAnchors = (ledger: PageLedger) =>
       blank && atUserBoundary(ledger) ? blank : undefined;
     const unlabeled = unlabeledTargets(current, live, usedAnchors(current));
@@ -422,25 +430,23 @@ export class PageLedgerStore {
         }
         // A later writer may have registered a live tab after the inventory
         // was taken. Absence from that inventory is evidence only for entries
-        // that already existed and still describe the same target. Keep
-        // unknown origins even then: a partial inventory can omit user tabs,
-        // and rediscovery must not make them eligible for automatic cleanup.
+        // that already existed and still describe the same target. Retire
+        // user tabs only when the independent browser list confirms closure.
         for (const [label, page] of Object.entries(ledger.pages)) {
           const known = current.pages[label];
           if (
             known?.targetId === page.targetId &&
-            known.openedBy === "agent" &&
-            page.openedBy === "agent" &&
-            !live.has(page.targetId)
+            known.openedBy === page.openedBy &&
+            confirmedMissing(page.targetId, page.openedBy)
           ) {
             delete ledger.pages[label];
           }
         }
         for (const targetId of Object.keys(ledger.unmanagedTargets)) {
           if (
-            current.unmanagedTargets[targetId] === "agent" &&
-            ledger.unmanagedTargets[targetId] === "agent" &&
-            !live.has(targetId)
+            current.unmanagedTargets[targetId] ===
+              ledger.unmanagedTargets[targetId] &&
+            confirmedMissing(targetId, ledger.unmanagedTargets[targetId])
           ) {
             delete ledger.unmanagedTargets[targetId];
           }
@@ -489,7 +495,11 @@ export class PageLedgerStore {
           (targetId) => !knownRetained.has(targetId),
         );
         ledger.initialized = true;
-        ledger.userControlPending = false;
+        // A nonempty scoped list may still omit a user tab, including one
+        // never seen before. Keep treating first sightings conservatively
+        // until a browser-level inventory rules that out.
+        ledger.userControlPending =
+          fromUser && options.completeInventory === false;
       },
       options.signal,
     );

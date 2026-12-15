@@ -143,6 +143,9 @@ function createFixture(rootDir) {
     ensureSession: ensureTargetSession,
   });
   const services = {
+    async browserTabIds() {
+      return new Set(tabs.keys());
+    },
     gate,
     pageRefs: new PageRefRegistry(),
     hostNavigationTimeouts: new Map(),
@@ -2034,6 +2037,50 @@ test("finish does not close a space with a user Page missing from the inventory"
     assert.deepEqual(receipt.closedManagedLabels, [agent.label]);
     assert.deepEqual(lifecycleCalls, ["finish"]);
     assert.equal(fixture.tabs.has("protected"), true);
+  });
+});
+
+test("a partial handback inventory cannot classify an unseen user tab as agent-owned", async () => {
+  await withFixture(async (fixture) => {
+    let hideUser = false;
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        return hideUser
+          ? tabs.filter((tab) => tab.targetId !== "protected")
+          : tabs;
+      },
+    });
+    await openTestPage(task, "https://example.test/agent");
+    await task.tabs();
+    await ledger.beginUserControl(7);
+    fixture.addExternalTab("protected", "https://example.test/user");
+    hideUser = true;
+    await captureTaskSpaceUserBoundary(task);
+    hideUser = false;
+    assert.equal(
+      (await task.tabs()).find((tab) => tab.targetId === "protected").openedBy,
+      "unknown",
+    );
+  });
+});
+
+test("a protected Page confirmed gone by the browser no longer prevents finish", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls);
+    fixture.addExternalTab("protected", "https://example.test/user");
+    const user = (await task.tabs())[0];
+    assert.equal(user.openedBy, "unknown");
+    await openTestPage(task, "https://example.test/agent");
+    fixture.tabs.delete("protected");
+
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, true);
+    assert.deepEqual(receipt.keptManagedLabels, []);
+    assert.deepEqual(lifecycleCalls, ["close"]);
   });
 });
 

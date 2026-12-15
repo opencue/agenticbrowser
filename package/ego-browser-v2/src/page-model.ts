@@ -500,6 +500,8 @@ type LedgerPort = {
     options?: {
       assignLabels?: boolean;
       afterUserControl?: boolean;
+      completeInventory?: boolean;
+      browserLiveTargetIds?: ReadonlySet<string>;
       blankTargetIds?: Iterable<string>;
       signal?: AbortSignal;
       before?: PageLedger;
@@ -521,6 +523,7 @@ type PageModelServices = {
   gate: OperationGate;
   createTab(url: string): Promise<string>;
   listTabs(): Promise<RuntimeTab[]>;
+  browserTabIds(): Promise<ReadonlySet<string> | undefined>;
   probeAgentControl(): Promise<boolean>;
   /**
    * Native ownership of a space for the round-end status: `null` when the
@@ -929,6 +932,8 @@ const captureUserBoundaryToken = Symbol("captureUserBoundary");
 const initializeTaskSpaceToken = Symbol("initializeTaskSpace");
 const initializeCreatedSpaceToken = Symbol("initializeCreatedSpace");
 const rollbackCreatedTaskSpaceToken = Symbol("rollbackCreatedTaskSpace");
+const legacyHandoffToken = Symbol("legacyHandoff");
+const legacyFinishToken = Symbol("legacyFinish");
 const describeMissingPageToken = Symbol("describeMissingPage");
 const finishedTaskToken = Symbol("finishedTask");
 const taskSignalToken = Symbol("taskSignal");
@@ -996,6 +1001,7 @@ const defaultGate: OperationGate = {
   withSpace: defaultWithSpace,
   withPage: defaultWithPage,
 };
+const nativeVerifiedInventories = new WeakSet<RuntimeTab[]>();
 
 const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
   gate: defaultGate,
@@ -1014,7 +1020,35 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     const result = await invokeEgo("task.listTabs", () =>
       browserEgo().listTabs(),
     );
-    return result?.tabs || result?.targetInfos || [];
+    // The Linux legacy nav surface may fall back to browser-wide tabs when
+    // the selected space's targets disappear. That is not a Page inventory.
+    if (result?.scopeFallback === true) return [];
+    const tabs = result?.tabs || result?.targetInfos || [];
+    if (result?.verifiedScope === true) nativeVerifiedInventories.add(tabs);
+    return tabs;
+  },
+  async browserTabIds() {
+    try {
+      const { result } = await browserCdp(
+        "Target.getTargets",
+        { filter: [{ type: "page" }] },
+        undefined,
+        750,
+      );
+      const targets = result?.targetInfos;
+      if (
+        !Array.isArray(targets) ||
+        targets.some(
+          (target) =>
+            target?.type !== "page" || typeof target.targetId !== "string",
+        )
+      )
+        return undefined;
+      return new Set(targets.map((target) => target.targetId));
+    } catch {
+      // A detached or unsupported browser connection cannot prove closure.
+      return undefined;
+    }
   },
   async probeAgentControl() {
     // Do not route this through invokeEgo: observing user control is the
@@ -1197,6 +1231,22 @@ export function touchTaskSpaceForRound(task: TaskSpace): void {
 /** Close a newly created space whose Page-model initialization did not commit. */
 export async function rollbackCreatedTaskSpace(task: TaskSpace): Promise<void> {
   await task[rollbackCreatedTaskSpaceToken]();
+}
+
+/** Legacy lifecycle helpers already hold the exclusive native selection lease. */
+export function legacyTaskSpaceHandoff(
+  task: TaskSpace,
+  handOff: () => Promise<unknown>,
+) {
+  return task[legacyHandoffToken](handOff);
+}
+
+export function legacyTaskSpaceFinish(
+  task: TaskSpace,
+  keep: boolean,
+  finish: () => Promise<unknown>,
+) {
+  return task[legacyFinishToken](keep, finish);
 }
 
 class TaskSpace {
@@ -1574,15 +1624,11 @@ class TaskSpace {
     if (tabs.length === 0) {
       return false;
     }
-    let ledger = await this.#services.ledger.reconcile(
-      this.id,
-      tabs.map((tab) => tab.targetId),
-      {
-        assignLabels: true,
-        afterUserControl: true,
-        blankTargetIds: blankTabIds(tabs),
-        before,
-      },
+    let ledger = await this.#reconcilePageInventory(
+      before,
+      tabs,
+      undefined,
+      true,
     );
     const active = tabs.find((tab) => tab.active);
     // The user left the SDK's blank anchor in front: make it an agent Page
@@ -1693,22 +1739,44 @@ class TaskSpace {
   async handOff(): Promise<void> {
     await this.#withOpenSpace(async () => {
       await this.#reconcilePages();
-      await this.#disposeInterceptions();
-      await this.#services.ledger.beginUserControl(this.spaceId);
-      try {
-        await this.#services.handOffTaskSpace();
-        this.#ownership = "agentDelegatedToUser";
-        recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
-        this.#markUserBoundary(
-          new Error(
-            `task space ${this.id} was handed off; wait for control and obtain new Pages`,
-          ),
-        );
-      } catch (error) {
-        await this.#services.ledger.cancelUserControl(this.spaceId);
-        throw error;
-      }
+      await this[legacyHandoffToken](() => this.#services.handOffTaskSpace());
     });
+  }
+
+  async [legacyHandoffToken](handOff: () => Promise<unknown>): Promise<void> {
+    await this.#disposeInterceptions();
+    const alreadyPending = (await this.#readPageInventory())
+      ?.userControlPending;
+    await this.#services.ledger.beginUserControl(this.spaceId);
+    try {
+      await handOff();
+    } catch (error) {
+      if (!alreadyPending)
+        await this.#services.ledger.cancelUserControl(this.spaceId);
+      throw error;
+    }
+    this.#ownership = "agentDelegatedToUser";
+    recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
+    this.#markUserBoundary(
+      new Error(
+        `task space ${this.id} was handed off; wait for control and obtain new Pages`,
+      ),
+    );
+  }
+
+  async [legacyFinishToken](
+    keep: boolean,
+    finish: () => Promise<unknown>,
+  ): Promise<void> {
+    await this.#disposeInterceptions();
+    await finish();
+    recordRoundSpaceStatus(
+      this.id,
+      keep
+        ? { state: "finished", pages: null }
+        : { state: "closed", pages: [] },
+    );
+    await this.#discardTerminalState({ retain: keep });
   }
 
   /** Finish the task with an explicit managed-Page retention policy. */
@@ -1773,6 +1841,7 @@ class TaskSpace {
           !agentUnmanagedSet.has(tab.targetId),
       ).length;
       const hasProtectedTabs =
+        ledger.userControlPending ||
         userLabels.length > 0 ||
         preservedUnmanagedCount > 0 ||
         Object.values(ledger.unmanagedTargets).includes("unknown");
@@ -2154,17 +2223,38 @@ class TaskSpace {
     before: PageLedger | undefined,
     tabs: RuntimeTab[],
     signal?: AbortSignal,
+    afterUserControl = false,
   ): Promise<PageLedger> {
-    const ledger = await this.#services.ledger.reconcile(
-      this.id,
-      tabs.map((tab) => tab.targetId),
-      {
-        assignLabels: this.ownership === "agent",
-        blankTargetIds: blankTabIds(tabs),
-        signal,
-        before,
-      },
-    );
+    const live = new Set(tabs.map((tab) => tab.targetId));
+    const boundary =
+      afterUserControl || !before?.initialized || before.userControlPending;
+    const missing =
+      before &&
+      (Object.values(before.pages).some((page) => !live.has(page.targetId)) ||
+        Object.keys(before.unmanagedTargets).some(
+          (targetId) => !live.has(targetId),
+        ));
+    const verifiedScope = nativeVerifiedInventories.has(tabs);
+    const browserIds =
+      live.size > 0 && ((boundary && !verifiedScope) || missing)
+        ? await this.#services.browserTabIds()
+        : undefined;
+    signal?.throwIfAborted();
+    const verified =
+      browserIds && [...live].every((id) => browserIds.has(id))
+        ? browserIds
+        : undefined;
+    const ledger = await this.#services.ledger.reconcile(this.id, live, {
+      assignLabels: afterUserControl || this.ownership === "agent",
+      afterUserControl,
+      completeInventory:
+        verifiedScope ||
+        (verified !== undefined && verified.size === live.size),
+      browserLiveTargetIds: verified,
+      blankTargetIds: blankTabIds(tabs),
+      signal,
+      before,
+    });
     if (before) {
       const knownTargets = new Set(
         Object.values(before.pages).map((page) => page.targetId),

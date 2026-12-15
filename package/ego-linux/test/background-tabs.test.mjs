@@ -104,3 +104,39 @@ describe("headless agent tabs", () => {
     assert.notEqual(create.params.background, true);
   });
 });
+
+it("distinguishes a verified isolated inventory from a browser-wide fallback", async () => {
+  const targets = [
+    {
+      type: "page",
+      targetId: "isolated",
+      browserContextId: "context",
+      url: "about:blank",
+    },
+    { type: "page", targetId: "unrelated", url: "https://example.test/user" },
+  ];
+  const tabs = createTabsApi(
+    {
+      async call() {
+        return { targetInfos: targets };
+      },
+    },
+    {
+      getScope: async () => ({
+        browserContextId: "context",
+        targetIds: new Set(["isolated"]),
+      }),
+    },
+  );
+  const scoped = await tabs.listTabs();
+  assert.equal(scoped.verifiedScope, true);
+  assert.deepEqual(
+    scoped.tabs.map((tab) => tab.targetId),
+    ["isolated"],
+  );
+
+  targets.shift();
+  const fallback = await tabs.listTabs();
+  assert.equal(fallback.verifiedScope, undefined);
+  assert.equal(fallback.scopeFallback, true);
+});

@@ -1419,12 +1419,13 @@ export function createTaskSpacesApi(
     async claimTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "claimTaskSpace");
+        const previousOwnership = space.ownership;
         space.ownership = "agent";
         state.selectedId = space.id;
         pinnedSpaceId = space.id;
         await writeState(state);
         await focusSpace(space);
-        return space;
+        return { ...space, previousOwnership };
       });
     },
 
@@ -1456,12 +1457,13 @@ export function createTaskSpacesApi(
     async takeOverTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "takeOverTaskSpace");
+        const previousOwnership = space.ownership;
         space.ownership = "agent";
         state.selectedId = space.id;
         pinnedSpaceId = space.id;
         await writeState(state);
         await focusSpace(space);
-        return { done: true };
+        return { done: true, previousOwnership };
       });
     },
 

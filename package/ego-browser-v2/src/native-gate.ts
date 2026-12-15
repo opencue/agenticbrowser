@@ -336,14 +336,30 @@ function assertSpaceId(spaceId: number): void {
   }
 }
 
+type SelectableEgo = { useTaskSpace?: (spaceId: number) => unknown };
+const selectedNativeSpaces = new WeakMap<SelectableEgo, number>();
+
+export async function selectNativeTaskSpace(
+  ego: SelectableEgo,
+  spaceId: number,
+  op: string,
+): Promise<void> {
+  if (!ego || typeof ego.useTaskSpace !== "function") {
+    throw new Error(`${op} requires ego.useTaskSpace`);
+  }
+  await invokeEgo(op, () => ego.useTaskSpace!(spaceId));
+  selectedNativeSpaces.set(ego, spaceId);
+}
+
+export function selectedNativeTaskSpace(
+  ego: SelectableEgo,
+): number | undefined {
+  return selectedNativeSpaces.get(ego);
+}
+
 const defaultGate = new NativeOperationGate({
-  async selectSpace(spaceId) {
-    const ego = browserEgo();
-    if (typeof ego.useTaskSpace !== "function") {
-      throw new Error("withSpace requires ego.useTaskSpace");
-    }
-    await invokeEgo("withSpace", () => ego.useTaskSpace(spaceId));
-  },
+  selectSpace: (spaceId) =>
+    selectNativeTaskSpace(browserEgo(), spaceId, "withSpace"),
   ensureSession,
 });
 

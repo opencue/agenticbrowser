@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { withSpace } from "../dist/src/native-gate.js";
+import { PageLedgerStore, runtimeInstanceId } from "../dist/src/page-ledger.js";
 import * as helperExports from "../dist/src/helpers.js";
 import {
   claimTaskSpace,
@@ -374,6 +375,7 @@ test("taskSpace manages a newly created space's default tab as p1", async () => 
   );
   assert.deepEqual(calls, [
     ["listTaskSpaces"],
+    ["listTaskSpaces"],
     ["createTaskSpace", "fresh research"],
     ["useTaskSpace", 9],
     ["listTabs"],
@@ -480,6 +482,7 @@ test("taskSpace closes a new space when its default tab is ambiguous", async () 
     },
   );
   assert.deepEqual(calls, [
+    ["listTaskSpaces"],
     ["listTaskSpaces"],
     ["createTaskSpace", "ambiguous runtime"],
     ["useTaskSpace", 10],
@@ -1071,6 +1074,34 @@ test("takeover owns native selection until the control transfer finishes", async
   );
 });
 
+test("native takeover evidence captures a fresh user Page for each real transfer", async () => {
+  const space = { id: 82, name: "takeover-twice", ownership: "agent" };
+  let active = "first-user";
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return { taskSpaces: [space] };
+      },
+      async useTaskSpace() {},
+      async takeOverTaskSpace() {
+        return { done: true, previousOwnership: "agentDelegatedToUser" };
+      },
+      async listTabs() {
+        return { tabs: [{ targetId: active, active: true }] };
+      },
+    },
+    async () => {
+      const first = await takeOverTaskSpace(space.id);
+      const oldPage = first.userPage();
+      assert.equal(oldPage.targetId, "first-user");
+      active = "second-user";
+      const second = await takeOverTaskSpace(space.id);
+      assert.equal(second.userPage().targetId, "second-user");
+      await assert.rejects(() => oldPage.url(), /control/);
+    },
+  );
+});
+
 test("claimTaskSpace throws on an unknown task space", async () => {
   const calls = [];
   await withEgo(
@@ -1121,6 +1152,7 @@ test("useOrCreateTaskSpace creates missing spaces", async () => {
     },
   );
   assert.deepEqual(calls, [
+    ["listTaskSpaces"],
     ["listTaskSpaces"],
     ["createTaskSpace", "checkout-flow"],
     ["useTaskSpace", 7],
@@ -1266,6 +1298,30 @@ test("completeTaskSpace waits for async useTaskSpace before completing", async (
   ]);
 });
 
+test("legacy completion revokes existing TaskSpace and Page handles immediately", async () => {
+  const space = { id: 83, name: "finish-legacy", ownership: "agent" };
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return { taskSpaces: [space] };
+      },
+      async useTaskSpace() {},
+      async completeTaskSpace() {
+        space.ownership = "user";
+      },
+    },
+    async () => {
+      const task = await useTaskSpace(space.id);
+      const page = task.page("p1");
+      assert.deepEqual(await completeTaskSpace(space.id, { keep: true }), {
+        done: true,
+      });
+      await assert.rejects(() => page.url(), /already finished/);
+      await assert.rejects(() => task.tabs(), /already finished/);
+    },
+  );
+});
+
 test("completeTaskSpace claims user-owned spaces before closing", async () => {
   const calls = [];
   await withEgo(
@@ -1402,6 +1458,47 @@ test("handOffTaskSpace reports done for agent-owned spaces", async () => {
     ["useTaskSpace", 7],
     ["handOffTaskSpace"],
   ]);
+});
+
+test("selected-space legacy handoff and takeover share v2 control boundaries", async () => {
+  const space = { id: 84, name: "handoff-legacy", ownership: "agent" };
+  const tabs = [{ targetId: "before", active: true }];
+  const ledger = new PageLedgerStore({
+    rootDir: stateDir,
+    browserInstanceId: runtimeInstanceId,
+  });
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return { taskSpaces: [space] };
+      },
+      async useTaskSpace() {},
+      async handOffTaskSpace() {
+        space.ownership = "agentDelegatedToUser";
+      },
+      async takeOverTaskSpace() {
+        space.ownership = "agent";
+      },
+      async listTabs() {
+        return { tabs };
+      },
+    },
+    async () => {
+      const task = await useTaskSpace(space.id);
+      const page = (await task.pages())[0];
+      await handOffTaskSpace();
+      await assert.rejects(() => page.url(), /handed off/);
+      assert.equal((await ledger.read(space.id)).userControlPending, true);
+      tabs[0].active = false;
+      tabs.push({ targetId: "opened-by-user", active: true });
+      assert.equal(await takeOverTaskSpace(), undefined);
+      const user = Object.values((await ledger.read(space.id)).pages).find(
+        (page) => page.targetId === "opened-by-user",
+      );
+      assert.equal(user.openedBy, "unknown");
+      await assert.rejects(() => page.url(), /handed off/);
+    },
+  );
 });
 
 test("useOrCreateTaskSpace rejects unknown ownership", async () => {
@@ -1559,6 +1656,48 @@ test("createTaskSpace creates a new space with p1 and optional profileId", async
         "createTaskSpace",
         ["flight search", "Profile 2"],
       ]);
+    },
+  );
+});
+
+test("concurrent explicit same-name creation checks the name inside the native lease", async () => {
+  const spaces = [];
+  let creations = 0;
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return { taskSpaces: [...spaces] };
+      },
+      async createTaskSpace(name) {
+        creations++;
+        const space = {
+          id: 850 + creations,
+          name,
+          createdBy: "agent",
+          ownership: "agent",
+        };
+        spaces.push(space);
+        return space;
+      },
+      async useTaskSpace() {},
+      async listTabs() {
+        return { tabs: [{ targetId: "initial-page", active: true }] };
+      },
+    },
+    async () => {
+      const results = await Promise.allSettled([
+        createTaskSpace("unique"),
+        createTaskSpace("unique"),
+      ]);
+      assert.equal(creations, 1);
+      assert.equal(
+        results.filter((result) => result.status === "fulfilled").length,
+        1,
+      );
+      assert.match(
+        results.find((result) => result.status === "rejected").reason.message,
+        /already exists/,
+      );
     },
   );
 });
