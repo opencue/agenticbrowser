@@ -472,7 +472,7 @@ test("guarded finish does not close an anchor when another guarded tab moves", a
   });
 });
 
-test("explicit close stops after a handoff while the first tab closes", async () => {
+test("explicit close stops on handoff and blocks retries until takeover", async () => {
   await withBridge(async ({ ego, registry, hostConnection }) => {
     const space = await selectFreshSpace(ego);
     const { targetId: remaining } = await ego.createTab("https://a.example");
@@ -485,6 +485,23 @@ test("explicit close stops after a handoff while the first tab closes", async ()
     assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
     assert.equal(registry.get(space.id).ownership, "agentDelegatedToUser");
     assert.deepEqual(registry.get(space.id).targetIds, [remaining]);
+
+    hostConnection.request = request;
+    assert.equal(
+      (await ego.closeTaskSpace()).error_code,
+      "EGO_TASK_SPACE_USER_IN_CONTROL",
+    );
+    assert.deepEqual(registry.get(space.id).targetIds, [remaining]);
+    assert.ok(
+      !hostConnection.requests.some(
+        ({ method, params }) =>
+          method === "Target.closeTarget" && params.targetId === remaining,
+      ),
+    );
+
+    await ego.takeOverTaskSpace();
+    assert.deepEqual(await ego.closeTaskSpace(), {});
+    assert.equal(registry.get(space.id), undefined);
   });
 });
 
@@ -493,6 +510,10 @@ test("completeTaskSpace keeps the tabs and hands the space to the user", async (
     const created = await selectFreshSpace(ego);
     await ego.completeTaskSpace();
     assert.equal(registry.get(created.id).ownership, "user");
+    assert.equal(
+      (await ego.closeTaskSpace()).error_code,
+      "EGO_TASK_SPACE_USER_IN_CONTROL",
+    );
     assert.equal(
       (await ego.takeOverTaskSpace()).error_code,
       "EGO_TASK_SPACE_INACTIVE",

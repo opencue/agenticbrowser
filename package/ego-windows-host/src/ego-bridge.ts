@@ -295,9 +295,11 @@ export function createEgoBridge(options: BridgeOptions) {
       if (!space) {
         return NOT_SELECTED;
       }
-      const owner = space.ownership;
+      if (space.ownership !== "agent") {
+        return USER_IN_CONTROL;
+      }
       const unchanged = () =>
-        registry.current() === space && space.ownership === owner;
+        registry.current() === space && space.ownership === "agent";
       const remaining = new Set(space.targetIds);
       for (const targetId of remaining) {
         if (
