@@ -1697,7 +1697,7 @@ test("TaskSpace finish closes the whole space when no Pages are retained", async
   });
 });
 
-function finishFixtureTask(fixture, lifecycleCalls) {
+function finishFixtureTask(fixture, lifecycleCalls, overrides = {}) {
   const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
   const task = taskForRound(
     fixture,
@@ -1710,6 +1710,7 @@ function finishFixtureTask(fixture, lifecycleCalls) {
       async closeTaskSpace() {
         lifecycleCalls.push("close");
       },
+      ...overrides,
     },
     { verifiedAt: taskSpaceLookupVersion() },
   );
@@ -1963,6 +1964,77 @@ for (const pending of [true, false]) {
     });
   });
 }
+
+test("finish refuses an empty first inventory and preserves later user tabs", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls);
+
+    assert.deepEqual(await task.tabs(), []);
+    await assert.rejects(
+      () => task.finish({ keep: [] }),
+      /did not expose tabs/,
+    );
+    fixture.addExternalTab("target-user", "https://example.test/user");
+    assert.equal((await task.tabs())[0].openedBy, "unknown");
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    assert.deepEqual(lifecycleCalls, ["finish"]);
+    assert.equal(fixture.tabs.has("target-user"), true);
+  });
+});
+
+test("creating a Page after an empty inventory does not classify an existing tab as agent-owned", async () => {
+  await withFixture(async (fixture) => {
+    let first = true;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        if (first) {
+          first = false;
+          return [];
+        }
+        return fixture.services.listTabs();
+      },
+    });
+    fixture.addExternalTab("target-user", "https://example.test/user");
+    const agent = await task.newPage();
+
+    const tabs = await task.tabs();
+    assert.equal(
+      tabs.find((tab) => tab.targetId === "target-user").openedBy,
+      "unknown",
+    );
+    assert.equal(
+      tabs.find((tab) => tab.targetId === agent.targetId).openedBy,
+      "agent",
+    );
+  });
+});
+
+test("finish does not close a space with a user Page missing from the inventory", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    let hideUser = false;
+    const { task, ledger } = finishFixtureTask(fixture, lifecycleCalls, {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        return hideUser
+          ? tabs.filter((tab) => tab.targetId !== "protected")
+          : tabs;
+      },
+    });
+    const agent = await openTestPage(task, "https://example.test/agent");
+    fixture.addExternalTab("protected", "https://example.test/user");
+    const user = await ledger.addPage(7, "protected", { openedBy: "unknown" });
+    hideUser = true;
+
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.deepEqual(receipt.keptManagedLabels, [user.label]);
+    assert.deepEqual(receipt.closedManagedLabels, [agent.label]);
+    assert.deepEqual(lifecycleCalls, ["finish"]);
+    assert.equal(fixture.tabs.has("protected"), true);
+  });
+});
 
 test("regaining control after handOff in the same round reports ready again", async () => {
   await withFixture(async (fixture) => {
@@ -9323,9 +9395,16 @@ test("tabs retires a managed label when its browser tab disappeared", async () =
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
     const page = await openTestPage(task, "https://example.test/managed");
+    const remaining = await openTestPage(
+      task,
+      "https://example.test/remaining",
+    );
     fixture.tabs.delete(page.targetId);
 
-    assert.deepEqual(await task.tabs(), []);
+    assert.deepEqual(
+      (await task.tabs()).map((tab) => tab.label),
+      [remaining.label],
+    );
     await assert.rejects(
       () => task.page("p1").snapshot(),
       /page p1 was closed/,

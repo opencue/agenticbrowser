@@ -792,6 +792,8 @@ test("reconciliation labels the first control baseline as unknown and later tabs
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
 
+    const empty = await store.reconcile(8, [], { assignLabels: true });
+    assert.equal(empty.initialized, false);
     const baseline = await store.reconcile(8, ["target-user"], {
       assignLabels: true,
     });
@@ -810,6 +812,30 @@ test("reconciliation labels the first control baseline as unknown and later tabs
       openedBy: "agent",
       createdInTask: true,
     });
+  });
+});
+
+test("partial inventories cannot erase the origin of previously protected tabs", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    const agent = await store.initializeCreatedSpace(8, "target-agent");
+    const user = await store.addPage(8, "target-user", { openedBy: "unknown" });
+    await store.keepUnmanaged(8, "target-unmanaged", "unknown");
+    await store.beginUserControl(8);
+
+    await store.reconcile(8, [agent.targetId], { assignLabels: true });
+    assert.deepEqual(await store.getPage(8, user.label), user);
+
+    const full = await store.reconcile(
+      8,
+      [agent.targetId, user.targetId, "target-unmanaged"],
+      { assignLabels: true },
+    );
+    assert.equal(full.pages[user.label].openedBy, "unknown");
+    const unmanaged = Object.values(full.pages).find(
+      (page) => page.targetId === "target-unmanaged",
+    );
+    assert.equal(unmanaged.openedBy, "unknown");
   });
 });
 
@@ -866,7 +892,6 @@ test("tabs opened during handoff become unknown-origin Pages after takeover", as
 test("an anchor the user navigated becomes an unknown-origin Page at the control boundary", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
-    await store.reconcile(10, [], { assignLabels: true });
     await store.keepUnmanaged(10, "target-anchor", "agent");
     await store.keepUnmanaged(10, "target-blank-anchor", "agent");
 
@@ -899,7 +924,6 @@ test("an anchor the user navigated becomes an unknown-origin Page at the control
 test("an explicitly unmanaged anchor is not adopted during reconciliation", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
-    await store.reconcile(10, [], { assignLabels: true });
     await store.keepUnmanaged(10, "target-anchor", "agent");
 
     const reconciled = await store.reconcile(10, ["target-anchor"], {

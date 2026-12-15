@@ -113,6 +113,8 @@ export function runtimeInstanceId(parentPid = process.ppid): string {
 
 type AddPageOptions = {
   openedBy?: PageOrigin;
+  /** Creating one Page does not establish a baseline if the inventory was empty. */
+  initialize?: boolean;
 };
 
 type ReconcileOptions = {
@@ -275,7 +277,7 @@ export class PageLedgerStore {
         openedBy,
         ...(openedBy === "agent" ? { createdInTask: true } : {}),
       };
-      ledger.initialized = true;
+      if (options.initialize !== false) ledger.initialized = true;
       delete ledger.unmanagedTargets[targetId];
       ledger.usedLabels.push(label);
       ledger.pages[label] = entry;
@@ -373,16 +375,18 @@ export class PageLedgerStore {
         );
       }
     };
-    assertUsableInventory(current);
-    if (options.before && live.size === 0) {
-      assertUsableInventory(await this.read(spaceId));
+    if (live.size === 0) {
+      const latest = options.before ? await this.read(spaceId) : current;
       options.signal?.throwIfAborted();
+      assertUsableInventory(latest);
+      // An empty first inventory cannot establish the control baseline.
+      return latest;
     }
     const hasMissingPage = Object.values(current.pages).some(
-      (page) => !live.has(page.targetId),
+      (page) => page.openedBy === "agent" && !live.has(page.targetId),
     );
-    const hasMissingUnmanaged = Object.keys(current.unmanagedTargets).some(
-      (targetId) => !live.has(targetId),
+    const hasMissingUnmanaged = Object.entries(current.unmanagedTargets).some(
+      ([targetId, origin]) => origin === "agent" && !live.has(targetId),
     );
     const blank = options.blankTargetIds
       ? new Set(options.blankTargetIds)
@@ -407,7 +411,6 @@ export class PageLedgerStore {
     return this.#update(
       spaceId,
       (ledger) => {
-        assertUsableInventory(ledger);
         if (
           options.assignLabels &&
           (ledger.userControlPending !== current.userControlPending ||
@@ -419,12 +422,15 @@ export class PageLedgerStore {
         }
         // A later writer may have registered a live tab after the inventory
         // was taken. Absence from that inventory is evidence only for entries
-        // that already existed and still describe the same target.
+        // that already existed and still describe the same target. Keep
+        // unknown origins even then: a partial inventory can omit user tabs,
+        // and rediscovery must not make them eligible for automatic cleanup.
         for (const [label, page] of Object.entries(ledger.pages)) {
           const known = current.pages[label];
           if (
             known?.targetId === page.targetId &&
-            known.openedBy === page.openedBy &&
+            known.openedBy === "agent" &&
+            page.openedBy === "agent" &&
             !live.has(page.targetId)
           ) {
             delete ledger.pages[label];
@@ -432,8 +438,8 @@ export class PageLedgerStore {
         }
         for (const targetId of Object.keys(ledger.unmanagedTargets)) {
           if (
-            current.unmanagedTargets[targetId] ===
-              ledger.unmanagedTargets[targetId] &&
+            current.unmanagedTargets[targetId] === "agent" &&
+            ledger.unmanagedTargets[targetId] === "agent" &&
             !live.has(targetId)
           ) {
             delete ledger.unmanagedTargets[targetId];

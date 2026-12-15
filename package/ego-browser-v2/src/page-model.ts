@@ -478,7 +478,7 @@ type LedgerPort = {
   addPage(
     spaceId: number,
     targetId: string,
-    options?: { openedBy?: PageOrigin },
+    options?: { openedBy?: PageOrigin; initialize?: boolean },
   ): Promise<ManagedPage>;
   getPage(spaceId: number, label: string): Promise<ManagedPage>;
   setPageRefs(
@@ -1721,6 +1721,11 @@ class TaskSpace {
     }
     return this.#withOpenSpace(async () => {
       const { ledger, tabs } = await this.#reconcilePages();
+      if (tabs.length === 0) {
+        throw new Error(
+          `task space ${this.id} did not expose tabs; retry before finishing`,
+        );
+      }
       const keepLabels =
         options.keep === "all"
           ? new Set(Object.keys(ledger.pages))
@@ -1767,13 +1772,16 @@ class TaskSpace {
           !managedByTarget.has(tab.targetId) &&
           !agentUnmanagedSet.has(tab.targetId),
       ).length;
-      const protectedTabCount = userLabels.length + preservedUnmanagedCount;
+      const hasProtectedTabs =
+        userLabels.length > 0 ||
+        preservedUnmanagedCount > 0 ||
+        Object.values(ledger.unmanagedTargets).includes("unknown");
       const keepsNothing = options.keep !== "all" && options.keep.length === 0;
 
       const nothingLeft =
         keepsNothing || Object.keys(ledger.pages).length === 0;
       await this.#disposeInterceptions();
-      if (nothingLeft && protectedTabCount === 0) {
+      if (nothingLeft && !hasProtectedTabs) {
         await this.#services.closeTaskSpace();
         recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
         await this.#discardTerminalState();
@@ -2098,6 +2106,7 @@ class TaskSpace {
       try {
         entry = await this.#services.ledger.addPage(this.id, targetId, {
           openedBy: "agent",
+          initialize: ledger.initialized,
         });
       } catch (error) {
         // A tab without a committed label cannot be returned safely. Close it
@@ -3592,6 +3601,11 @@ class Page {
         const tabs = await this.#services.listTabs();
         const live = tabs.some((tab) => tab.targetId === page.targetId);
         if (!live) {
+          if (this.#openedBy === "unknown") {
+            throw new Error(
+              `page ${this.label} was not visible; retry before closing`,
+            );
+          }
           await this.#services.ledger.closePage(this.spaceId, this.label);
           this.#services.pageRefs.clear(page.targetId);
           throw new Error(`page ${this.label} was closed`);
