@@ -805,54 +805,62 @@ test("guarded finish cannot close a navigated anchor from a stale direct reply",
   assert.deepEqual(fakeCdp.closedTargets, []);
 });
 
-test("final discovery attributes out-of-order popup descendants of a closed opener", async () => {
-  const { sm, fakeCdp, runtime } = setup();
-  const space = sm.createAgentSpace("late-popup-replay");
-  sm.use(space.id);
-  const { targetId } = await runtime.handle("createTab");
-  const { send, listPageTargets } = fakeCdp;
-  fakeCdp.send = async (method, ...args) => {
-    const result = await send(method, ...args);
-    if (method === "Target.closeTarget") {
-      // Replaying the event later no longer has the live openerId.
-      fakeCdp.targets.push(
-        {
-          targetId: "popup-child",
-          title: "",
-          url: "https://example.test/child",
-          type: "page",
-          openerFrameId: "late-popup",
-        },
-        {
+for (const source of ["replay", "earlier inventory"] as const) {
+  test(`final discovery attributes out-of-order popup descendants from ${source}`, async () => {
+    const { sm, fakeCdp, runtime } = setup();
+    const space = sm.createAgentSpace("late-popup-replay");
+    sm.use(space.id);
+    const { targetId } = await runtime.handle("createTab");
+    const { send, listPageTargets } = fakeCdp;
+    const child = {
+      targetId: "popup-child",
+      title: "",
+      url: "https://example.test/child",
+      type: "page" as const,
+      openerFrameId: "late-popup",
+    };
+    fakeCdp.send = async (method, ...args) => {
+      const result = await send(method, ...args);
+      if (method === "Target.closeTarget") {
+        // Replaying the event later no longer has the live openerId.
+        fakeCdp.targets.push(...(source === "replay" ? [child] : []), {
           targetId: "late-popup",
           title: "",
           url: "https://example.test/work",
           type: "page",
           openerFrameId: targetId,
-        },
-      );
-    }
-    return result;
-  };
-  fakeCdp.listPageTargets = async () =>
-    fakeCdp.closedTargets.length > 0 ? [] : listPageTargets();
-  assert.deepEqual(
-    await runtime.handle("closeTaskSpaceIfUnchanged", {
-      spaceId: space.id,
-      targetIds: [targetId],
-      blankTargetIds: [],
-    }),
-    { closed: false },
-  );
-  assert.deepEqual(sm.get(space.id)?.targetIds, ["late-popup", "popup-child"]);
-  assert.ok(
-    fakeCdp.calls.some(
-      ({ method, params }) =>
-        method === "Target.detachFromTarget" &&
-        (params as { sessionId?: string })?.sessionId === "close-check",
-    ),
-  );
-});
+        });
+      }
+      return result;
+    };
+    fakeCdp.listPageTargets = async () =>
+      fakeCdp.closedTargets.length > 0
+        ? []
+        : [
+            ...(await listPageTargets()),
+            ...(source === "earlier inventory" ? [child] : []),
+          ];
+    assert.deepEqual(
+      await runtime.handle("closeTaskSpaceIfUnchanged", {
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(sm.get(space.id)?.targetIds, [
+      "late-popup",
+      "popup-child",
+    ]);
+    assert.ok(
+      fakeCdp.calls.some(
+        ({ method, params }) =>
+          method === "Target.detachFromTarget" &&
+          (params as { sessionId?: string })?.sessionId === "close-check",
+      ),
+    );
+  });
+}
 
 for (const mode of ["guarded", "explicit", "prune"] as const) {
   test(`${mode} close keeps a late popup registered across retries`, async () => {

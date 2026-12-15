@@ -471,14 +471,21 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         : null;
     };
     const initialTargets = new Set(initial.targetIds);
-    await listReconciledTabs();
+    const initialInventory = await listReconciledTabs();
     const space = current();
     if (!space || !space.targetIds.every((id) => initialTargets.has(id)))
       return false;
     const expected = new Set(space.targetIds);
     const blanks =
       reason === "abandoned" ? new Set(expected) : new Set<string>();
-    return closeSpaceTargets(id, expected, blanks, current, reason);
+    return closeSpaceTargets(
+      id,
+      expected,
+      blanks,
+      current,
+      reason,
+      initialInventory,
+    );
   }
 
   async function closeSpaceTargets(
@@ -487,12 +494,24 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     blanks: Set<string>,
     current: () => Space | null,
     reason?: PrunedSpace["reason"],
+    initialInventory: CdpPageTarget[] = [],
   ): Promise<boolean> {
     const cdp = deps.getCdp();
     const discovered = new Map<string, CdpPageTarget>();
+    const rememberPopup = (tab: CdpPageTarget) => {
+      if (!tab.openerId && !tab.openerFrameId) return;
+      const previous = discovered.get(tab.targetId);
+      discovered.set(tab.targetId, {
+        ...tab,
+        openerFrameId: tab.openerFrameId ?? previous?.openerFrameId,
+        openerId: previous?.openerId ?? tab.openerId,
+      });
+    };
+    for (const tab of initialInventory) rememberPopup(tab);
     const inventoryMatches = async () => {
       const all = await cdp.listPageTargets();
-      trackPopups([...all, ...discovered.values()]);
+      for (const tab of all) rememberPopup(tab);
+      trackPopups([...discovered.values()]);
       const live = new Map(all.map((tab) => [tab.targetId, tab]));
       return [...expected].every(
         (id) =>
@@ -561,18 +580,8 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       )
         return;
       const tab = msg.params?.targetInfo;
-      if (
-        tab?.type === "page" &&
-        typeof tab.targetId === "string" &&
-        (tab.openerId || tab.openerFrameId)
-      ) {
-        const previous = discovered.get(tab.targetId);
-        discovered.set(tab.targetId, {
-          ...tab,
-          openerFrameId: tab.openerFrameId ?? previous?.openerFrameId,
-          openerId: previous?.openerId ?? tab.openerId,
-        });
-      }
+      if (tab?.type === "page" && typeof tab.targetId === "string")
+        rememberPopup(tab);
     });
     let verificationSession: string | undefined;
     try {
