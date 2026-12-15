@@ -132,7 +132,7 @@ status() {
 }
 
 restore() {
-  if [ -f "$DEBUG_DIR/$MARKER" ]; then
+  if [ ! -L "$DEBUG_DIR" ] && [ ! -L "$DEBUG_DIR/$MARKER" ] && [ -f "$DEBUG_DIR/$MARKER" ]; then
     rm -rf "$DEBUG_DIR"
     echo "Removed the debug SDK; ego lite uses its bundled SDK again"
   elif [ -e "$DEBUG_DIR" ]; then

@@ -2639,8 +2639,11 @@ test("a finished task handle cannot operate on its former space", async () => {
     const task = taskForRound(fixture, "round-a", {
       async completeTaskSpace() {},
     });
+    const sibling = taskForRound(fixture, "round-a");
     const page = await openTestPage(task, "https://example.test/one");
     await task.finish({ keep: [page.label] });
+    const reopened = taskForRound(fixture, "round-b");
+    assert.equal((await reopened.pages()).length, 1);
     fixture.calls.length = 0;
     for (const use of [
       () => task.newPage(),
@@ -2648,6 +2651,8 @@ test("a finished task handle cannot operate on its former space", async () => {
       () => task.adopt(page),
       () => task.release(page.label),
       () => task.cdp("Target.getTargets"),
+      () => sibling.cdp("Target.getTargets"),
+      () => sibling.page(page.label).url(),
     ]) {
       await assert.rejects(use, /already finished/);
     }
@@ -2683,11 +2688,80 @@ test("Page operations queued behind finish cannot act on kept tabs", async () =>
     assert(
       !fixture.calls.some(
         ([kind, method]) =>
-          kind === "cdp" &&
-          /^(?:Input\.|Target\.closeTarget$|Page\.navigate$)/.test(method),
+          kind === "selectSpace" ||
+          kind === "ensureSession" ||
+          (kind === "cdp" &&
+            /^(?:Input\.|Target\.closeTarget$|Page\.navigate$)/.test(method)),
       ),
     );
     assert(fixture.tabs.has(page.targetId));
+  });
+});
+
+test("claim repairs a retained ledger after terminal persistence fails", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const retain = ledger.retainForUser.bind(ledger);
+    let attempts = 0;
+    ledger.retainForUser = async (id) => {
+      if (++attempts === 1) throw new Error("ledger temporarily unavailable");
+      await retain(id);
+    };
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async completeTaskSpace() {},
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    await assert.rejects(
+      task.finish({ keep: [page.label] }),
+      /Task finished, but its Page ledger/,
+    );
+    await assert.rejects(task.newPage(), /already finished/);
+
+    const reclaimed = taskForRound(fixture, "round-b", { ledger });
+    await captureTaskSpaceUserBoundary(reclaimed);
+    assert.equal(attempts, 2);
+    assert.equal(
+      (await ledger.getPage(7, page.label)).createdInTask,
+      undefined,
+    );
+  });
+});
+
+test("finish cancels background popup discovery before the user takes over", async () => {
+  await withFixture(async (fixture) => {
+    const completing = Promise.withResolvers();
+    const done = Promise.withResolvers();
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async completeTaskSpace() {
+        completing.resolve();
+        await done.promise;
+      },
+    });
+    const sibling = taskForRound(fixture, "round-a", { ledger });
+    await initializeTaskSpaceHandle(sibling);
+    const opener = await openTestPage(task, "https://example.test/one");
+    const finish = task.finish({ keep: [opener.label] });
+    await completing.promise;
+    try {
+      fixture.addExternalTab("user-popup", "https://example.test/new", {
+        openerId: opener.targetId,
+      });
+      fixture.emitBrowserEvent("Target.targetCreated", {
+        targetInfo: {
+          targetId: "user-popup",
+          type: "page",
+          openerId: opener.targetId,
+        },
+      });
+    } finally {
+      done.resolve();
+      await finish;
+    }
+    await fixture.services.gate.withSpace(7, () => undefined);
+    assert.deepEqual(Object.keys((await ledger.read(7)).pages), [opener.label]);
   });
 });
 
@@ -7147,6 +7221,48 @@ test("Page waitForURL retries a transient evaluation timeout", async () => {
 
     await page.waitForURL(expectedUrl, { timeout: 2_000 });
     assert.equal(await page.url(), expectedUrl);
+  });
+});
+
+test("Page waitForSelector bounds a multi-match role visibility check", async () => {
+  await withFixture(async (fixture) => {
+    let now = 0;
+    const calls = [];
+    const task = taskForRound(fixture, "round-a", {
+      now: () => now,
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [1, 2, 3].map((id) => ({
+              role: { value: "button" },
+              backendDOMNodeId: id,
+            })),
+          };
+        }
+        if (
+          method === "DOM.resolveNode" ||
+          method === "Runtime.callFunctionOn"
+        ) {
+          calls.push([method, timeoutMs]);
+          now += 7;
+          return { object: { objectId: "button" }, result: { value: false } };
+        }
+        return fixture.services.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const page = await task.newPage();
+    await assert.rejects(
+      () =>
+        page.waitForSelector("loc=role:button", {
+          state: "hidden",
+          timeout: 10,
+        }),
+      /waitForSelector timed out after 10ms/,
+    );
+    assert.deepEqual(calls, [
+      ["DOM.resolveNode", 10],
+      ["Runtime.callFunctionOn", 3],
+    ]);
   });
 });
 

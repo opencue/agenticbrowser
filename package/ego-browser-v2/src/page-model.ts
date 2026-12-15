@@ -930,7 +930,31 @@ const initializeCreatedSpaceToken = Symbol("initializeCreatedSpace");
 const rollbackCreatedTaskSpaceToken = Symbol("rollbackCreatedTaskSpace");
 const describeMissingPageToken = Symbol("describeMissingPage");
 const finishedTaskToken = Symbol("finishedTask");
+const taskSignalToken = Symbol("taskSignal");
+const taskFileChoosersToken = Symbol("taskFileChoosers");
+const taskControlSignalToken = Symbol("taskControlSignal");
 const touchRoundToken = Symbol("touchRound");
+type TaskLifetime = {
+  operations: AbortController;
+  discovery: AbortController;
+  fileChoosers: Set<FileChooserInterception>;
+};
+type TaskAuthority = {
+  lifetime: TaskLifetime;
+  repair?: "retain" | "discard";
+};
+const taskAuthorities = new WeakMap<
+  OperationGate,
+  Map<number, TaskAuthority>
+>();
+
+function newTaskLifetime(): TaskLifetime {
+  return {
+    operations: new AbortController(),
+    discovery: new AbortController(),
+    fileChoosers: new Set(),
+  };
+}
 /** Gate mode for work that may run alongside other Pages of the same space. */
 const SHARED = { mode: "shared" } as const;
 
@@ -1135,7 +1159,9 @@ class TaskSpace {
   readonly #legacyLabels = new Map<string, string>();
   #stopBrowserEvents?: () => void;
   #backgroundDiscoveryInitialized = false;
-  #finished = false;
+  readonly #authorities: Map<number, TaskAuthority>;
+  readonly #authority: TaskAuthority;
+  readonly #lifetime: TaskLifetime;
 
   constructor(descriptor: TaskSpaceDescriptor, services: PageModelServices) {
     this.taskId = descriptor.taskId;
@@ -1145,6 +1171,19 @@ class TaskSpace {
     this.ownership = descriptor.ownership;
     this.recentTabTitles = descriptor.recentTabTitles;
     this.#services = services;
+    let authorities = taskAuthorities.get(services.gate);
+    if (!authorities)
+      taskAuthorities.set(services.gate, (authorities = new Map()));
+    this.#authorities = authorities;
+    let authority = authorities.get(this.id);
+    if (!authority) {
+      authority = { lifetime: newTaskLifetime() };
+      authorities.set(this.id, authority);
+    } else if (authority.lifetime.operations.signal.aborted) {
+      authority.lifetime = newTaskLifetime();
+    }
+    this.#authority = authority;
+    this.#lifetime = authority.lifetime;
   }
 
   /** Stable task-space identifier. `id` remains as a compatibility alias. */
@@ -1172,13 +1211,28 @@ class TaskSpace {
         this[touchRoundToken]();
         return operation();
       },
-      options,
+      { ...options, signal: this[taskSignalToken] },
     );
   }
 
   /** Whether finish() ended this handle's task. Internal. */
   get [finishedTaskToken](): boolean {
-    return this.#finished;
+    return this[taskSignalToken].aborted;
+  }
+
+  get [taskSignalToken](): AbortSignal {
+    return this.#lifetime.operations.signal;
+  }
+
+  get [taskFileChoosersToken](): Set<FileChooserInterception> {
+    return this.#lifetime.fileChoosers;
+  }
+
+  get [taskControlSignalToken](): AbortSignal {
+    return AbortSignal.any([
+      this[taskSignalToken],
+      this.#lifetime.discovery.signal,
+    ]);
   }
 
   /** List this space in the round-end status line. Internal. */
@@ -1242,7 +1296,7 @@ class TaskSpace {
       },
       // Exclusive: reconciling with a tab list read before a parallel
       // navigation registered its popup would delete that popup's label.
-      { signal },
+      { signal: AbortSignal.any([signal, this[taskSignalToken]]) },
     );
   }
 
@@ -1254,7 +1308,8 @@ class TaskSpace {
       throw new Error("only a newly created Agent TaskSpace can initialize p1");
     }
     this[touchRoundToken]();
-    await this.#services.gate.withSpace(this.id, async () => {
+    await this.#withOpenSpace(async () => {
+      await this.#repairTerminalLedger();
       const targetId = await this.#waitForCreatedSpaceTab();
       const page = await this.#services.ledger.initializeCreatedSpace(
         this.id,
@@ -1307,17 +1362,32 @@ class TaskSpace {
       return;
     }
     this.#backgroundDiscoveryInitialized = true;
+    const signal = this.#lifetime.discovery.signal;
+    if (signal.aborted || this[finishedTaskToken]) return;
     this.#stopBrowserEvents = this.#services.subscribeBrowserEvents((event) => {
-      this.#handleBrowserEvent(event);
+      this.#handleBrowserEvent(event, signal);
     });
+    signal.addEventListener(
+      "abort",
+      () => this.#stopBackgroundPageDiscovery(),
+      {
+        once: true,
+      },
+    );
 
     // Subscribe before enabling discovery so a target created during setup
     // cannot fall into the gap between the initial inventory and the callback.
     try {
-      await this.#services.gate.withSpace(this.id, async () => {
-        await this.#services.ensureTargetDiscovery(this.id);
-        await this.#recoverExistingChildPages();
-      });
+      await this.#services.gate.withSpace(
+        this.id,
+        async () => {
+          signal.throwIfAborted();
+          if (await this.#statusWithoutTabs()) return;
+          await this.#services.ensureTargetDiscovery(this.id);
+          await this.#recoverExistingChildPages();
+        },
+        { signal },
+      );
     } catch {
       // Background discovery is an observation aid. Existing action receipts
       // and task.tabs() reconciliation remain the correctness fallback.
@@ -1333,7 +1403,8 @@ class TaskSpace {
     // Control came back to the agent: an earlier terminal status is stale.
     forgetRoundSpaceStatus(this.id);
     this[touchRoundToken]();
-    await this.#services.gate.withSpace(this.id, async () => {
+    await this.#withOpenSpace(async () => {
+      await this.#repairTerminalLedger();
       const tabs = await this.#services.listTabs();
       if (tabs.length === 0) {
         this.#userPage = undefined;
@@ -1427,11 +1498,13 @@ class TaskSpace {
   async handOff(): Promise<void> {
     await this.#withOpenSpace(async () => {
       await this.#reconcilePages();
+      await this.#disposeFileChoosers();
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
         await this.#services.handOffTaskSpace();
         recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
-        this.#stopBackgroundPageDiscovery();
+        this.#lifetime.discovery.abort();
+        this.#lifetime.discovery = new AbortController();
       } catch (error) {
         await this.#services.ledger.cancelUserControl(this.spaceId);
         throw error;
@@ -1500,6 +1573,7 @@ class TaskSpace {
 
       const nothingLeft =
         keepsNothing || Object.keys(ledger.pages).length === 0;
+      await this.#disposeFileChoosers();
       if (nothingLeft && protectedTabCount === 0) {
         await this.#services.closeTaskSpace();
         recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
@@ -1592,26 +1666,54 @@ class TaskSpace {
   async #discardTerminalState(
     options: { retain?: boolean } = {},
   ): Promise<void> {
-    this.#finished = true;
-    if (options.retain) {
+    this.#authority.repair = options.retain ? "retain" : "discard";
+    this.#lifetime.operations.abort(
+      new Error(`task space ${taskSpaceLocatorText(this)} already finished`),
+    );
+    try {
+      await this.#repairTerminalLedger();
+    } catch (error) {
+      throw new Error(
+        "Task finished, but its Page ledger could not be updated. Claim the retained space again to retry ledger cleanup.",
+        { cause: error },
+      );
+    } finally {
+      this.#lifetime.discovery.abort();
+      clearSpacePageNotices(this.spaceId);
+      clearSpaceHostNavigationTimeouts(
+        this.#services.hostNavigationTimeouts,
+        this.spaceId,
+      );
+      if (
+        !this.#authority.repair &&
+        this.#authority.lifetime === this.#lifetime
+      ) {
+        this.#authorities.delete(this.id);
+      }
+    }
+  }
+
+  async #repairTerminalLedger(): Promise<void> {
+    if (this.#authority.repair === "retain") {
       await this.#services.ledger.retainForUser(this.spaceId);
-    } else {
+    } else if (this.#authority.repair === "discard") {
       await this.#services.ledger.discard(this.spaceId);
     }
-    this.#stopBackgroundPageDiscovery();
-    clearSpacePageNotices(this.spaceId);
-    clearSpaceHostNavigationTimeouts(
-      this.#services.hostNavigationTimeouts,
-      this.spaceId,
+    this.#authority.repair = undefined;
+  }
+
+  async #disposeFileChoosers(): Promise<void> {
+    const interceptors = [...this[taskFileChoosersToken]];
+    this[taskFileChoosersToken].clear();
+    await Promise.all(
+      interceptors.map((interception) =>
+        interception.dispose(new Error("task control ended")),
+      ),
     );
   }
 
   #assertUnfinished(): void {
-    if (this.#finished) {
-      throw new Error(
-        `task space ${taskSpaceLocatorText(this)} already finished`,
-      );
-    }
+    this[taskSignalToken].throwIfAborted();
   }
 
   /**
@@ -1628,7 +1730,7 @@ class TaskSpace {
     ) {
       return error;
     }
-    if (this.#finished) {
+    if (this[finishedTaskToken]) {
       return new Error(
         `${error.message}. Task space ${taskSpaceLocatorText(this)} already finished, which ended its Page labels; do not use Pages after task.finish()`,
         { cause: error },
@@ -1902,7 +2004,8 @@ class TaskSpace {
     }
   }
 
-  #handleBrowserEvent(event: any): void {
+  #handleBrowserEvent(event: any, signal: AbortSignal): void {
+    if (signal.aborted || this[finishedTaskToken]) return;
     if (event?.method === "Target.targetDestroyed") {
       const targetId = event.params?.targetId;
       if (typeof targetId === "string") {
@@ -1935,6 +2038,8 @@ class TaskSpace {
       .withSpace(
         this.id,
         async () => {
+          signal.throwIfAborted();
+          if (await this.#statusWithoutTabs()) return;
           const before = await this.#services.ledger.read(this.id);
           const tabs = await this.#services.listTabs();
           const tab = tabs.find(
@@ -1947,7 +2052,7 @@ class TaskSpace {
             url: tab.url || info.url,
           });
         },
-        SHARED,
+        { ...SHARED, signal },
       )
       .catch(() => {
         // The next task.tabs() reconciliation remains the fallback.
@@ -2051,7 +2156,8 @@ class UnmanagedPage {
 type ArmedFileChooser = {
   page: PageTarget;
   interception: FileChooserInterception;
-  assertTaskOpen: () => void;
+  signal: AbortSignal;
+  release(reason?: Error): Promise<void>;
 };
 
 type PendingFileChooser = {
@@ -2072,8 +2178,8 @@ class FileChooser {
   readonly #services: PageModelServices;
   readonly #page: PageTarget;
   readonly #event: FileChooserOpenedEvent;
-  readonly #interception: FileChooserInterception;
-  readonly #assertTaskOpen: () => void;
+  readonly #signal: AbortSignal;
+  readonly #release: ArmedFileChooser["release"];
   #handled = false;
 
   constructor(
@@ -2083,8 +2189,8 @@ class FileChooser {
   ) {
     this.#services = services;
     this.#page = armed.page;
-    this.#interception = armed.interception;
-    this.#assertTaskOpen = armed.assertTaskOpen;
+    this.#signal = armed.signal;
+    this.#release = armed.release;
     this.#event = event;
   }
 
@@ -2097,23 +2203,29 @@ class FileChooser {
     const files = normalizeFilePaths(path, "fileChooser.setFiles");
     this.#handled = true;
     try {
-      await this.#services.gate.withPage(this.#page, async ({ sessionId }) => {
-        this.#assertTaskOpen();
-        await setFilesOnBackendNode(
-          this.#services,
-          sessionId,
-          files,
-          this.#event.backendNodeId,
-        );
-      });
+      await this.#services.gate.withPage(
+        this.#page,
+        async ({ sessionId }) => {
+          this.#signal.throwIfAborted();
+          try {
+            await setFilesOnBackendNode(
+              this.#services,
+              sessionId,
+              files,
+              this.#event.backendNodeId,
+            );
+          } finally {
+            await this.#release();
+          }
+        },
+        { signal: this.#signal },
+      );
       return {};
     } catch (error) {
       if (isPageDialogOpenedError(error)) {
         return { dialog: error.dialog };
       }
       throw error;
-    } finally {
-      await this.#interception.dispose();
     }
   }
 }
@@ -3174,11 +3286,23 @@ class Page {
             timeoutMs,
             cancel: false,
           });
-          await interception.ready;
+          const interceptors = this.#task[taskFileChoosersToken];
+          interceptors.add(interception);
+          const release = async (reason?: Error) => {
+            if (interceptors.delete(interception))
+              await interception.dispose(reason);
+          };
+          try {
+            await interception.ready;
+          } catch (error) {
+            await release(asError(error));
+            throw error;
+          }
           return {
             page,
             interception,
-            assertTaskOpen: () => this.#assertTaskOpen(),
+            signal: this.#task[taskControlSignalToken],
+            release,
           };
         });
       })(),
@@ -3191,7 +3315,7 @@ class Page {
         const event = await armed.interception.event;
         return new FileChooser(this.#services, armed, event);
       } catch (error) {
-        if (armed) await armed.interception.dispose(asError(error));
+        if (armed) await armed.release(asError(error));
         throw error;
       } finally {
         if (this.#pendingFileChooser === pending) {
@@ -3203,59 +3327,63 @@ class Page {
 
   async close(): Promise<void> {
     const page = await this.#resolve();
-    await this.#services.gate.withSpace(this.spaceId, async () => {
-      this.#assertTaskOpen();
-      const tabs = await this.#services.listTabs();
-      const live = tabs.some((tab) => tab.targetId === page.targetId);
-      if (!live) {
-        await this.#services.ledger.closePage(this.spaceId, this.label);
-        this.#services.pageRefs.clear(page.targetId);
-        throw new Error(`page ${this.label} was closed`);
-      }
-      if (tabs.length <= 1) {
-        // ego lite destroys a task space when its last tab closes, so open a
-        // blank anchor first. It is SDK-owned: recording it as an agent-origin
-        // unmanaged tab keeps reconcile from adopting it as a managed Page and
-        // lets finish() close it instead of protecting it as a user tab.
-        const anchorTargetId = await this.#services.createTab("about:blank");
-        try {
-          await this.#services.ledger.keepUnmanaged(
-            this.spaceId,
-            anchorTargetId,
-            "agent",
-          );
-        } catch (error) {
-          // The original page is still live, so a failed anchor bookkeeping
-          // write can safely roll the new anchor back before aborting close.
-          await this.#services
-            .cdp("Target.closeTarget", { targetId: anchorTargetId })
-            .catch(() => {});
-          throw error;
+    await this.#services.gate.withSpace(
+      this.spaceId,
+      async () => {
+        this.#assertTaskOpen();
+        const tabs = await this.#services.listTabs();
+        const live = tabs.some((tab) => tab.targetId === page.targetId);
+        if (!live) {
+          await this.#services.ledger.closePage(this.spaceId, this.label);
+          this.#services.pageRefs.clear(page.targetId);
+          throw new Error(`page ${this.label} was closed`);
         }
-      }
-      const result = await this.#services.cdp("Target.closeTarget", {
-        targetId: page.targetId,
-      });
-      if (result?.success !== true) {
-        throw new Error(`failed to close page ${this.label}`);
-      }
-      const disappeared = await waitForTargetToDisappear(
-        this.#services,
-        page.targetId,
-        PAGE_CLOSE_CONFIRM_TIMEOUT_MS,
-      );
-      if (!disappeared) {
-        // Keep the durable label while the native tab still exists. The caller
-        // can retry close safely instead of leaving an unmanaged orphan.
-        throw new Error(
-          `page ${this.label} did not close within ${PAGE_CLOSE_CONFIRM_TIMEOUT_MS}ms`,
+        if (tabs.length <= 1) {
+          // ego lite destroys a task space when its last tab closes, so open a
+          // blank anchor first. It is SDK-owned: recording it as an agent-origin
+          // unmanaged tab keeps reconcile from adopting it as a managed Page and
+          // lets finish() close it instead of protecting it as a user tab.
+          const anchorTargetId = await this.#services.createTab("about:blank");
+          try {
+            await this.#services.ledger.keepUnmanaged(
+              this.spaceId,
+              anchorTargetId,
+              "agent",
+            );
+          } catch (error) {
+            // The original page is still live, so a failed anchor bookkeeping
+            // write can safely roll the new anchor back before aborting close.
+            await this.#services
+              .cdp("Target.closeTarget", { targetId: anchorTargetId })
+              .catch(() => {});
+            throw error;
+          }
+        }
+        const result = await this.#services.cdp("Target.closeTarget", {
+          targetId: page.targetId,
+        });
+        if (result?.success !== true) {
+          throw new Error(`failed to close page ${this.label}`);
+        }
+        const disappeared = await waitForTargetToDisappear(
+          this.#services,
+          page.targetId,
+          PAGE_CLOSE_CONFIRM_TIMEOUT_MS,
         );
-      }
-      this.#services.invalidateSession(page.targetId);
-      this.#services.pageRefs.clear(page.targetId);
-      await this.#services.ledger.closePage(this.spaceId, this.label);
-      removeRoundStatusPage(this.spaceId, this.label);
-    });
+        if (!disappeared) {
+          // Keep the durable label while the native tab still exists. The caller
+          // can retry close safely instead of leaving an unmanaged orphan.
+          throw new Error(
+            `page ${this.label} did not close within ${PAGE_CLOSE_CONFIRM_TIMEOUT_MS}ms`,
+          );
+        }
+        this.#services.invalidateSession(page.targetId);
+        this.#services.pageRefs.clear(page.targetId);
+        await this.#services.ledger.closePage(this.spaceId, this.label);
+        removeRoundStatusPage(this.spaceId, this.label);
+      },
+      { signal: this.#task[taskSignalToken] },
+    );
   }
 
   #assertTaskOpen(): void {
@@ -3897,7 +4025,12 @@ class Page {
         this.#assertTaskOpen();
         return operation(context);
       },
-      options,
+      {
+        ...options,
+        signal: options?.signal
+          ? AbortSignal.any([options.signal, this.#task[taskSignalToken]])
+          : this.#task[taskSignalToken],
+      },
     );
   }
 

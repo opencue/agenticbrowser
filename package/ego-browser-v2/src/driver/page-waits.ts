@@ -1,4 +1,5 @@
 import {
+  CdpRequestTimeoutError,
   isCdpRequestTimeoutError,
   isExecutionContextLostError,
   isFrameLifecycleError,
@@ -176,6 +177,23 @@ export async function waitForSelectorInPage(
   const checkVisibility = state === "visible" || state === "hidden";
 
   const deadline = services.now() + timeoutMs;
+  const cdp = {
+    sendRaw(
+      method: string,
+      params: Record<string, unknown>,
+      sessionId: string,
+    ) {
+      const remaining = deadline - services.now();
+      // Permit best-effort handle cleanup, but never start another observation
+      // after the wait's budget (including across multiple role matches).
+      if (remaining <= 0 && method !== "Runtime.releaseObject") {
+        return Promise.reject(
+          new CdpRequestTimeoutError(method, timeoutMs, sessionId),
+        );
+      }
+      return services.cdp(method, params, sessionId, Math.max(1, remaining));
+    },
+  };
   let iframeSessions: Map<string, string> | undefined;
   let refreshFrames = false;
   let nextDiscoveryAt = 0;
@@ -192,13 +210,14 @@ export async function waitForSelectorInPage(
         refreshFrames = false;
       }
       const observed = await inspectSelectorState(
-        cdpAdapter(services),
+        cdp,
         sessionId,
         refMap,
         selector,
         iframeSessions,
         { checkVisibility },
       );
+      if (services.now() > deadline) break;
       if (state === "attached" && observed.matched > 0) return true;
       if (state === "detached" && observed.matched === 0) return true;
       if (state === "visible" && observed.visible > 0) return true;
@@ -1256,12 +1275,4 @@ function isRetryableNetworkRefreshError(error: unknown): boolean {
   return /CDP request timed out:|detached Page session/i.test(
     error instanceof Error ? error.message : String(error),
   );
-}
-
-function cdpAdapter(services: PageWaitServices) {
-  return {
-    sendRaw(method, params, sessionId) {
-      return services.cdp(method, params, sessionId);
-    },
-  };
 }
