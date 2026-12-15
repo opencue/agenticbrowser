@@ -416,11 +416,11 @@ export function createEgoBridge(options: BridgeOptions) {
         if (!(await isBlank(targetId))) return { closed: false };
       }
       for (const targetId of expected) {
+        if (!(await inventoryMatches())) return { closed: false };
         if (blanks.has(targetId) && !(await isBlank(targetId))) {
           return { closed: false };
         }
-        if (!(await inventoryMatches()) || !scopeMatches())
-          return { closed: false };
+        if (!scopeMatches()) return { closed: false };
         if (!(await closeTrackedTarget(targetId))) return { closed: false };
         expected.delete(targetId);
       }

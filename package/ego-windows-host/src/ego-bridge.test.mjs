@@ -310,6 +310,39 @@ test("guarded finish checks all remaining anchors before closing a work tab", as
   });
 });
 
+test("guarded finish rechecks a blank anchor after a stale inventory reply", async () => {
+  await withBridge(async ({ ego, hostConnection, registry, targets }) => {
+    const { id } = await selectFreshSpace(ego);
+    const [anchor] = registry.get(id).targetIds;
+    const request = hostConnection.request;
+    let inventories = 0;
+    hostConnection.request = async (method, ...args) => {
+      const reply = await request(method, ...args);
+      if (method === "Target.getTargets" && ++inventories === 2) {
+        const stale = reply.targetInfos.map((tab) => ({ ...tab }));
+        targets.find((tab) => tab.targetId === anchor).url =
+          "https://example.test/unsaved";
+        return { targetInfos: stale };
+      }
+      return reply;
+    };
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: id,
+        targetIds: [anchor],
+        blankTargetIds: [anchor],
+      }),
+      { closed: false },
+    );
+    assert.equal(
+      hostConnection.requests.some(
+        ({ method }) => method === "Target.closeTarget",
+      ),
+      false,
+    );
+  });
+});
+
 test("reuse of an outstanding raw creation request ID does not move its scope", async () => {
   await withBridge(async ({ ego, registry, agentConnection, targets }) => {
     const first = await selectFreshSpace(ego, "first");
