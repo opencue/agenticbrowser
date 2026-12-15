@@ -7981,27 +7981,12 @@ test("Page fill stops auto-scrolling at the action deadline and reports the real
     const task = taskForRound(fixture, "round-a");
     const page = await openTestPage(task, "https://example.test/map");
     fixture.trapClickPoints();
-    // A map that zooms on every wheel event keeps the renderer busy, so each
-    // dispatched wheel event takes about two seconds to be acknowledged.
-    fixture.setWheelDispatchDuration(2_000);
-    // The programmatic scroll is accepted but changes nothing either, so the
-    // action can only end at its deadline.
-    const stuck = taskForRound(fixture, "round-a", {
-      async cdp(method, params, sessionId, timeoutMs) {
-        const result = await fixture.services.cdp(
-          method,
-          params,
-          sessionId,
-          timeoutMs,
-        );
-        if (method === "DOM.scrollIntoViewIfNeeded") fixture.trapClickPoints();
-        return result;
-      },
-    }).page(page.label);
+    // The first acknowledgement arrives after the action deadline.
+    fixture.setWheelDispatchDuration(3_500);
     const startedAt = fixture.services.now();
 
     await assert.rejects(
-      () => stuck.fill("#below-the-map", "hello", { timeout: 3_000 }),
+      () => page.fill("#below-the-map", "hello", { timeout: 3_000 }),
       (error) => {
         const elapsed = fixture.services.now() - startedAt;
         const reported = Number(
@@ -8024,9 +8009,15 @@ test("Page fill stops auto-scrolling at the action deadline and reports the real
         method === "Input.dispatchMouseEvent" &&
         params.type === "mouseWheel",
     );
+    assert.equal(wheelCalls.length, 1);
     assert(
-      wheelCalls.length <= 3,
-      `the motion stops at the deadline instead of finishing: ${wheelCalls.length} wheel events`,
+      !fixture.calls.some(
+        ([kind, method]) =>
+          kind === "cdp" &&
+          (method === "DOM.scrollIntoViewIfNeeded" ||
+            method === "Input.insertText"),
+      ),
+      "the expired action neither scrolls by fallback nor types",
     );
   });
 });

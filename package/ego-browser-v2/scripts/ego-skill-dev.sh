@@ -6,7 +6,7 @@
 #   ego-skill-dev status               what ego lite and the agents load now
 #   ego-skill-dev restore              go back to what the app ships
 #
-# install builds package/ego-browser and copies dist/out/ (SDK + usage guide)
+# install builds package/ego-browser-v2 and copies dist/out/ (SDK + usage guide)
 # into ego lite's debug SDK directory, which every new `ego-browser nodejs` /
 # `ego-browser skill` call loads instead of the bundled SDK, and points the
 # agents' entry Skill (~/.claude, ~/.agents, ~/.codex skills/ego-browser) at
@@ -45,8 +45,18 @@ install() {
   done
   repo=$(git -C "${repo:-$PWD}" rev-parse --show-toplevel 2>/dev/null) \
     || die "not inside an ego-lite checkout: ${repo:-$PWD}"
-  local pkg="$repo/package/ego-browser"
-  [ -f "$pkg/package.json" ] || die "$repo has no package/ego-browser"
+  local pkg="$repo/package/ego-browser-v2"
+  [ -f "$pkg/package.json" ] || die "$repo has no package/ego-browser-v2"
+
+  if [ -L "$DEV_ENTRY" ] || [ -L "$(dirname "$DEV_ENTRY")" ] || [ -L "$DEV_ENTRY/$MARKER" ]; then
+    die "refusing to synchronize a symlinked dev Skill: $DEV_ENTRY"
+  fi
+  if [ -e "$DEV_ENTRY" ] && { [ ! -d "$DEV_ENTRY" ] || [ ! -f "$DEV_ENTRY/$MARKER" ]; }; then
+    die "refusing to overwrite an unmarked dev Skill: $DEV_ENTRY"
+  fi
+  if [ -L "$DEBUG_DIR" ] || [ -L "$DEBUG_DIR/$MARKER" ]; then
+    die "refusing to synchronize a symlinked debug SDK: $DEBUG_DIR"
+  fi
 
   echo "Building $pkg"
   local log
@@ -74,7 +84,7 @@ install() {
   branch=$(git -C "$repo" branch --show-current)
   commit=$(git -C "$repo" rev-parse --short HEAD)
   local dirty=""
-  [ -z "$(git -C "$repo" status --porcelain -- package/ego-browser skills/ego-browser)" ] || dirty=" +uncommitted changes"
+  [ -z "$(git -C "$repo" status --porcelain -- package/ego-browser-v2 skills/ego-browser)" ] || dirty=" +uncommitted changes"
   printf 'repo=%s\nbranch=%s\ncommit=%s%s\ninstalled=%s\n' \
     "$repo" "$branch" "$commit" "$dirty" "$(date '+%Y-%m-%d %H:%M:%S')" > "$DEBUG_DIR/$MARKER"
   echo "Installed SDK and usage guide from $branch@$commit$dirty"
@@ -82,7 +92,8 @@ install() {
   # The app's entry Skill lives inside the signed app bundle, so the agents'
   # links are pointed at a copy instead of writing into the bundle.
   mkdir -p "$DEV_ENTRY"
-  rsync -a --delete "$pkg/dist/out/agent-skills/ego-browser/" "$DEV_ENTRY/"
+  rsync -a --delete --exclude "$MARKER" "$pkg/dist/out/agent-skills/ego-browser/" "$DEV_ENTRY/"
+  cp "$DEBUG_DIR/$MARKER" "$DEV_ENTRY/$MARKER"
   for link in "${AGENT_LINKS[@]}"; do
     if [ -e "$link" ] && [ ! -L "$link" ]; then
       echo "  skip $link: a real directory, not a link"

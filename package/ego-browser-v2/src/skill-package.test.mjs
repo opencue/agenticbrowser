@@ -224,15 +224,26 @@ test("the bundled entry Skill matches the published entry Skill", async () => {
     "SKILL.md",
     "agents",
     "assets",
+    "learnings",
     "references",
     "scripts",
   ]);
   assert.deepEqual((await readdir(join(entry, "references"))).sort(), [
     "clearing-state.md",
-    "install-macos.md",
     "install-windows.md",
     "install.md",
+    "port-extensions.md",
   ]);
+  const source = join(repoRoot, "skills/ego-browser/learnings");
+  const bundled = join(entry, "learnings");
+  assert.deepEqual(
+    (await readdir(bundled)).sort(),
+    (await readdir(source)).sort(),
+  );
+  assert.equal(
+    await readFile(join(bundled, "github/manifest.json"), "utf8"),
+    await readFile(join(source, "github/manifest.json"), "utf8"),
+  );
   assert.equal(
     await readFile(join(entry, "SKILL.md"), "utf8"),
     await readFile(join(repoRoot, "skills/ego-browser/SKILL.md"), "utf8"),

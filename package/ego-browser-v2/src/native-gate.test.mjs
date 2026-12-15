@@ -336,7 +336,7 @@ test("a queued operation that aborts never selects its space", async () => {
   assert.deepEqual(log, ["select:1", "start:busy", "end:busy"]);
 });
 
-test("nested Page work inside a shared operation does not wait for itself", async () => {
+test("nested Page work cannot upgrade or outgrow its shared lease", async () => {
   const log = [];
   const gate = recordingGate(log);
   const result = await gate.withPage(
@@ -345,12 +345,56 @@ test("nested Page work inside a shared operation does not wait for itself", asyn
       gate.withPage(
         { spaceId: 1, targetId: "t-a" },
         ({ sessionId }) => sessionId,
-        { mode: "exclusive" },
+        { mode: "shared" },
       ),
     { mode: "shared" },
   );
   assert.equal(result, "session:t-a");
   assert.deepEqual(log, ["select:1"]);
+
+  await assert.rejects(
+    gate.withPage(
+      { spaceId: 1, targetId: "t-a" },
+      () =>
+        gate.withPage(
+          { spaceId: 1, targetId: "t-a" },
+          () => "should not reach",
+          { mode: "exclusive" },
+        ),
+      { mode: "shared" },
+    ),
+    /cannot nest exclusive operation inside shared operation/,
+  );
+});
+
+test("nested work respects another Page's lease and an aborted request", async () => {
+  const gate = recordingGate([]);
+  const b = held(gate, [], "b", 1, "shared", "t-b");
+  await turn();
+  try {
+    await gate.withPage(
+      { spaceId: 1, targetId: "t-a" },
+      async () => {
+        await assert.rejects(
+          gate.withPage({ spaceId: 1, targetId: "t-b" }, assert.fail, {
+            mode: "shared",
+          }),
+          /cannot nest operation on page t-b/,
+        );
+        await assert.rejects(
+          gate.withSpace(1, assert.fail, {
+            mode: "shared",
+            signal: AbortSignal.abort(),
+          }),
+          { name: "AbortError" },
+        );
+      },
+      { mode: "shared" },
+    );
+  } finally {
+    b.release();
+    await b.done;
+  }
 });
 
 test("a lifecycle operation does not overtake a Page request made before it", async () => {

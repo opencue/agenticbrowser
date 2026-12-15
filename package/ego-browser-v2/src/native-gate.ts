@@ -42,6 +42,8 @@ type PageTarget = {
 
 type GateOwnership = SpaceScope & {
   active: boolean;
+  mode: GateMode;
+  targetId: string | undefined;
 };
 
 type Lease = {
@@ -101,7 +103,8 @@ export class NativeOperationGate {
     if (typeof operation !== "function") {
       throw new TypeError("withSpace requires an operation function");
     }
-    const nested = this.#nested(spaceId);
+    const mode = options.mode ?? "exclusive";
+    const nested = this.#nested(spaceId, mode, undefined, options.signal);
     if (nested) return nested.then(() => operation({ spaceId }));
     return this.#runInSpace(spaceId, undefined, options, () =>
       operation({ spaceId }),
@@ -136,7 +139,13 @@ export class NativeOperationGate {
       });
     };
     // Nested calls run inside the outer operation's lease and Page turn.
-    const nested = this.#nested(page.spaceId);
+    const mode = options.mode ?? "exclusive";
+    const nested = this.#nested(
+      page.spaceId,
+      mode,
+      page.targetId,
+      options.signal,
+    );
     if (nested) return nested.then(inPage);
 
     return this.#runInSpace(page.spaceId, page.targetId, options, inPage);
@@ -146,8 +155,15 @@ export class NativeOperationGate {
    * Re-entry deliberately bypasses the queue because the outer operation owns
    * the lease. Nested callers must await same-space work in order; Promise.all
    * here would issue concurrent native requests on purpose.
+   *
+   * A shared holder cannot upgrade its mode or borrow another Page's turn.
    */
-  #nested(spaceId: number): Promise<void> | undefined {
+  #nested(
+    spaceId: number,
+    mode: GateMode,
+    targetId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> | undefined {
     const ownership = this.#ownership.getStore();
     if (!ownership?.active) return undefined;
     if (ownership.spaceId !== spaceId) {
@@ -157,6 +173,26 @@ export class NativeOperationGate {
         ),
       );
     }
+    if (signal?.aborted) return Promise.reject(signal.reason);
+
+    if (ownership.mode === "shared" && mode === "exclusive") {
+      return Promise.reject(
+        new Error("cannot nest exclusive operation inside shared operation"),
+      );
+    }
+
+    if (
+      ownership.mode === "shared" &&
+      targetId !== undefined &&
+      targetId !== ownership.targetId
+    ) {
+      return Promise.reject(
+        new Error(
+          `cannot nest operation on page ${targetId} inside a different shared lease`,
+        ),
+      );
+    }
+
     return Promise.resolve();
   }
 
@@ -166,15 +202,11 @@ export class NativeOperationGate {
     options: WithSpaceOptions,
     operation: () => T | Promise<T>,
   ): Promise<T> {
-    const lease = await this.#acquire(
-      spaceId,
-      options.mode ?? "exclusive",
-      targetId,
-      options.signal,
-    );
+    const mode = options.mode ?? "exclusive";
+    const lease = await this.#acquire(spaceId, mode, targetId, options.signal);
     try {
       await lease.ready;
-      const acquired: GateOwnership = { spaceId, active: true };
+      const acquired: GateOwnership = { spaceId, active: true, mode, targetId };
       return await this.#ownership.run(acquired, async () => {
         try {
           return await operation();

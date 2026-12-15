@@ -113,6 +113,13 @@ test("the embedded SDK prints help() through the host cliLog and returns the tex
   assert.deepEqual(lines, [text]);
 });
 
+test("the embedded SDK initializes the Linux learning namespace", async () => {
+  const { installEgoSdk } = await import("../dist/src/index.js");
+  const target = { ego: {} };
+  installEgoSdk(target, { cliLog() {} });
+  assert.deepEqual(target.ego.learnings, {});
+});
+
 test("round console methods share the buffered output channel", async () => {
   const result = await runScript(`
     console.log("plain", { value: 1 });

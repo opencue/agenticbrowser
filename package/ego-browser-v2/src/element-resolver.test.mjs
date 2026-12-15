@@ -1557,6 +1557,40 @@ test("exact ref resolution turns detached-document CDP errors into Stale ref", a
   );
 });
 
+test("visibility inspection does not report hidden when CDP fails", async () => {
+  const refMap = new RefMap();
+  refMap.add("20", 52, "button", "Save");
+  for (const [selector, failure] of [
+    ["loc=role:button", "Session closed"],
+    ["loc=role:button", "Execution context was destroyed"],
+    ["@20", "Execution context was destroyed"],
+  ]) {
+    const cdp = new FakeCDP(async (method) => {
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [{ role: { value: "button" }, backendDOMNodeId: 52 }] };
+      }
+      if (method === "DOM.resolveNode") {
+        if (failure === "Session closed") throw new Error(failure);
+        return { object: { objectId: "obj-52" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { exceptionDetails: { text: failure } };
+      }
+      return {};
+    });
+    await assert.rejects(
+      () =>
+        inspectSelectorState(cdp, "session:page", refMap, selector, new Map(), {
+          checkVisibility: true,
+        }),
+      { message: failure },
+    );
+    if (failure !== "Session closed") {
+      assert(cdp.calls.some(([method]) => method === "Runtime.releaseObject"));
+    }
+  }
+});
+
 test("bare role locators match by role alone and stay distinct from empty exact name", async () => {
   const cdp = new FakeCDP(async (method, params) => {
     if (method === "Accessibility.getFullAXTree") {

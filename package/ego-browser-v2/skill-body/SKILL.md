@@ -171,19 +171,22 @@ the original Page, check this one first.
 After a new user message, the first script chooses the space. A message
 unrelated to any earlier goal is a new goal: call `createTaskSpace()` with a new
 name. A message related to an earlier goal, including one that builds on its
-result, is a follow-up to that goal: find its space by name and continue there
-if it still exists, whatever state it was left in:
+result, is a follow-up to that goal: continue using the numeric ID shown in
+the earlier round status. A matching name is not proof of identity; do not
+claim a replacement space without the user's confirmation. If the user still
+controls the space, wait for their handback instead of taking it over.
 
 ```js
-const NAME = "trip"; // the earlier goal's space name
-const entry = (await listTaskSpaces()).find((s) => s.name === NAME);
+const SPACE_ID = 7; // the earlier goal's verified space ID
+const entry = (await listTaskSpaces()).find((s) => s.id === SPACE_ID);
+if (entry?.ownership === "agentDelegatedToUser") {
+  throw new Error("Wait for the user to hand back space 7");
+}
 const task = !entry
-  ? await createTaskSpace(NAME) // the earlier space was closed; create a new one
+  ? await createTaskSpace("trip") // the earlier space was closed; create a new one
   : entry.ownership === "user"
-    ? await claimTaskSpace(NAME) // you finished it and kept Pages
-    : entry.ownership === "agentDelegatedToUser"
-      ? await takeOverTaskSpace(NAME) // the user has control
-      : await useTaskSpace(NAME); // still under your control
+    ? await claimTaskSpace(SPACE_ID) // you finished this space and kept Pages
+    : await useTaskSpace(SPACE_ID); // still under your control
 console.log(await task.tabs());
 ```
 

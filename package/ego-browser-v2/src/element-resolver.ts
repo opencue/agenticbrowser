@@ -383,6 +383,7 @@ export async function inspectSelectorState(
         },
         resolved.sessionId,
       );
+      if (response?.exceptionDetails) throw new Error(exceptionText(response));
       return { matched: 1, visible: response?.result?.value === true ? 1 : 0 };
     } finally {
       await send(
@@ -508,9 +509,11 @@ async function isRoleMatchVisible(cdp, match): Promise<boolean> {
       },
       match.sessionId,
     );
+    if (response?.exceptionDetails) throw new Error(exceptionText(response));
     return response?.result?.value === true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (isDetachedNodeError(error)) return false;
+    throw error;
   } finally {
     if (objectId) {
       await send(
@@ -530,12 +533,14 @@ function staleRefError(refId: string): ElementResolutionError {
   );
 }
 
-function exactRefError(error: unknown, refId: string): unknown {
+function isDetachedNodeError(error: unknown): boolean {
   return /(?:no node|could not find node|cannot find node) with given|node with given id does not belong to the document/i.test(
     String(error),
-  )
-    ? staleRefError(refId)
-    : error;
+  );
+}
+
+function exactRefError(error: unknown, refId: string): unknown {
+  return isDetachedNodeError(error) ? staleRefError(refId) : error;
 }
 
 function assertRefProvenance(refMap, entry, refId: string): void {

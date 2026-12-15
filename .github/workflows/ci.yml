@@ -30,13 +30,13 @@ jobs:
           cache-dependency-path: package/ego-browser-v2/package-lock.json
       - run: npm ci
       - run: npm run build && npm run check:skill-translation && npm run typecheck
-      # These six tests check upstream's own repository layout (plugins/, its release
+      # These five tests check upstream's own repository layout (plugins/, its release
       # workflows), which this fork does not have, so they are skipped here
       # instead of edited in the mirror.
       - name: Unit tests
         run: >-
           node --test
-          --test-skip-pattern="^(the bundled entry Skill matches the published entry Skill|the entry Skill defers usage to ego-browser skill|the shared install guide routes to a file per operating system|project Agent and Codex entries share the canonical Skill|branch pushes and pull requests do not package or publish releases|beta and stable tag pushes retain both release guards)$"
+          --test-skip-pattern="^(the entry Skill defers usage to ego-browser skill|the shared install guide routes to a file per operating system|project Agent and Codex entries share the canonical Skill|branch pushes and pull requests do not package or publish releases|beta and stable tag pushes retain both release guards)$"
           "src/**/*.test.mjs"
       - run: npm run validate:site-skills
 

@@ -1586,11 +1586,8 @@ function sameWheelRequest(a: WheelRequest, b: WheelRequest): boolean {
  * target exactly where it was, the next request is identical, and the loop
  * falls back once to `DOM.scrollIntoViewIfNeeded` (which bypasses a site's
  * patched `Element.prototype.scrollIntoView`) instead of repeating a motion
- * that already proved ineffective. A motion cut short, by a slowly
- * acknowledged wheel event or by the action deadline, falls back the same
- * way, so a page that cannot follow wheel input still gets scrolled. The
- * action deadline is checked before every motion and inside it so a slow
- * wheel handler cannot run the action far past its timeout.
+ * that already proved ineffective. A slowly acknowledged wheel event can
+ * also fall back, but not after the action deadline has passed.
  */
 async function bringIntoView<
   T extends {
@@ -1618,7 +1615,7 @@ async function bringIntoView<
   let previous: WheelRequest | undefined;
   let fellBack = false;
   const fallBack = async () => {
-    if (fellBack) throw notVisible();
+    if (fellBack || actionDeadlinePassed(services)) throw notVisible();
     fellBack = true;
     previous = undefined;
     try {
@@ -1628,8 +1625,10 @@ async function bringIntoView<
     }
   };
   for (let attempt = 0; attempt <= AUTO_SCROLL_ATTEMPTS; attempt += 1) {
+    if (attempt > 0 && actionDeadlinePassed(services)) throw notVisible();
     const result = await input.evaluate();
     if (result?.layout) lastLayout = result.layout;
+    if (attempt > 0 && actionDeadlinePassed(services)) throw notVisible();
     if (typeof result?.error === "string") {
       const layoutSuffix =
         result.error === `${input.subject} is not visible`
