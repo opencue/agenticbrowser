@@ -523,12 +523,20 @@ function renderDocument(
 async function captureDocuments(cdp, mainSession, frames) {
   const documents = [];
   const framesById = new Map();
-  async function capture(session) {
+  async function capture(session, expectedFrameId) {
     const { documents: batch = [], strings = [] } = await cdp.call(
       "DOMSnapshot.captureSnapshot",
       { computedStyles: [], includeDOMRects: false, includePaintOrder: false },
       session,
     );
+    // A renderer swap can leave a session attached to a different frame.
+    // Do not register any documents from that session under either identity.
+    if (
+      expectedFrameId !== undefined &&
+      strings[batch[0]?.frameId] !== expectedFrameId
+    ) {
+      return undefined;
+    }
     const offset = documents.length;
     for (const raw of batch) {
       const doc = decodeDocument(raw, strings, offset);
@@ -561,8 +569,8 @@ async function captureDocuments(cdp, mainSession, frames) {
           (entry) => entry.backendNodeId === owner.backendNodeId,
         );
         if (!node || node.contentDocumentIndex !== undefined) continue;
-        const index = await capture(session).catch(() => undefined);
-        if (index !== undefined && documents[index].frameId === frame) {
+        const index = await capture(session, frame).catch(() => undefined);
+        if (index !== undefined) {
           node.contentDocumentIndex = index;
         }
       }

@@ -105,7 +105,7 @@ describe("headless agent tabs", () => {
   });
 });
 
-it("distinguishes a verified isolated inventory from a browser-wide fallback", async () => {
+it("keeps an unverified isolated inventory scoped when every tracked tab is missing", async () => {
   const targets = [
     {
       type: "page",
@@ -136,10 +136,10 @@ it("distinguishes a verified isolated inventory from a browser-wide fallback", a
   );
 
   targets.shift();
-  const fallback = await tabs.listTabs();
-  assert.equal(fallback.verifiedScope, false);
-  assert.equal(fallback.scopeFallback, true);
-  assert.equal(fallback.retainLastTab, true);
+  const partial = await tabs.listTabs();
+  assert.equal(partial.verifiedScope, false);
+  assert.deepEqual(partial.tabs, []);
+  assert.equal(partial.retainLastTab, true);
 });
 
 it("verifies shared-profile inventory when every tracked tab is visible or confirmed closed", async () => {
@@ -171,11 +171,14 @@ it("verifies shared-profile inventory when every tracked tab is visible or confi
   targets.shift();
   const partial = await tabs.listTabs();
   assert.equal(partial.verifiedScope, false);
-  assert.equal(partial.scopeFallback, undefined);
   assert.deepEqual(
     partial.tabs.map((tab) => tab.targetId),
     ["second"],
   );
+  targets.shift();
+  const missing = await tabs.listTabs();
+  assert.equal(missing.verifiedScope, false);
+  assert.deepEqual(missing.tabs, []);
   confirmedClosed = true;
   assert.equal((await tabs.listTabs()).verifiedScope, true);
 });

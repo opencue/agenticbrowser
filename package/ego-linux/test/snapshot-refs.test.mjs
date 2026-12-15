@@ -188,6 +188,51 @@ test("remote iframe refs distinguish nodes with the same renderer-local id", asy
   assert.equal(root.refs[0].frameId, "child");
 });
 
+test("a stale remote session cannot replace another frame's capture", async () => {
+  const top = capturedFixture();
+  top.documents[0].frameId = top.strings.push("top") - 1;
+  const nodes = top.documents[0].nodes;
+  const iframe = top.strings.push("IFRAME") - 1;
+  nodes.parentIndex.push(1, 1);
+  nodes.nodeType.push(1, 1);
+  nodes.nodeName.push(iframe, iframe);
+  nodes.nodeValue.push(S.EMPTY, S.EMPTY);
+  nodes.backendNodeId.push(500, 501);
+  nodes.attributes.push([], []);
+
+  const actual = capturedFixture();
+  actual.documents[0].frameId = actual.strings.push("actual-frame") - 1;
+  actual.strings[S.VISIBLE] = "Actual frame button";
+  const stale = structuredClone(actual);
+  stale.strings[S.VISIBLE] = "Stale frame button";
+  const frames = new Map([
+    ["moved-frame", "old-session"],
+    ["actual-frame", "actual-session"],
+  ]);
+  frames.parentFrameIds = new Map([
+    ["moved-frame", "top"],
+    ["actual-frame", "top"],
+  ]);
+  const api = createSnapshotApi({
+    async call(method, params, session) {
+      if (method === "DOMSnapshot.captureSnapshot") {
+        return { page: top, "old-session": stale, "actual-session": actual }[
+          session
+        ];
+      }
+      assert.equal(method, "DOM.getFrameOwner");
+      assert.equal(session, "page");
+      return { backendNodeId: params.frameId === "moved-frame" ? 500 : 501 };
+    },
+  });
+  const result = await api.snapshot(
+    { scope: "subtree", frameId: "actual-frame", root: 100 },
+    { sessionId: "page", frames },
+  );
+  assert.match(result.content, /Actual frame button/);
+  assert.doesNotMatch(result.content, /Stale frame button/);
+});
+
 test("viewport scope still costs one layout-metrics round trip", async () => {
   // Scoping is applied while rendering an already-decoded document, so the only
   // extra CDP traffic it buys is the viewport read. Worth pinning: if this ever

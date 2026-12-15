@@ -73,7 +73,6 @@ export function createTabsApi(
       // context, so they fall back to the tracked target ids, which are exact
       // for tabs the shim opened.
       const scope = getScope ? await getScope() : null;
-      let scopeFallback = false;
       let verifiedScope = false;
       if (scope) {
         const scoped = pages.filter((target) =>
@@ -81,11 +80,8 @@ export function createTabsApi(
             ? target.browserContextId === scope.browserContextId
             : scope.targetIds.has(target.targetId),
         );
-        // A newly created space intentionally has no target until its
-        // first destination is known. Preserve that empty list so page.goto can
-        // create the first visible tab directly at the requested URL. Existing
-        // spaces retain the old fallback while a tracked target is momentarily
-        // absent during navigation.
+        // Even a partial or empty result must not expose another space's tabs.
+        pages = scoped;
         const visibleIds = new Set(scoped.map((target) => target.targetId));
         const missingIds = [...scope.targetIds].filter(
           (id) => !visibleIds.has(id),
@@ -96,11 +92,6 @@ export function createTabsApi(
         verifiedScope = (
           await Promise.all(missingIds.map((id) => targetIsGone(cdp, id)))
         ).every(Boolean);
-        if (scoped.length > 0 || verifiedScope) {
-          pages = scoped;
-        } else {
-          scopeFallback = true;
-        }
       }
 
       const order = await mruOrder();
@@ -122,7 +113,6 @@ export function createTabsApi(
           ? hinted
           : pages[0]?.targetId;
       return {
-        ...(scopeFallback ? { scopeFallback: true } : {}),
         ...(scope ? { verifiedScope } : {}),
         ...(scope?.browserContextId ? { retainLastTab: true } : {}),
         tabs: pages.map((target, index) => ({
