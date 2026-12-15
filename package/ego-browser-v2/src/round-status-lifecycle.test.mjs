@@ -25,24 +25,19 @@ test("beforeExit refreshes the round status before the SDK path flushes", async 
   );
   bufferOutput("result\n");
   let releaseRefresh;
-  touchRoundSpace(
-    7,
-    "research",
-    () =>
-      new Promise((resolve) => {
-        releaseRefresh = () => {
-          // The space was taken back meanwhile: this must not wipe the
-          // script's output as a hard stop.
-          markHardStop("the user controls this task space");
-          resolve({
-            state: "ready",
-            pages: [
-              { label: "p1", title: "Done", targetId: "t1", openedBy: "agent" },
-            ],
-          });
-        };
-      }),
-  );
+  touchRoundSpace(7, "research", async () => {
+    await new Promise((resolve) => {
+      releaseRefresh = resolve;
+    });
+    // A hard stop raised by the refresh itself must not wipe script output.
+    markHardStop("the user controls this task space");
+    return {
+      state: "ready",
+      pages: [
+        { label: "p1", title: "Done", targetId: "t1", openedBy: "agent" },
+      ],
+    };
+  });
 
   lifecycle.emit("beforeExit");
   lifecycle.emit("beforeExit");

@@ -2042,6 +2042,39 @@ test("the round status does not read tabs when live ownership cannot be verified
   });
 });
 
+test("the round status rechecks ownership after waiting for the space", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const checked = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let ownership = "agent";
+    let tabLists = 0;
+    const task = taskForRound(fixture, "round-a", {
+      async taskSpaceOwnership() {
+        checked.resolve();
+        return ownership;
+      },
+      async listTabs() {
+        tabLists += 1;
+        return fixture.services.listTabs();
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+    const busy = fixture.services.gate.withSpace(7, () => release.promise);
+    const status = roundStatusLine();
+    try {
+      await checked.promise;
+      ownership = "agentDelegatedToUser";
+      tabLists = 0;
+    } finally {
+      release.resolve();
+      await busy;
+    }
+    assert.equal(await status, '[7 "research" user_control]');
+    assert.equal(tabLists, 0);
+  });
+});
+
 test("the round status reports finish results without reading the space again", async () => {
   await withFixture(async (fixture) => {
     resetSink();
@@ -2598,6 +2631,63 @@ test("Page reports a finished task when used after finish in the same round", as
       () => page.url(),
       /^Error: page p1: task space "research" already finished; do not use Pages after task\.finish\(\)/,
     );
+  });
+});
+
+test("a finished task handle cannot operate on its former space", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a", {
+      async completeTaskSpace() {},
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    await task.finish({ keep: [page.label] });
+    fixture.calls.length = 0;
+    for (const use of [
+      () => task.newPage(),
+      () => task.tabs(),
+      () => task.adopt(page),
+      () => task.release(page.label),
+      () => task.cdp("Target.getTargets"),
+    ]) {
+      await assert.rejects(use, /already finished/);
+    }
+    assert.deepEqual(fixture.calls, []);
+  });
+});
+
+test("Page operations queued behind finish cannot act on kept tabs", async () => {
+  await withFixture(async (fixture) => {
+    const finishing = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const task = taskForRound(fixture, "round-a", {
+      async completeTaskSpace() {
+        finishing.resolve();
+        await release.promise;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    const finish = task.finish({ keep: [page.label] });
+    await finishing.promise;
+    fixture.calls.length = 0;
+    const queued = [
+      page.goto("https://example.test/other"),
+      page.click("#button"),
+      page.close(),
+    ].map((operation) => assert.rejects(operation, /already finished/));
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      release.resolve();
+      await Promise.all([finish, ...queued]);
+    }
+    assert(
+      !fixture.calls.some(
+        ([kind, method]) =>
+          kind === "cdp" &&
+          /^(?:Input\.|Target\.closeTarget$|Page\.navigate$)/.test(method),
+      ),
+    );
+    assert(fixture.tabs.has(page.targetId));
   });
 });
 

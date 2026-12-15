@@ -271,7 +271,7 @@ export async function runRealBrowserE2e() {
       await runCommand(egoBrowserCli, egoBrowserArgs, {
         cwd: packageDir,
         egoBrowserSdkPath,
-        input: resetSdkEnvironmentSource(),
+        input: resetSdkEnvironmentSource(context.taskName),
         timeoutMs: 20000,
       });
     } catch (error) {

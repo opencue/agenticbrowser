@@ -1160,13 +1160,20 @@ class TaskSpace {
     );
   }
 
-  /**
-   * Run work that may overlap other shared work in this space: reads,
-   * reconciliation and tab creation. Input and lifecycle changes stay
-   * exclusive.
-   */
-  #sharedSpace<T>(operation: () => T | Promise<T>): Promise<T> {
-    return this.#services.gate.withSpace(this.id, operation, SHARED);
+  async #withOpenSpace<T>(
+    operation: () => T | Promise<T>,
+    options?: WithSpaceOptions,
+  ): Promise<T> {
+    this.#assertUnfinished();
+    return this.#services.gate.withSpace(
+      this.id,
+      () => {
+        this.#assertUnfinished();
+        this[touchRoundToken]();
+        return operation();
+      },
+      options,
+    );
   }
 
   /** Whether finish() ended this handle's task. Internal. */
@@ -1183,15 +1190,12 @@ class TaskSpace {
 
   /** The tab active at the most recent claim/takeover boundary, if any. */
   userPage(): Page | UnmanagedPage | undefined {
+    this.#assertUnfinished();
     this[touchRoundToken]();
     return this.#userPage;
   }
 
-  /**
-   * Read this space's status at the end of the round. Ownership is checked
-   * first so a space the user controls is reported without reading its tabs.
-   */
-  async #roundStatus(signal: AbortSignal): Promise<RoundSpaceStatus> {
+  async #statusWithoutTabs(): Promise<RoundSpaceStatus | undefined> {
     const ownership = this.#services.taskSpaceOwnership
       ? await this.#services.taskSpaceOwnership(this.id)
       : this.ownership;
@@ -1202,10 +1206,22 @@ class TaskSpace {
     if (ownership === "user") return { state: "finished", pages: null };
     if (ownership !== "agent")
       throw new Error("could not verify space ownership");
+  }
+
+  /**
+   * Never read tabs under user control. Check before queuing (so we do not
+   * select a space the user already controls) and again after acquiring it.
+   */
+  async #roundStatus(signal: AbortSignal): Promise<RoundSpaceStatus> {
+    const status = await this.#statusWithoutTabs();
+    if (status) return status;
     signal.throwIfAborted();
     return this.#services.gate.withSpace(
       this.id,
       async () => {
+        signal.throwIfAborted();
+        const status = await this.#statusWithoutTabs();
+        if (status) return status;
         signal.throwIfAborted();
         const before =
           typeof this.#services.ledger.read === "function"
@@ -1372,10 +1388,9 @@ class TaskSpace {
    * blank anchor, or new tabs while the user controls the space).
    */
   async tabs(): Promise<TabInventoryItem[]> {
-    this[touchRoundToken]();
     // Exclusive: reconciling with a tab list read before a parallel
     // navigation registered its popup would delete that popup's label.
-    return this.#services.gate.withSpace(this.id, async () => {
+    return this.#withOpenSpace(async () => {
       const { ledger, tabs } = await this.#reconcilePages();
       return tabInventory(this, this.#services, ledger, tabs);
     });
@@ -1389,8 +1404,9 @@ class TaskSpace {
     const deadline = this.#services.now() + timeoutMs;
 
     while (true) {
-      const available = await this.#sharedSpace(() =>
-        this.#services.probeAgentControl(),
+      const available = await this.#withOpenSpace(
+        () => this.#services.probeAgentControl(),
+        SHARED,
       );
       if (available) {
         // Control is back: an earlier user_control status no longer holds.
@@ -1409,9 +1425,7 @@ class TaskSpace {
 
   /** Give control of this task space to the user while keeping Page state. */
   async handOff(): Promise<void> {
-    this[touchRoundToken]();
-    await this.#services.gate.withSpace(this.spaceId, async () => {
-      this.#assertUnfinished();
+    await this.#withOpenSpace(async () => {
       await this.#reconcilePages();
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
@@ -1433,9 +1447,7 @@ class TaskSpace {
         "task.finish requires the keep option. Expected: await task.finish({ keep })",
       );
     }
-    return this.#services.gate.withSpace(this.spaceId, async () => {
-      this.#assertUnfinished();
-      this[touchRoundToken]();
+    return this.#withOpenSpace(async () => {
       const { ledger, tabs } = await this.#reconcilePages();
       const keepLabels =
         options.keep === "all"
@@ -1644,7 +1656,6 @@ class TaskSpace {
     options: CdpOptions = {},
   ): Promise<any> {
     assertCdpCall("TaskSpace.cdp", method, params, options);
-    this[touchRoundToken]();
     if (!method.startsWith("Target.") && !method.startsWith("Browser.")) {
       throw new TypeError(
         "task.cdp only supports Target. and Browser. commands",
@@ -1654,8 +1665,7 @@ class TaskSpace {
       method === "Target.getTargets" ||
       method === "Target.getTargetInfo" ||
       method === "Browser.getVersion";
-    return this.#services.gate.withSpace(
-      this.id,
+    return this.#withOpenSpace(
       () => this.#services.cdp(method, params, undefined, options.timeout),
       observational ? SHARED : undefined,
     );
@@ -1694,7 +1704,7 @@ class TaskSpace {
         `page ${page.targetId ?? (page as Page).label} belongs to space ${page.spaceId}, not space ${this.id}`,
       );
     }
-    return this.#services.gate.withSpace(this.id, async () => {
+    return this.#withOpenSpace(async () => {
       const { ledger, tabs } = await this.#reconcilePages();
       const targetId =
         page instanceof Page
@@ -1743,7 +1753,7 @@ class TaskSpace {
    * release. Returns the same Page.
    */
   async release(label: string): Promise<Page> {
-    return this.#services.gate.withSpace(this.id, async () => {
+    return this.#withOpenSpace(async () => {
       await this.#reconcilePages();
       const resolved = this.#legacyLabels.get(label) ?? label;
       const entry = await this.#services.ledger.getPage(this.id, resolved);
@@ -1764,10 +1774,9 @@ class TaskSpace {
     if (args.length > 0) {
       throw new TypeError("task.newPage does not accept arguments");
     }
-    this[touchRoundToken]();
     // Exclusive: the budget check and tab creation must not interleave with
     // another newPage(), or two calls could both take the last free slot.
-    return this.#services.gate.withSpace(this.id, async () => {
+    return this.#withOpenSpace(async () => {
       const { ledger, tabs } = await this.#reconcilePages();
       if (budgetedPageCount(ledger) >= this.#services.pageBudget) {
         throw pageBudgetError(this, this.#services.pageBudget, ledger, tabs);
@@ -2042,6 +2051,7 @@ class UnmanagedPage {
 type ArmedFileChooser = {
   page: PageTarget;
   interception: FileChooserInterception;
+  assertTaskOpen: () => void;
 };
 
 type PendingFileChooser = {
@@ -2063,6 +2073,7 @@ class FileChooser {
   readonly #page: PageTarget;
   readonly #event: FileChooserOpenedEvent;
   readonly #interception: FileChooserInterception;
+  readonly #assertTaskOpen: () => void;
   #handled = false;
 
   constructor(
@@ -2073,6 +2084,7 @@ class FileChooser {
     this.#services = services;
     this.#page = armed.page;
     this.#interception = armed.interception;
+    this.#assertTaskOpen = armed.assertTaskOpen;
     this.#event = event;
   }
 
@@ -2086,6 +2098,7 @@ class FileChooser {
     this.#handled = true;
     try {
       await this.#services.gate.withPage(this.#page, async ({ sessionId }) => {
+        this.#assertTaskOpen();
         await setFilesOnBackendNode(
           this.#services,
           sessionId,
@@ -2572,7 +2585,7 @@ class Page {
     const pending: PendingDownload = {
       arm: (async () => {
         const page = await this.#resolve();
-        return this.#services.gate.withPage(page, async ({ sessionId }) => {
+        return this.#leasePage(page, async ({ sessionId }) => {
           const interception = this.#services.prepareDownload(page.targetId, {
             timeoutMs,
           });
@@ -2829,31 +2842,27 @@ class Page {
   ): Promise<any> {
     assertCdpCall("Page.cdp", method, params, options);
     const page = await this.#resolve();
-    return this.#services.gate.withPage(
-      page,
-      async ({ sessionId }) => {
-        // A modal dialog already belongs to the active Page. Re-activating it
-        // can hand browser control to the user before CDP gets a chance to close
-        // the dialog, so send this one command directly to its existing session.
-        if (method !== "Page.handleJavaScriptDialog") {
-          await this.#activate(page.targetId);
-        }
-        try {
-          return await this.#services.cdp(
-            method,
-            params,
-            sessionId,
-            options.timeout,
-          );
-        } finally {
-          // Raw CDP can navigate or mutate the document, so existing refs are no
-          // longer safe even when the command looked observational.
-          await this.#invalidateRefs(page);
-        }
-      },
-      // Raw input events need the space to themselves like other input.
-      { mode: method.startsWith("Input.") ? "exclusive" : "shared" },
-    );
+    // Raw CDP can affect other Pages and activate this one, so keep it exclusive.
+    return this.#leasePage(page, async ({ sessionId }) => {
+      // A modal dialog already belongs to the active Page. Re-activating it
+      // can hand browser control to the user before CDP gets a chance to close
+      // the dialog, so send this one command directly to its existing session.
+      if (method !== "Page.handleJavaScriptDialog") {
+        await this.#activate(page.targetId);
+      }
+      try {
+        return await this.#services.cdp(
+          method,
+          params,
+          sessionId,
+          options.timeout,
+        );
+      } finally {
+        // Raw CDP can navigate or mutate the document, so existing refs are no
+        // longer safe even when the command looked observational.
+        await this.#invalidateRefs(page);
+      }
+    });
   }
 
   async waitForSelector(
@@ -3159,14 +3168,18 @@ class Page {
     const pending: PendingFileChooser = {
       arm: (async () => {
         const page = await this.#resolve();
-        return this.#services.gate.withPage(page, async ({ sessionId }) => {
+        return this.#leasePage(page, async ({ sessionId }) => {
           await this.#activate(page.targetId);
           const interception = this.#services.prepareFileChooser(sessionId, {
             timeoutMs,
             cancel: false,
           });
           await interception.ready;
-          return { page, interception };
+          return {
+            page,
+            interception,
+            assertTaskOpen: () => this.#assertTaskOpen(),
+          };
         });
       })(),
     };
@@ -3191,6 +3204,7 @@ class Page {
   async close(): Promise<void> {
     const page = await this.#resolve();
     await this.#services.gate.withSpace(this.spaceId, async () => {
+      this.#assertTaskOpen();
       const tabs = await this.#services.listTabs();
       const live = tabs.some((tab) => tab.targetId === page.targetId);
       if (!live) {
@@ -3244,12 +3258,16 @@ class Page {
     });
   }
 
-  async #resolve(): Promise<PageTarget> {
+  #assertTaskOpen(): void {
     if (this.#task[finishedTaskToken]) {
       throw new Error(
         `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
       );
     }
+  }
+
+  async #resolve(): Promise<PageTarget> {
+    this.#assertTaskOpen();
     this.#task[touchRoundToken]();
     const entry = await this.#services.ledger
       .getPage(this.spaceId, this.label)
@@ -3275,7 +3293,8 @@ class Page {
       argument,
     );
     const page = await this.#resolve();
-    return this.#sharedPage(page, async ({ sessionId }) => {
+    // A user callback can mutate or depend on focus even without activation.
+    return this.#leasePage(page, async ({ sessionId }) => {
       if (activate) await this.#activate(page.targetId);
       try {
         return await evaluateInSession<T>(
@@ -3545,7 +3564,7 @@ class Page {
     promptText?: string,
   ): Promise<boolean> {
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    return this.#leasePage(page, async ({ sessionId }) => {
       try {
         await this.#services.cdp(
           "Page.handleJavaScriptDialog",
@@ -3863,7 +3882,23 @@ class Page {
     page: PageTarget,
     operation: (context: PageExecutionContext) => T | Promise<T>,
   ): Promise<T> {
-    return this.#services.gate.withPage(page, operation, SHARED);
+    return this.#leasePage(page, operation, SHARED);
+  }
+
+  #leasePage<T>(
+    page: PageTarget,
+    operation: (context: PageExecutionContext) => T | Promise<T>,
+    options?: WithPageOptions,
+  ): Promise<T> {
+    return this.#services.gate.withPage(
+      page,
+      (context) => {
+        // The operation may have queued while finish was ending this handle.
+        this.#assertTaskOpen();
+        return operation(context);
+      },
+      options,
+    );
   }
 
   #withSharedPage<T>(
@@ -3880,7 +3915,7 @@ class Page {
   ): Promise<T> {
     let activeSessionId: string | undefined;
     try {
-      return await this.#services.gate.withPage(
+      return await this.#leasePage(
         page,
         (context) => {
           activeSessionId = context.sessionId;

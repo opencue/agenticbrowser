@@ -9,7 +9,7 @@
 # install builds package/ego-browser-v2 and copies dist/out/ (SDK + usage guide)
 # into ego lite's debug SDK directory, which every new `ego-browser nodejs` /
 # `ego-browser skill` call loads instead of the bundled SDK, and points the
-# agents' entry Skill (~/.claude, ~/.agents, ~/.codex skills/ego-browser) at
+# app-managed entry Skill links (~/.claude, ~/.agents, ~/.codex skills/ego-browser) at
 # this build's copy of skills/ego-browser/. Start a new agent conversation
 # afterwards: a running one keeps the Skill it already read.
 set -euo pipefail
@@ -95,14 +95,17 @@ install() {
   rsync -a --delete --exclude "$MARKER" "$pkg/dist/out/agent-skills/ego-browser/" "$DEV_ENTRY/"
   cp "$DEBUG_DIR/$MARKER" "$DEV_ENTRY/$MARKER"
   for link in "${AGENT_LINKS[@]}"; do
-    if [ -e "$link" ] && [ ! -L "$link" ]; then
-      echo "  skip $link: a real directory, not a link"
+    if [ ! -L "$link" ]; then
+      echo "  skip $link: not an app-managed Skill link"
       continue
     fi
-    mkdir -p "$(dirname "$link")"
-    ln -sfn "$DEV_ENTRY" "$link"
+    case "$(readlink "$link")" in
+      "$APP_ENTRY") ln -sfn "$DEV_ENTRY" "$link" ;;
+      "$DEV_ENTRY") ;;
+      *) echo "  skip $link: custom Skill link" ;;
+    esac
   done
-  echo "Pointed the agents' entry Skill at $DEV_ENTRY"
+  echo "Development entry Skill: $DEV_ENTRY"
 
   echo "ego-browser skill now prints:"
   guide_head

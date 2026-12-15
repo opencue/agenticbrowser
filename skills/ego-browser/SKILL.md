@@ -497,7 +497,8 @@ browser semantics.
 Begin the first script of each reply by choosing the space. A new goal gets a
 new space. A user message that continues an earlier goal, such as a further
 question, a correction, or a request to continue, continues in that goal's
-space if it still exists, whatever state your last reply left it in:
+space if it still exists. Do not take back a delegated space until the user
+confirms their manual step is done:
 
 ```js
 const SPACE_ID = 7; // printed by your last reply about this goal; null for a new goal
@@ -505,13 +506,14 @@ const entry =
   SPACE_ID === null
     ? undefined
     : (await listTaskSpaces()).find((s) => s.id === SPACE_ID);
+if (entry?.ownership === "agentDelegatedToUser") {
+  throw new Error("Wait for the user to confirm handback");
+}
 const task = !entry
   ? await createTaskSpace("descriptive goal name")
   : entry.ownership === "user"
     ? await claimTaskSpace(SPACE_ID) // you finished it with kept Pages
-    : entry.ownership === "agentDelegatedToUser"
-      ? await takeOverTaskSpace(SPACE_ID) // control is with the user
-      : await useTaskSpace(SPACE_ID); // still in your control
+    : await useTaskSpace(SPACE_ID); // still in your control
 const [page] = await task.pages();
 console.log({
   taskSpaceId: task.spaceId,

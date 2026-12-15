@@ -8,9 +8,54 @@ import {
 import { pageActionabilityCase } from "../scripts/real-browser-e2e/cases/page-actionability.mjs";
 import { pageScrolledScreenshotCase } from "../scripts/real-browser-e2e/cases/page-screenshot.mjs";
 import {
+  egoSource,
+  resetSdkEnvironmentSource,
+} from "../scripts/real-browser-e2e/ego-source.mjs";
+import {
   extractCaseError,
   parseOnlyCases,
 } from "../scripts/real-browser-e2e/runner.mjs";
+
+test("real-browser E2E restores pre-existing SDK settings after repeated cases", async () => {
+  const taskName = "restore environment fixture";
+  const previous = {
+    EGO_BROWSER_STATE_DIR: "/existing/state",
+    EGO_BROWSER_RESPONSE_TIMEOUT_MS: "5000",
+  };
+  const fakeProcess = { env: { ...previous } };
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const unusedHelper = () => assert.fail("environment setup needs no browser");
+  const run = (source) =>
+    new AsyncFunction(
+      "process",
+      "cliLog",
+      "taskSpace",
+      "createTaskSpace",
+      "useTaskSpace",
+      source,
+    )(fakeProcess, () => {}, unusedHelper, unusedHelper, unusedHelper);
+
+  await run(resetSdkEnvironmentSource(taskName));
+  assert.deepEqual(
+    fakeProcess.env,
+    previous,
+    "nothing to reset before the suite",
+  );
+  const source = egoSource(
+    'process.env.EGO_BROWSER_RESPONSE_TIMEOUT_MS = "10";',
+    { taskName, tempDir: "/suite" },
+  );
+  try {
+    await run(source);
+    await run(source);
+    assert.equal(fakeProcess.env.EGO_BROWSER_PAGE_BUDGET, "3");
+    await run(resetSdkEnvironmentSource("another suite"));
+    assert.equal(fakeProcess.env.EGO_BROWSER_PAGE_BUDGET, "3");
+  } finally {
+    await run(resetSdkEnvironmentSource(taskName));
+  }
+  assert.deepEqual(fakeProcess.env, previous);
+});
 
 test("real-browser E2E honors an explicit ego lite CLI", () => {
   assert.equal(

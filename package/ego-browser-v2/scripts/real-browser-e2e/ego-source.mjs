@@ -1,5 +1,12 @@
+const SDK_ENV_NAMES = [
+  "EGO_BROWSER_STATE_DIR",
+  "EGO_BROWSER_PAGE_BUDGET",
+  "EGO_BROWSER_RESPONSE_TIMEOUT_MS",
+];
+const SDK_ENV_SLOT = 'Symbol.for("ego-browser.real-e2e.saved-env")';
+
 /**
- * A script that removes the suite's configuration from the SDK Node process.
+ * A script that restores the SDK Node process's pre-suite configuration.
  *
  * ego lite runs every `ego-browser nodejs` call in one long-lived Node
  * process, and a value a script writes to process.env stays there. Without
@@ -11,17 +18,18 @@
  * SDK still reads the state directory after a script returns, to report the
  * round status.
  */
-export function resetSdkEnvironmentSource() {
-  const names = [
-    "EGO_BROWSER_STATE_DIR",
-    "EGO_BROWSER_PAGE_BUDGET",
-    // Set by the cases that shorten the CDP response timeout.
-    "EGO_BROWSER_RESPONSE_TIMEOUT_MS",
-  ];
+export function resetSdkEnvironmentSource(taskName) {
   return `
-    const names = ${JSON.stringify(names)};
-    for (const name of names) delete process.env[name];
-    cliLog(JSON.stringify({ sdkEnvironmentReset: names }));
+    const slot = ${SDK_ENV_SLOT};
+    const saved = globalThis[slot];
+    if (saved && saved.taskName === ${JSON.stringify(taskName)}) {
+      for (const [name, value] of Object.entries(saved.values)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      delete globalThis[slot];
+      cliLog(JSON.stringify({ sdkEnvironmentReset: Object.keys(saved.values) }));
+    }
   `;
 }
 
@@ -64,7 +72,18 @@ export function egoSource(body, context) {
     // The ego lite launcher does not forward arbitrary environment variables
     // to the SDK Node process. Set isolated test configuration before the first
     // taskSpace() call; page-model reads these values lazily. The runner
-    // removes them after the last case (see resetSdkEnvironmentSource).
+    // restores them after the last case (see resetSdkEnvironmentSource).
+    const envSlot = ${SDK_ENV_SLOT};
+    const previousEnv = globalThis[envSlot];
+    if (previousEnv && previousEnv.taskName !== taskName) {
+      throw new Error("another real-browser e2e suite already owns the SDK environment");
+    }
+    globalThis[envSlot] ??= {
+      taskName,
+      values: Object.fromEntries(${JSON.stringify(SDK_ENV_NAMES)}.map(
+        (name) => [name, process.env[name]]
+      )),
+    };
     process.env.EGO_BROWSER_STATE_DIR = join(tempDir, "runtime-state");
     process.env.EGO_BROWSER_PAGE_BUDGET = "3";
 

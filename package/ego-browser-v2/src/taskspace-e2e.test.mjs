@@ -217,9 +217,10 @@ test("taskspace e2e claims and selects an existing user-owned task space", async
     ["useTaskSpace", 7],
     ["useTaskSpace", 7],
     ["listTabs"],
-    // Round-end status: ownership first, then the Page list.
+    // Round-end status verifies ownership before and after selecting the space.
     ["listTaskSpaces"],
     ["useTaskSpace", 7],
+    ["listTaskSpaces"],
     ["listTabs"],
   ]);
   assert.match(result.stdout, /\n\[7 "checkout-flow" ready(: [^\]]*)?\]\n$/);
