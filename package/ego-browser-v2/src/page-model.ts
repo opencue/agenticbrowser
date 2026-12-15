@@ -931,16 +931,15 @@ const rollbackCreatedTaskSpaceToken = Symbol("rollbackCreatedTaskSpace");
 const describeMissingPageToken = Symbol("describeMissingPage");
 const finishedTaskToken = Symbol("finishedTask");
 const taskSignalToken = Symbol("taskSignal");
-const taskFileChoosersToken = Symbol("taskFileChoosers");
-const taskDownloadsToken = Symbol("taskDownloads");
+const taskInterceptionsToken = Symbol("taskInterceptions");
 const taskControlSignalToken = Symbol("taskControlSignal");
 const touchRoundToken = Symbol("touchRound");
 type TaskLifetime = {
   operations: AbortController;
   control: AbortController;
-  fileChoosers: Set<FileChooserInterception>;
-  downloads: Set<DownloadInterception>;
+  interceptions: Set<ReleaseInterception>;
 };
+type ReleaseInterception = (reason?: Error) => Promise<void>;
 type TaskAuthority = {
   lifetime: TaskLifetime;
   version: number;
@@ -955,9 +954,28 @@ function newTaskLifetime(): TaskLifetime {
   return {
     operations: new AbortController(),
     control: new AbortController(),
-    fileChoosers: new Set(),
-    downloads: new Set(),
+    interceptions: new Set(),
   };
+}
+
+function trackInterception(
+  active: Set<ReleaseInterception>,
+  interception: Pick<FileChooserInterception, "dispose">,
+): ReleaseInterception {
+  let pending: Promise<void> | undefined;
+  const release: ReleaseInterception = (reason) => {
+    if (!active.has(release)) return Promise.resolve();
+    return (pending ??= Promise.resolve()
+      .then(() => interception.dispose(reason))
+      .then(() => {
+        active.delete(release);
+      })
+      .finally(() => {
+        pending = undefined;
+      }));
+  };
+  active.add(release);
+  return release;
 }
 /** Gate mode for work that may run alongside other Pages of the same space. */
 const SHARED = { mode: "shared" } as const;
@@ -1163,7 +1181,7 @@ class TaskSpace {
   readonly id: number;
   readonly name: string;
   readonly createdBy?: string;
-  readonly ownership?: string;
+  #ownership?: string;
   readonly recentTabTitles?: string[];
   readonly #services: PageModelServices;
   #userPage?: Page | UnmanagedPage;
@@ -1184,7 +1202,12 @@ class TaskSpace {
     this.id = descriptor.id;
     this.name = descriptor.name;
     this.createdBy = descriptor.createdBy;
-    this.ownership = descriptor.ownership;
+    this.#ownership = descriptor.ownership;
+    // Keep ownership in the serialized descriptor as well as on the handle.
+    Object.defineProperty(this, "ownership", {
+      enumerable: true,
+      get: () => this.#ownership,
+    });
     this.recentTabTitles = descriptor.recentTabTitles;
     this.#services = services;
     let authorities = taskAuthorities.get(services.gate);
@@ -1207,7 +1230,18 @@ class TaskSpace {
     }
     this.#authority = authority;
     this.#lifetime = authority.lifetime;
-    this.#control = this.#lifetime.control.signal;
+    this.#control =
+      descriptor.ownership === "agentDelegatedToUser"
+        ? AbortSignal.abort(
+            new Error(
+              `task space ${this.id} is under user control; wait for control`,
+            ),
+          )
+        : this.#lifetime.control.signal;
+  }
+
+  get ownership(): string | undefined {
+    return this.#ownership;
   }
 
   /** Stable task-space identifier. `id` remains as a compatibility alias. */
@@ -1249,12 +1283,8 @@ class TaskSpace {
     return this.#lifetime.operations.signal;
   }
 
-  get [taskFileChoosersToken](): Set<FileChooserInterception> {
-    return this.#lifetime.fileChoosers;
-  }
-
-  get [taskDownloadsToken](): Set<DownloadInterception> {
-    return this.#lifetime.downloads;
+  get [taskInterceptionsToken](): Set<ReleaseInterception> {
+    return this.#lifetime.interceptions;
   }
 
   get [taskControlSignalToken](): AbortSignal {
@@ -1428,22 +1458,22 @@ class TaskSpace {
     await this.#withOpenSpace(() => this.#captureUserBoundary());
   }
 
-  async #captureUserBoundary(onReconciled?: () => void): Promise<void> {
+  async #captureUserBoundary(resuming = false): Promise<boolean> {
     // Control came back to the agent: an earlier terminal status is stale.
     forgetRoundSpaceStatus(this.id);
     this[touchRoundToken]();
     await this.#repairTerminalLedger();
     const tabs = await this.#services.listTabs();
     if (tabs.length === 0) {
-      onReconciled?.();
       this.#userPage = undefined;
-      return;
+      return false;
     }
+    const assignLabels = resuming || this.ownership === "agent";
     let ledger = await this.#services.ledger.reconcile(
       this.id,
       tabs.map((tab) => tab.targetId),
       {
-        assignLabels: this.ownership === "agent",
+        assignLabels,
         afterUserControl: true,
         blankTargetIds: blankTabIds(tabs),
       },
@@ -1453,7 +1483,7 @@ class TaskSpace {
     // so userPage() can be navigated like any other Page.
     if (
       active &&
-      this.ownership === "agent" &&
+      assignLabels &&
       ledger.unmanagedTargets[active.targetId] === "agent" &&
       !labelForTarget(ledger, active.targetId)
     ) {
@@ -1462,12 +1492,16 @@ class TaskSpace {
       });
       ledger = await this.#services.ledger.read(this.id);
     }
-    onReconciled?.();
+    if (resuming) {
+      this.#ownership = "agent";
+      this.#control = this.#lifetime.control.signal;
+    }
     this.#userPage = active
       ? tabInventory(this, this.#services, ledger, tabs).find(
           (item) => item.targetId === active.targetId,
         )?.page
       : undefined;
+    return true;
   }
 
   /**
@@ -1515,12 +1549,9 @@ class TaskSpace {
           if (!(await this.#services.probeAgentControl())) return false;
           this.#assertUnfinished();
           if (this.#control.aborted) {
-            const restartDiscovery = this.#backgroundDiscoveryInitialized;
-            await this.#captureUserBoundary(() => {
-              this.#control = this.#lifetime.control.signal;
-            });
+            if (!(await this.#captureUserBoundary(true))) return false;
             this.#backgroundDiscoveryInitialized = false;
-            if (restartDiscovery) return "restart-discovery";
+            return "restart-discovery";
           }
           return true;
         },
@@ -1555,6 +1586,7 @@ class TaskSpace {
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
         await this.#services.handOffTaskSpace();
+        this.#ownership = "agentDelegatedToUser";
         recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
         this.#lifetime.control.abort(
           new Error(
@@ -1756,17 +1788,13 @@ class TaskSpace {
   }
 
   async #disposeInterceptions(): Promise<void> {
-    const interceptors = [
-      ...this[taskFileChoosersToken],
-      ...this[taskDownloadsToken],
-    ];
-    this[taskFileChoosersToken].clear();
-    this[taskDownloadsToken].clear();
-    await Promise.all(
-      interceptors.map((interception) =>
-        interception.dispose(new Error("task control ended")),
-      ),
+    const reason = new Error("task control ended");
+    const dispositions = await Promise.allSettled(
+      [...this[taskInterceptionsToken]].map((release) => release(reason)),
     );
+    for (const result of dispositions) {
+      if (result.status === "rejected") throw result.reason;
+    }
   }
 
   #assertUnfinished(): void {
@@ -2805,12 +2833,10 @@ class Page {
           const interception = this.#services.prepareDownload(page.targetId, {
             timeoutMs,
           });
-          const interceptors = this.#task[taskDownloadsToken];
-          interceptors.add(interception);
-          const release = async (reason?: Error) => {
-            if (interceptors.delete(interception))
-              await interception.dispose(reason);
-          };
+          const release = trackInterception(
+            this.#task[taskInterceptionsToken],
+            interception,
+          );
           try {
             await interception.ready(sessionId);
             return { page, interception, release };
@@ -2828,9 +2854,9 @@ class Page {
         armed = await pending.arm;
         const artifact = await armed.interception.event;
         this.#control.throwIfAborted();
-        const interception = armed.interception;
+        const { release } = armed;
         const active = artifact.finished.finally(() => {
-          this.#task[taskDownloadsToken].delete(interception);
+          this.#task[taskInterceptionsToken].delete(release);
           if (this.#activeDownload === active) {
             this.#activeDownload = undefined;
           }
@@ -3399,12 +3425,10 @@ class Page {
             timeoutMs,
             cancel: false,
           });
-          const interceptors = this.#task[taskFileChoosersToken];
-          interceptors.add(interception);
-          const release = async (reason?: Error) => {
-            if (interceptors.delete(interception))
-              await interception.dispose(reason);
-          };
+          const release = trackInterception(
+            this.#task[taskInterceptionsToken],
+            interception,
+          );
           try {
             await interception.ready;
           } catch (error) {

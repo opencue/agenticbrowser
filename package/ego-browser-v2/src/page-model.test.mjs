@@ -1932,6 +1932,57 @@ test("waitForControl after handOff reports the space ready again", async () => {
   });
 });
 
+test("a delegated handle waits for a usable inventory before resuming control", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const original = taskForRound(fixture, "round-a", {
+      ledger,
+      async handOffTaskSpace() {},
+    });
+    const page = await openTestPage(original, "https://example.test/one");
+    await original.handOff();
+    fixture.addExternalTab("user-popup", "https://example.test/user-popup", {
+      active: true,
+      openerId: page.targetId,
+    });
+    let attempts = 0;
+    let now = 0;
+    const delegated = createTaskSpaceHandle(
+      { id: 7, name: "research", ownership: "agentDelegatedToUser" },
+      {
+        ...fixture.services,
+        ledger,
+        async probeAgentControl() {
+          return true;
+        },
+        async listTabs() {
+          if (++attempts === 1) {
+            now += 1;
+            return [];
+          }
+          return fixture.services.listTabs();
+        },
+        now: () => now,
+        async sleep(ms) {
+          now += ms;
+        },
+      },
+    );
+    const stale = delegated.page(page.label);
+    await assert.rejects(() => stale.url(), /under user control/);
+    await assert.rejects(
+      () => delegated.waitForControl({ timeout: 1 }),
+      /timed out/,
+    );
+    assert.equal(delegated.ownership, "agentDelegatedToUser");
+    await delegated.waitForControl({ timeout: 100 });
+    assert.equal(delegated.ownership, "agent");
+    assert.equal(delegated.userPage().targetId, "user-popup");
+    assert.equal(delegated.userPage().openedBy, "unknown");
+    await assert.rejects(() => stale.url(), /under user control/);
+  });
+});
+
 test("looking up a stale agent descriptor cannot renew a finished space", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a", {
@@ -2896,7 +2947,13 @@ test("Page reports user ownership for an unknown label in a space the user owns"
       {
         ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
         ...fixture.services,
-        gate: new NativeOperationGate(fixture.services),
+        gate: new NativeOperationGate({
+          selectSpace: () =>
+            assert.fail(
+              "looking up an unknown label must not select the user's space",
+            ),
+          ensureSession: fixture.services.ensureSession,
+        }),
       },
     );
     await assert.rejects(
@@ -7216,6 +7273,44 @@ test("TaskSpace stops an armed download waiter before handing off or finishing",
       await waiting;
     });
   }
+});
+
+test("handoff can retry stopping an interception whose cleanup failed", async () => {
+  await withFixture(async (fixture) => {
+    const event = Promise.withResolvers();
+    const armed = Promise.withResolvers();
+    let attempts = 0;
+    let handoffs = 0;
+    const task = taskForRound(fixture, "round-a", {
+      async handOffTaskSpace() {
+        handoffs += 1;
+      },
+      prepareDownload() {
+        return {
+          async ready() {
+            armed.resolve();
+          },
+          event: event.promise,
+          async dispose(error) {
+            if (++attempts === 1) throw new Error("temporary cleanup failure");
+            event.reject(error);
+          },
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/download");
+    const waiting = assert.rejects(
+      page.waitForEvent("download"),
+      /task control ended/,
+    );
+    await armed.promise;
+    await assert.rejects(task.handOff(), /temporary cleanup failure/);
+    assert.equal(handoffs, 0);
+    await task.handOff();
+    await waiting;
+    assert.equal(attempts, 2);
+    assert.equal(handoffs, 1);
+  });
 });
 
 test("Page reapplies download behavior after its CDP session reconnects", async () => {
