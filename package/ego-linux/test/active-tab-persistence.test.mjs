@@ -17,7 +17,13 @@ function fakeCdp(liveIds = ["tab-a", "tab-b"]) {
     selectTarget(targetId) {
       this.selectedTargetId = targetId;
     },
-    async call(method) {
+    async call(method, params) {
+      if (
+        method === "Target.getTargetInfo" &&
+        !liveIds.includes(params.targetId)
+      ) {
+        throw new Error("No target with given id found");
+      }
       if (method === "Target.getTargets") {
         return {
           targetInfos: liveIds.map((targetId) => ({

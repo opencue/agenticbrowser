@@ -96,7 +96,11 @@ export function createEgoBridge(options: BridgeOptions) {
     await hostConnection
       .request("Target.closeTarget", { targetId })
       .catch(() => {});
-    if (!(await targetIsGone(targetId))) return false;
+    const deadline = Date.now() + 500;
+    while (!(await targetIsGone(targetId))) {
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
     registry.untrackTarget(targetId);
     return true;
   }

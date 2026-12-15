@@ -208,7 +208,12 @@ const baseSpace = {
 };
 
 describe("the space's blank anchor tab is used, not stranded", () => {
-  for (const change of ["navigate anchor", "close pending", "unchanged"]) {
+  for (const change of [
+    "navigate anchor",
+    "close pending",
+    "close delayed",
+    "unchanged",
+  ]) {
     it(`guards a shared space close: ${change}`, async () => {
       await seed({ ...baseSpace, browserContextId: undefined });
       const live = new Map([
@@ -226,18 +231,22 @@ describe("the space's blank anchor tab is used, not stranded", () => {
         live.get("anchor").url = "https://example.com/user";
       const calls = [];
       let closing = false;
+      let closingReads = 0;
       const api = createTaskSpacesApi({
         async call(method, params) {
           calls.push(method);
           if (method === "Target.getTargets")
             return { targetInfos: closing ? [] : [...live.values()] };
           if (method === "Target.getTargetInfo") {
+            if (closing && change === "close delayed" && ++closingReads === 2) {
+              live.delete(params.targetId);
+            }
             const targetInfo = live.get(params.targetId);
             if (!targetInfo) throw new Error("No target with given id found");
             return { targetInfo };
           }
           if (method === "Target.closeTarget") {
-            if (change === "close pending") {
+            if (change === "close pending" || change === "close delayed") {
               closing = true;
               return { success: true };
             }
@@ -251,7 +260,11 @@ describe("the space's blank anchor tab is used, not stranded", () => {
         targetIds: ["anchor"],
         blankTargetIds: ["anchor"],
       });
-      assert.equal(receipt.closed, change === "unchanged");
+      assert.equal(
+        receipt.closed,
+        ["unchanged", "close delayed"].includes(change),
+      );
+      if (change === "close delayed") assert.equal(closingReads, 2);
       assert.ok(!calls.includes("Target.disposeBrowserContext"));
       if (change === "navigate anchor") {
         assert.ok(!calls.includes("Target.closeTarget"));

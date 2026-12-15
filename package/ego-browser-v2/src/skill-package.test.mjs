@@ -229,6 +229,7 @@ test("the bundled entry Skill matches the published entry Skill", async () => {
     "scripts",
   ]);
   assert.deepEqual((await readdir(join(entry, "references"))).sort(), [
+    "ai-spaces.md",
     "clearing-state.md",
     "install-windows.md",
     "install.md",

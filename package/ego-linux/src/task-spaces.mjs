@@ -405,7 +405,16 @@ export function createTaskSpacesApi(
     );
     if (!attempted) return false;
     // ACK and absence from a bulk inventory are not proof of destruction.
-    const gone = await Promise.all(ids.map(targetIsGone));
+    const deadline = Date.now() + 500;
+    const gone = await Promise.all(
+      ids.map(async (id) => {
+        while (!(await targetIsGone(id))) {
+          if (Date.now() >= deadline) return false;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        return true;
+      }),
+    );
     const remaining = ids.filter((_, i) => !gone[i]);
     if (remaining.length) {
       space.targetIds = remaining;
