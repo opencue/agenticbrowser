@@ -652,6 +652,31 @@ test("guarded finish does not act on a later partial inventory", async () => {
   assert.deepEqual(sm.get(space.id)?.targetIds, [targetId]);
 });
 
+test("reconciliation remembers the space of an opener closed outside of finish", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("external-close");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  fakeCdp.targets.length = 0;
+  assert.deepEqual((await runtime.handle("listTabs")).tabs, []);
+  fakeCdp.targets.push({
+    targetId: "popup",
+    url: "https://example.test/work",
+    title: "",
+    type: "page",
+    openerId: targetId,
+  });
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [],
+      blankTargetIds: [],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(sm.get(space.id)?.targetIds, ["popup"]);
+});
+
 for (const outcome of ["partial", "failed"] as const) {
   test(`close protects a popup when its final inventory is ${outcome}`, async () => {
     const { sm, fakeCdp, runtime } = setup();

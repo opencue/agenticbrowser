@@ -178,6 +178,12 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     }
   }
 
+  function rememberClosedTarget(targetId: string): void {
+    const owner = deps.spaceManager.spaceIdForTarget(targetId);
+    if (owner !== null) closingOpeners.set(targetId, owner);
+    deps.spaceManager.untrackTarget(targetId);
+  }
+
   async function listReconciledTabs() {
     const cdp = deps.getCdp();
     const tracked = deps.spaceManager
@@ -190,7 +196,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       tracked
         .filter((id) => !visible.has(id))
         .map(async (id) => {
-          if (await targetIsGone(cdp, id)) deps.spaceManager.untrackTarget(id);
+          if (await targetIsGone(cdp, id)) rememberClosedTarget(id);
         }),
     );
     deps.spaceManager.reconcileTargets(all);
@@ -504,8 +510,10 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         trackPopups([tab]);
     });
     try {
-      // Observe a popup even if a concurrent bulk list is incomplete.
-      await cdp.send("Target.setDiscoverTargets", { discover: true });
+      // Observe a popup even if a concurrent bulk list is incomplete. A space
+      // that never contained a tab has no opener to watch.
+      if (expected.size > 0 || [...closingOpeners.values()].includes(spaceId))
+        await cdp.send("Target.setDiscoverTargets", { discover: true });
       if (!(await inventoryMatches()) || !scopeMatches()) return false;
       for (const targetId of blanks) {
         if (!(await isBlank(targetId))) return false;
