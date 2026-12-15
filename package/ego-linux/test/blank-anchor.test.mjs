@@ -177,11 +177,16 @@ const tabsApi = (cdp) => ({
   },
 });
 
-async function seed(space) {
+async function seed(space, windowAnchorTargetId) {
   await mkdir(STATE_DIR, { recursive: true });
   await writeFile(
     TASK_SPACE_FILE,
-    JSON.stringify({ spaces: [space], selectedId: 1, nextId: 2 }),
+    JSON.stringify({
+      spaces: [space],
+      selectedId: 1,
+      nextId: 2,
+      windowAnchorTargetId,
+    }),
   );
 }
 
@@ -197,16 +202,46 @@ const baseSpace = {
 };
 
 describe("the space's blank anchor tab is used, not stranded", () => {
+  it("reuses another window's tab when the selected space has none", async () => {
+    await seed({ ...baseSpace, targetIds: [], pendingFirstTab: true });
+    const cdp = fakeLiveTargetsCdp(["user-tab"]);
+    assert.equal(
+      await createTaskSpacesApi(cdp).ensureWindowTarget(),
+      "user-tab",
+    );
+    assert.ok(!cdp.calls.some((call) => call.method === "Target.createTarget"));
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.equal(state.windowAnchorTargetId, undefined);
+  });
+
+  it("creates just one placeholder for concurrent launcher calls", async () => {
+    await seed({ ...baseSpace, targetIds: [] });
+    const cdp = fakeLiveTargetsCdp([]);
+    const ids = await Promise.all([
+      createTaskSpacesApi(cdp).ensureWindowTarget(),
+      createTaskSpacesApi(cdp).ensureWindowTarget(),
+    ]);
+    assert.equal(ids[0], ids[1]);
+    assert.equal(
+      cdp.calls.filter(({ method }) => method === "Target.createTarget").length,
+      1,
+    );
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.equal(state.windowAnchorTargetId, ids[0]);
+  });
+
   it("closes the launcher-created blank after the first real agent tab opens", async () => {
-    await seed({
-      ...baseSpace,
-      browserContextId: null,
-      targetIds: [],
-      pendingFirstTab: true,
-    });
+    await seed(
+      {
+        ...baseSpace,
+        browserContextId: null,
+        targetIds: [],
+        pendingFirstTab: true,
+      },
+      "launcher-anchor",
+    );
     const cdp = fakeLauncherAnchorCdp("about:blank");
     const api = createTaskSpacesApi(cdp);
-    await api.rememberWindowAnchor("launcher-anchor");
 
     await api.createTabInSelectedSpace(
       tabsApi(cdp),
@@ -227,19 +262,21 @@ describe("the space's blank anchor tab is used, not stranded", () => {
   });
 
   it("retires the launcher blank in visible-on-demand mode once a real tab shares its window", async () => {
-    await seed({
-      ...baseSpace,
-      browserContextId: null,
-      targetIds: [],
-      pendingFirstTab: true,
-    });
+    await seed(
+      {
+        ...baseSpace,
+        browserContextId: null,
+        targetIds: [],
+        pendingFirstTab: true,
+      },
+      "launcher-anchor",
+    );
     const cdp = fakeLauncherAnchorCdp("about:blank");
     const api = createTaskSpacesApi(cdp);
     await mkdir(DATA_DIR, { recursive: true });
     const preference = join(DATA_DIR, "visible-on-demand");
     await writeFile(preference, "");
     try {
-      assert.equal(await api.rememberWindowAnchor("launcher-anchor"), true);
       await api.createTabInSelectedSpace(
         tabsApi(cdp),
         "https://example.com/work",
@@ -334,7 +371,10 @@ describe("the space's blank anchor tab is used, not stranded", () => {
   });
 
   it("keeps the launcher blank when the only other tab is in an isolated context", async () => {
-    await seed({ ...baseSpace, browserContextId: "iso", targetIds: [] });
+    await seed(
+      { ...baseSpace, browserContextId: "iso", targetIds: [] },
+      "launcher-anchor",
+    );
     const calls = [];
     const cdp = {
       calls,
@@ -368,7 +408,6 @@ describe("the space's blank anchor tab is used, not stranded", () => {
     const preference = join(DATA_DIR, "visible-on-demand");
     await writeFile(preference, "");
     try {
-      await api.rememberWindowAnchor("launcher-anchor");
       await api.createTabInSelectedSpace(tabsApi(cdp), "https://example.com/");
       assert.ok(
         !calls.some(
@@ -395,15 +434,17 @@ describe("the space's blank anchor tab is used, not stranded", () => {
   });
 
   it("keeps a launcher-created tab after the user navigates it", async () => {
-    await seed({
-      ...baseSpace,
-      browserContextId: null,
-      targetIds: [],
-      pendingFirstTab: true,
-    });
+    await seed(
+      {
+        ...baseSpace,
+        browserContextId: null,
+        targetIds: [],
+        pendingFirstTab: true,
+      },
+      "launcher-anchor",
+    );
     const cdp = fakeLauncherAnchorCdp("https://example.com/user-page");
     const api = createTaskSpacesApi(cdp);
-    await api.rememberWindowAnchor("launcher-anchor");
 
     await api.createTabInSelectedSpace(
       tabsApi(cdp),

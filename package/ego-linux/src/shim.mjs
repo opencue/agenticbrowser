@@ -287,7 +287,7 @@ export async function createEgoShim({
   return {
     ego,
     cdp,
-    rememberWindowAnchor: taskSpaces.rememberWindowAnchor,
+    ensureWindowTarget: taskSpaces.ensureWindowTarget,
     cleanupCreatedEmptySpaces: taskSpaces.cleanupCreatedEmptySpaces,
     cleanupAgentSessionSpaces: taskSpaces.cleanupAgentSessionSpaces,
     dismissCursor: cursor.dismiss,

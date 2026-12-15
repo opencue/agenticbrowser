@@ -1187,13 +1187,21 @@ export function createTaskSpacesApi(
       });
     },
 
-    /** Remember only the blank target this launcher invocation created. */
-    async rememberWindowAnchor(targetId) {
-      if (typeof targetId !== "string" || !targetId) return false;
+    /** Reuse a browser-wide page, or create one shared launcher placeholder. */
+    async ensureWindowTarget() {
       return withStateLock(async (state) => {
+        // The selected space may have no tabs even while the user has a window
+        // open. Look across the entire browser, under the same lock as creation.
+        const existing = (await livePageTargets()).keys().next().value;
+        if (existing) return existing;
+        const { targetId } = await cdp.call("Target.createTarget", {
+          url: "about:blank",
+        });
+        if (!targetId)
+          throw new Error("Target.createTarget returned no targetId");
         state.windowAnchorTargetId = targetId;
         await writeState(state);
-        return true;
+        return targetId;
       });
     },
 

@@ -188,7 +188,9 @@ create an empty `visible-on-demand` file in the Ego data directory
 (`${XDG_DATA_HOME:-$HOME/.local/share}/ego-lite-linux` on Linux) to keep the
 browser windowed without letting agent tab creation start a new window. Open
 Ego from its desktop icon or `ego-browser --open`; agent presentation requests
-will not raise it. Minimize the window rather
+will not raise it. Reopening Ego reuses an existing browser tab even when the
+selected Task Space has none. A single placeholder is created only if there is
+no tab to show. Minimize the window rather
 than closing it to let agents keep testing while you work elsewhere. If the
 last window was closed, or the task requests a separate browser context
 without a window, creating a regular agent tab fails instead of opening a
@@ -482,9 +484,8 @@ Two costs are Windows-specific and worth knowing:
 
 ## Runtime
 
-Every script runs on `package/ego-browser-v2`, an unmodified copy of upstream
-`citrolabs/ego-lite`'s `package/ego-browser`; refresh it from an upstream ref
-rather than editing it. For v2 the shim adds `ego.listProfiles()` (one profile,
+Every script runs on `package/ego-browser-v2`, upstream ego lite 2.3.0 with
+this fork's site-learning tools retained. The shim adds `ego.listProfiles()` (one profile,
 `Default`) and opens one `about:blank` tab in every new space, because v2 waits
 for that default tab. Before the script runs, the CLI:
 
@@ -493,6 +494,10 @@ for that default tab. Before the script runs, the CLI:
   (`src/runtime-instance.mjs`);
 - prepends `package/ego-v2-ext`'s one-line prelude, which adds the port's
   extensions to the v2 TaskSpace and Page prototypes.
+
+Browser rounds that operate on Task Spaces end with a status line after script
+output. When logging machine-readable JSON, parse your result line rather than
+the entire output.
 
 The v1 runtime this port used to ship (`package/ego-browser`, with `page`,
 `taskSpaces`, `browser` globals) was removed in 2.3.0-linux.1. Its features
