@@ -473,8 +473,8 @@ export const HIT_TARGET_HELPERS = `
     if (hitLabel && hitLabel.control && isSameOrDescendant(target, hitLabel.control)) {
       return null;
     }
-    const targetLabel = associatedLabelFor(target, hitElement);
-    if (targetLabel && targetLabel.control && isSameOrDescendant(hitElement, targetLabel.control)) {
+    if (String(target.tagName || "").toUpperCase() === "LABEL" &&
+        target.control && isSameOrDescendant(hitElement, target.control)) {
       return null;
     }
 

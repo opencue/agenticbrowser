@@ -521,12 +521,14 @@ type RuntimeTab = {
   openerId?: string;
 };
 
+type RuntimeTabInventory = RuntimeTab[] & { verifiedScope?: boolean };
+
 type PageModelServices = {
   ledger: LedgerPort;
   pageRefs: PageRefRegistry;
   gate: OperationGate;
   createTab(url: string): Promise<string>;
-  listTabs(): Promise<RuntimeTab[]>;
+  listTabs(): Promise<RuntimeTabInventory>;
   browserTabIds(): Promise<ReadonlySet<string> | undefined>;
   probeAgentControl(): Promise<boolean>;
   /**
@@ -1005,7 +1007,6 @@ const defaultGate: OperationGate = {
   withSpace: defaultWithSpace,
   withPage: defaultWithPage,
 };
-const nativeVerifiedInventories = new WeakSet<RuntimeTab[]>();
 
 const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
   gate: defaultGate,
@@ -1026,9 +1027,13 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     );
     // The Linux legacy nav surface may fall back to browser-wide tabs when
     // the selected space's targets disappear. That is not a Page inventory.
-    if (result?.scopeFallback === true) return [];
-    const tabs = result?.tabs || result?.targetInfos || [];
-    if (result?.verifiedScope === true) nativeVerifiedInventories.add(tabs);
+    const tabs: RuntimeTabInventory =
+      result?.scopeFallback === true
+        ? []
+        : [...(result?.tabs || result?.targetInfos || [])];
+    if (typeof result?.verifiedScope === "boolean") {
+      tabs.verifiedScope = result.verifiedScope;
+    }
     return tabs;
   },
   async browserTabIds() {
@@ -2235,8 +2240,7 @@ class TaskSpace {
   }
 
   #readPageInventory(): Promise<PageLedger | undefined> {
-    // Some embedders provide a minimal ledger port. Adoption still works
-    // without the optional before-image; only the round notice is skipped.
+    // Minimal ledger ports can reconcile without an optional before-image.
     return typeof this.#services.ledger.read === "function"
       ? this.#services.ledger.read(this.id)
       : Promise.resolve(undefined);
@@ -2244,7 +2248,7 @@ class TaskSpace {
 
   async #reconcilePageInventory(
     before: PageLedger | undefined,
-    tabs: RuntimeTab[],
+    tabs: RuntimeTabInventory,
     signal?: AbortSignal,
     afterUserControl = false,
     verifyWholeSpace = false,
@@ -2259,8 +2263,9 @@ class TaskSpace {
           (targetId) => !live.has(targetId),
         ) ||
         before.retainedTargets?.some((targetId) => !live.has(targetId)));
-    const verifiedScope = nativeVerifiedInventories.has(tabs);
+    const verifiedScope = tabs.verifiedScope;
     const browserIds =
+      verifiedScope !== false &&
       live.size > 0 &&
       (((boundary || verifyWholeSpace) && !verifiedScope) || missing)
         ? await this.#services.browserTabIds()
@@ -2271,7 +2276,7 @@ class TaskSpace {
         ? browserIds
         : undefined;
     const completeInventory =
-      verifiedScope || (verified !== undefined && verified.size === live.size);
+      verifiedScope ?? (verified !== undefined && verified.size === live.size);
     const ledger = await this.#services.ledger.reconcile(this.id, live, {
       assignLabels: afterUserControl || this.ownership === "agent",
       afterUserControl,
@@ -2302,7 +2307,9 @@ class TaskSpace {
 
     try {
       const page = await this.#services.ledger.addPage(this.id, tab.targetId, {
-        openedBy: "agent",
+        // Outside a watched action the native event doesn't distinguish a
+        // user's click from the agent's. Preserve the Page instead of claiming it.
+        openedBy: "unknown",
         discovered: true,
       });
       recordDiscoveredPage(this.id, page, openerLabel, tab.url);
@@ -3682,7 +3689,10 @@ class Page {
         const tabs = await this.#services.listTabs();
         const live = tabs.some((tab) => tab.targetId === page.targetId);
         if (!live) {
-          const browserIds = await this.#services.browserTabIds();
+          const browserIds =
+            tabs.verifiedScope === false
+              ? undefined
+              : await this.#services.browserTabIds();
           if (browserIds?.has(page.targetId) !== false) {
             throw new Error(
               `page ${this.label} was not visible; retry before closing`,
@@ -4204,7 +4214,16 @@ class Page {
     const discovering = await this.#services.ensureTargetDiscovery(
       this.spaceId,
     );
-    if (!discovering) return this.#pollingPopupWatch(openerTargetId);
+    const tabs = await this.#services.listTabs();
+    const proof = tabs.verifiedScope;
+    const baseline =
+      proof === undefined ? await this.#services.browserTabIds() : undefined;
+    if (proof !== true && !baseline) {
+      return { dispose() {}, collect: async () => [] };
+    }
+    const before = new Set(baseline);
+    for (const tab of tabs) before.add(tab.targetId);
+    if (!discovering) return this.#pollingPopupWatch(openerTargetId, before);
     const created = new Map<string, string>();
     const stop = this.#services.subscribeBrowserEvents((event) => {
       const info = event?.params?.targetInfo;
@@ -4212,6 +4231,7 @@ class Page {
         event?.method !== "Target.targetCreated" ||
         info?.type !== "page" ||
         typeof info.targetId !== "string" ||
+        before.has(info.targetId) ||
         info.openerId !== openerTargetId
       ) {
         return;
@@ -4233,16 +4253,10 @@ class Page {
     };
   }
 
-  async #pollingPopupWatch(openerTargetId: string): Promise<PopupWatch> {
-    const tabs = await this.#services.listTabs();
-    const baseline = nativeVerifiedInventories.has(tabs)
-      ? undefined
-      : await this.#services.browserTabIds();
-    if (!baseline && !nativeVerifiedInventories.has(tabs)) {
-      return { dispose() {}, collect: async () => [] };
-    }
-    const before = new Set(baseline);
-    for (const tab of tabs) before.add(tab.targetId);
+  #pollingPopupWatch(
+    openerTargetId: string,
+    before: ReadonlySet<string>,
+  ): PopupWatch {
     return {
       dispose: () => {},
       collect: async () => {

@@ -328,12 +328,11 @@ Wait for `finish()` to complete before reporting to the user:
 
 ```js
 const task = await useTaskSpace("trip");
-// Default: close your Pages, including ones kept earlier.
-await task.finish({ keep: [] });
-
-// Exception (replaces the default above): keep only the result Page for the user.
-await task.finish({ keep: ["p2"] });
+await task.finish({ keep: [] }); // Close your Pages, including ones kept earlier.
 ```
+
+To leave only the result Page, replace the finish call above with
+`await task.finish({ keep: ["p2"] })`. Call `finish()` only once.
 
 Keep Pages only when the user explicitly asks, or when the result must stay in
 the browser for the user to view or continue with: list those labels in `keep`

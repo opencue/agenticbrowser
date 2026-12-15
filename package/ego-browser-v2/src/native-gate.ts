@@ -218,6 +218,7 @@ export class NativeOperationGate {
     const lease = await this.#acquire(spaceId, mode, targetId, options.signal);
     try {
       await lease.ready;
+      options.signal?.throwIfAborted();
       const acquired: GateOwnership = { spaceId, active: true, mode, targetId };
       return await this.#ownership.run(acquired, async () => {
         try {

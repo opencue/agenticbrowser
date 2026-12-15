@@ -108,7 +108,7 @@ export function createTabsApi(
           : pages[0]?.targetId;
       return {
         ...(scopeFallback ? { scopeFallback: true } : {}),
-        ...(verifiedScope ? { verifiedScope: true } : {}),
+        ...(scope ? { verifiedScope } : {}),
         tabs: pages.map((target, index) => ({
           targetId: target.targetId,
           title: target.title || "",

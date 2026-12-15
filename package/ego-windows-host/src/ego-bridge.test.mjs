@@ -195,7 +195,7 @@ test("a partial inventory cannot erase a tracked tab that reappears", async () =
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const partial = await ego.listTabs();
-      assert.equal(partial.verifiedScope, undefined);
+      assert.equal(partial.verifiedScope, false);
       assert.equal(partial.tabs.length, 1);
       assert.ok(registry.get(space.id).targetIds.includes(targetId));
     }

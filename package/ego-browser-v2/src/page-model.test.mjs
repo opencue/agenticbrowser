@@ -1226,6 +1226,7 @@ test("background target discovery waits for the lease that emits a popup event",
     await fixture.services.gate.withSpace(7, () => undefined);
     const adopted = await waitForLedgerTarget(ledger, 7, "target-delayed");
     assert.equal(adopted.label, "p2");
+    assert.equal(adopted.openedBy, "unknown");
     assert.deepEqual(consumeUnhandledPageNotices(), [
       {
         spaceId: 7,
@@ -2089,6 +2090,42 @@ test("finish does not close an initialized space when a previously unseen tab is
   });
 });
 
+test("matching inventories cannot override a native partial-scope signal", async () => {
+  await withFixture(async (fixture) => {
+    let hide = false;
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        return hide
+          ? Object.assign(
+              tabs.filter((tab) => tab.targetId !== "protected"),
+              { verifiedScope: false },
+            )
+          : tabs;
+      },
+      async browserTabIds() {
+        return new Set(
+          [...fixture.tabs.keys()].filter((id) => !hide || id !== "protected"),
+        );
+      },
+    });
+    const own = await openTestPage(task, "https://example.test/agent");
+    fixture.addExternalTab("protected", "https://example.test/unsaved");
+    const protectedTab = (await task.tabs()).find(
+      (tab) => tab.targetId === "protected",
+    );
+    hide = true;
+
+    const result = await task.finish({ keep: [] });
+    assert.equal(result.closedSpace, false);
+    assert.deepEqual(result.closedManagedLabels, [own.label]);
+    assert.deepEqual(result.keptManagedLabels, [protectedTab.label]);
+    assert.deepEqual(lifecycleCalls, ["finish"]);
+    assert.ok(fixture.tabs.has("protected"));
+  });
+});
+
 test("a protected Page confirmed gone by the browser no longer prevents finish", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];
@@ -2242,8 +2279,9 @@ test("observing user control revokes old Pages and captures the handback only on
     const inventory = await task.tabs();
     assert.equal(
       inventory.find((item) => item.targetId === "later-tab").openedBy,
-      "agent",
+      "unknown",
     );
+    assert.equal((await ledger.read(7)).userControlPending, false);
   });
 });
 
@@ -2643,7 +2681,7 @@ test("an unhandled popup is reported in the status line instead of a separate bl
     assert.doesNotMatch(output, /\[ego-browser:pages\]/);
     assert.match(
       output,
-      /\[7 "research" ready: p1 "https:\/\/example\.test\/source", p2 "https:\/\/example\.test\/popup" \(new from p1\)\]\n$/,
+      /\[7 "research" ready: p1 "https:\/\/example\.test\/source", p2 "https:\/\/example\.test\/popup" \(user, new from p1\)\]\n$/,
     );
   });
 });
@@ -9597,7 +9635,7 @@ test("newPage never closes a managed page when native returns its target again",
   });
 });
 
-test("an input action without a popup skips tab polling and settle delays", async () => {
+test("an input action without a popup reads only the baseline and skips settle delays", async () => {
   await withFixture(async (fixture) => {
     let tabListCalls = 0;
     const task = taskForRound(fixture, "round-a", {
@@ -9614,7 +9652,7 @@ test("an input action without a popup skips tab polling and settle delays", asyn
     const receipt = await page.click("#plain-button");
 
     assert.deepEqual(receipt, {});
-    assert.equal(tabListCalls, 0, "no popup means no tab list round trips");
+    assert.equal(tabListCalls, 1, "no popup means no post-action inventory");
     assert.deepEqual(
       fixture.sleepDurations.slice(sleepsBefore),
       [],
@@ -9716,37 +9754,48 @@ test("without target discovery the action boundary falls back to tab polling", a
   });
 });
 
-test("polling does not adopt a browser tab absent only from its initial scoped inventory", async () => {
-  await withFixture(async (fixture) => {
-    fixture.setTargetDiscovery(false);
-    const listTabs = fixture.services.listTabs;
-    let seen = false;
-    fixture.services.listTabs = async () => {
-      const tabs = await listTabs();
-      return seen ? tabs : tabs.filter((tab) => tab.targetId !== "target-user");
-    };
-    const cdp = fixture.services.cdp;
-    fixture.services.cdp = async (method, ...args) => {
-      if (method === "Input.dispatchMouseEvent") seen = true;
-      return cdp(method, ...args);
-    };
-    const lifecycleCalls = [];
-    const { task } = finishFixtureTask(fixture, lifecycleCalls);
-    const page = await openTestPage(task, "https://example.test/source");
-    fixture.addExternalTab("target-user", "https://example.test/existing", {
-      openerId: page.targetId,
+for (const discovery of [true, false]) {
+  test(`popup detection (discovery=${discovery}) does not adopt an existing tab omitted from its initial scope`, async () => {
+    await withFixture(async (fixture) => {
+      fixture.setTargetDiscovery(discovery);
+      const listTabs = fixture.services.listTabs;
+      let seen = false;
+      fixture.services.listTabs = async () => {
+        const tabs = await listTabs();
+        return seen
+          ? tabs
+          : tabs.filter((tab) => tab.targetId !== "target-user");
+      };
+      const cdp = fixture.services.cdp;
+      let openerId;
+      fixture.services.cdp = async (method, ...args) => {
+        if (method === "Input.dispatchMouseEvent") {
+          seen = true;
+          fixture.emitBrowserEvent("Target.targetCreated", {
+            targetInfo: { targetId: "target-user", type: "page", openerId },
+          });
+        }
+        return cdp(method, ...args);
+      };
+      const lifecycleCalls = [];
+      const { task } = finishFixtureTask(fixture, lifecycleCalls);
+      const page = await openTestPage(task, "https://example.test/source");
+      openerId = page.targetId;
+      fixture.addExternalTab("target-user", "https://example.test/existing", {
+        openerId: page.targetId,
+      });
+      assert.deepEqual(await page.click("#plain-button"), {});
+      assert.equal(seen, true);
+      assert.equal(
+        (await task.tabs()).find((tab) => tab.targetId === "target-user")
+          .openedBy,
+        "unknown",
+      );
+      assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+      assert.equal(fixture.tabs.has("target-user"), true);
     });
-    assert.deepEqual(await page.click("#plain-button"), {});
-    assert.equal(seen, true);
-    assert.equal(
-      (await task.tabs()).find((tab) => tab.targetId === "target-user")
-        .openedBy,
-      "unknown",
-    );
-    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
-    assert.equal(fixture.tabs.has("target-user"), true);
   });
-});
+}
 
 test("target discovery does not attribute a scoped tab with no opener", async () => {
   await withFixture(async (fixture) => {

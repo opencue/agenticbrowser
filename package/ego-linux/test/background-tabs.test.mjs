@@ -137,7 +137,7 @@ it("distinguishes a verified isolated inventory from a browser-wide fallback", a
 
   targets.shift();
   const fallback = await tabs.listTabs();
-  assert.equal(fallback.verifiedScope, undefined);
+  assert.equal(fallback.verifiedScope, false);
   assert.equal(fallback.scopeFallback, true);
 });
 
@@ -164,7 +164,7 @@ it("verifies shared-profile inventory only when every tracked tab is visible", a
 
   targets.shift();
   const partial = await tabs.listTabs();
-  assert.equal(partial.verifiedScope, undefined);
+  assert.equal(partial.verifiedScope, false);
   assert.equal(partial.scopeFallback, undefined);
   assert.deepEqual(
     partial.tabs.map((tab) => tab.targetId),

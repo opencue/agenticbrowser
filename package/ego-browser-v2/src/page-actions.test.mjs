@@ -563,6 +563,8 @@ test("hit test allows clicks between a label and its associated control", () => 
   const linkSpan = makeNode({ tagName: "SPAN", parentElement: termsLink });
   assert.equal(runHitTest(checkbox, termsLink), termsLink);
   assert.equal(runHitTest(checkbox, linkSpan), linkSpan);
+  const labelText = makeNode({ tagName: "SPAN", parentElement: termsLabel });
+  assert.equal(runHitTest(labelText, checkbox), checkbox);
   assert.equal(runHitTest(termsLabel, termsLink), termsLink);
   assert.equal(runHitTest(termsLabel, linkSpan), linkSpan);
   assert.equal(runHitTest(label, span), null);

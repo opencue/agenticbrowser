@@ -336,6 +336,30 @@ test("a queued operation that aborts never selects its space", async () => {
   assert.deepEqual(log, ["select:1", "start:busy", "end:busy"]);
 });
 
+test("abort during native selection prevents Page attachment and the callback", async () => {
+  const selecting = deferred();
+  const selected = deferred();
+  const gate = new NativeOperationGate({
+    async selectSpace() {
+      selecting.resolve();
+      await selected.promise;
+    },
+    async ensureSession() {
+      assert.fail("an aborted operation must not attach a Page");
+    },
+  });
+  const controller = new AbortController();
+  const pending = gate.withPage(
+    { spaceId: 7, targetId: "target-waiting" },
+    () => assert.fail("an aborted operation must not invoke its callback"),
+    { signal: controller.signal },
+  );
+  await selecting.promise;
+  controller.abort();
+  selected.resolve();
+  await assert.rejects(pending, { name: "AbortError" });
+});
+
 test("nested Page work cannot upgrade or outgrow its shared lease", async () => {
   const log = [];
   const gate = recordingGate(log);

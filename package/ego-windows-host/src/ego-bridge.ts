@@ -115,7 +115,8 @@ export function createEgoBridge(options: BridgeOptions) {
       }
       const trackedBefore = new Set(space.targetIds);
       const { targetInfos } = await hostConnection.request("Target.getTargets");
-      if (!Array.isArray(targetInfos)) return { tabs: [] };
+      if (!Array.isArray(targetInfos))
+        return { tabs: [], verifiedScope: false };
       const pages = targetInfos.filter((t) => t.type === "page");
       const live = new Set(pages.map((page) => page.targetId));
       // Absence from a list is not proof of closure. Verify each missing ID
@@ -143,7 +144,7 @@ export function createEgoBridge(options: BridgeOptions) {
       );
       const current = registry.current();
       if (current?.id !== space.id || current.ownership !== "agent") {
-        return { tabs: [] };
+        return { tabs: [], verifiedScope: false };
       }
       const tracked = new Set(current.targetIds);
       const verifiedScope = [...tracked].every((id) => live.has(id));
@@ -160,7 +161,7 @@ export function createEgoBridge(options: BridgeOptions) {
       if (tabs.length > 0 && !tabs.some((tab) => tab.active)) {
         tabs[tabs.length - 1].active = true;
       }
-      return { tabs, ...(verifiedScope ? { verifiedScope: true } : {}) };
+      return { tabs, verifiedScope };
     },
 
     async createTab(url = "about:blank") {
