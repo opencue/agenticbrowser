@@ -5,11 +5,17 @@
  * blocks on snapshot / page-domain CDP.
  */
 
-import type { CdpBridge } from "./cdp-bridge.js";
+import { randomUUID } from "node:crypto";
+import type { CdpBridge, CdpPageTarget } from "./cdp-bridge.js";
 import { makeEgoError } from "./errors.js";
 import type { RpcEvent } from "./rpc.js";
 import { snapshotPage, type SnapshotOptions } from "./snapshot-engine.js";
-import type { SpaceManager } from "./space-manager.js";
+import {
+  USER_SPACE_ID,
+  type PrunedSpace,
+  type Space,
+  type SpaceManager,
+} from "./space-manager.js";
 
 /** Browser-level CDP domains that remain allowed under user control. */
 function isBrowserLevelMethod(method: string): boolean {
@@ -28,6 +34,12 @@ export type EgoRuntimeDeps = {
 
 export type EgoRuntime = {
   handle(method: string, params?: any): Promise<any>;
+  listReconciledTabs(): Promise<CdpPageTarget[]>;
+  closeSpace(
+    id: number,
+    eligible?: () => boolean,
+    reason?: PrunedSpace["reason"],
+  ): Promise<boolean>;
   /** Subscribe to runtime-pushed events (cdp.message, cdp.sendError). */
   onEvent(handler: (ev: RpcEvent) => void): () => void;
   /**
@@ -35,6 +47,12 @@ export type EgoRuntime = {
    * Call after connect / reconnect. Returns unsubscribe.
    */
   attachCdpForwarding(): () => void;
+};
+
+export type FinishCloseGuard = {
+  spaceId: number;
+  targetIds: string[];
+  blankTargetIds: string[];
 };
 
 function normalizeMethod(method: string): string {
@@ -67,6 +85,9 @@ function publicSpace(space: {
  */
 export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   const eventHandlers = new Set<(ev: RpcEvent) => void>();
+  const pendingTabCreates = new Map<number, number>();
+  const closingOpeners = new Map<string, number>();
+  const popupAncestry = new Map<string, PopupAncestry>();
   let detachCdp: (() => void) | undefined;
 
   function emit(ev: RpcEvent): void {
@@ -119,10 +140,110 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     });
   }
 
-  async function listTabs(): Promise<{ tabs: any[] }> {
-    const all = await deps.getCdp().listPageTargets();
+  async function targetIsGone(
+    cdp: CdpBridge,
+    targetId: string,
+  ): Promise<boolean> {
+    try {
+      await cdp.send("Target.getTargetInfo", { targetId });
+    } catch (error) {
+      return (
+        error instanceof Error &&
+        error.message ===
+          "CDP error for Target.getTargetInfo: No target with given id found"
+      );
+    }
+    return false;
+  }
+
+  type PopupAncestry = Pick<
+    CdpPageTarget,
+    "targetId" | "openerId" | "openerFrameId"
+  >;
+  function rememberPopup({ targetId, openerId, openerFrameId }: PopupAncestry) {
+    if (!openerId && !openerFrameId) return;
+    const previous = popupAncestry.get(targetId);
+    popupAncestry.set(targetId, {
+      targetId,
+      openerFrameId: openerFrameId ?? previous?.openerFrameId,
+      openerId: previous?.openerId ?? openerId,
+    });
+  }
+
+  function trackPopups(targets: PopupAncestry[] = []): void {
+    // Keep only unresolved ancestry, including evidence from previous RPCs.
+    for (const tab of targets) rememberPopup(tab);
+    // CDP does not promise that an opener precedes its child in the list.
+    let updated = true;
+    while (updated) {
+      updated = false;
+      for (const {
+        targetId,
+        openerId,
+        openerFrameId,
+      } of popupAncestry.values()) {
+        if (deps.spaceManager.spaceIdForTarget(targetId) !== null) {
+          popupAncestry.delete(targetId);
+          continue;
+        }
+        const ownerFor = (id?: string) =>
+          id
+            ? (deps.spaceManager.spaceIdForTarget(id) ?? closingOpeners.get(id))
+            : undefined;
+        // Chrome may replace openerId with a living ancestor. The original
+        // main-frame token still identifies the opener after it closes.
+        const owner = ownerFor(openerFrameId) ?? ownerFor(openerId);
+        if (owner !== undefined && deps.spaceManager.get(owner)) {
+          deps.spaceManager.trackPopup(targetId, owner);
+          popupAncestry.delete(targetId);
+          updated = true;
+        }
+      }
+    }
+  }
+
+  function removeClosedSpace(id: number, reason?: PrunedSpace["reason"]) {
+    deps.spaceManager.close(id, reason);
+    for (const [targetId, spaceId] of closingOpeners) {
+      if (spaceId === id) closingOpeners.delete(targetId);
+    }
+  }
+
+  function rememberClosedTarget(targetId: string): void {
+    const owner = deps.spaceManager.spaceIdForTarget(targetId);
+    if (owner !== null) closingOpeners.set(targetId, owner);
+    popupAncestry.delete(targetId);
+    deps.spaceManager.untrackTarget(targetId);
+  }
+
+  async function listReconciledTabs() {
+    const cdp = deps.getCdp();
+    const tracked = deps.spaceManager
+      .list()
+      .flatMap((space) => space.targetIds);
+    const all = await cdp.listPageTargets();
+    trackPopups(all);
+    const visible = new Set(all.map(({ targetId }) => targetId));
+    await Promise.all(
+      tracked
+        .filter((id) => !visible.has(id))
+        .map(async (id) => {
+          if (await targetIsGone(cdp, id)) rememberClosedTarget(id);
+        }),
+    );
     deps.spaceManager.reconcileTargets(all);
-    const allowed = new Set(deps.spaceManager.targetsForSelected());
+    return all;
+  }
+
+  async function listTabs(): Promise<{ tabs: any[]; verifiedScope: boolean }> {
+    const all = await listReconciledTabs();
+    const selected = deps.spaceManager.selected();
+    const visible = new Set(all.map(({ targetId }) => targetId));
+    const verifiedScope =
+      selected !== null &&
+      !pendingTabCreates.has(selected.id) &&
+      selected.targetIds.every((id) => visible.has(id));
+    const allowed = new Set(selected?.targetIds);
     const filtered = all.filter((t) => allowed.has(t.targetId));
     const activeTargetId = deps.spaceManager.activeTargetForSelected();
     const fallbackTargetId = filtered.at(-1)?.targetId;
@@ -133,11 +254,12 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       active: t.targetId === (activeTargetId ?? fallbackTargetId),
       index,
     }));
-    return { tabs };
+    return { tabs, verifiedScope };
   }
 
   async function createTab(params: { url?: string } = {}): Promise<{
     targetId: string;
+    created: true;
   }> {
     const selected = deps.spaceManager.selected();
     if (!selected) {
@@ -150,9 +272,27 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       typeof params?.url === "string" && params.url !== ""
         ? params.url
         : "about:blank";
-    const targetId = await deps.getCdp().createTarget(url);
-    deps.spaceManager.assignTarget(targetId);
-    return { targetId };
+    const cdp = deps.getCdp();
+    pendingTabCreates.set(
+      selected.id,
+      (pendingTabCreates.get(selected.id) ?? 0) + 1,
+    );
+    try {
+      const targetId = await cdp.createTarget(url);
+      try {
+        deps.spaceManager.assignTarget(targetId, selected.id);
+      } catch (error) {
+        await cdp
+          .send("Target.closeTarget", { targetId })
+          .catch(() => undefined);
+        throw error;
+      }
+      return { targetId, created: true };
+    } finally {
+      const remaining = (pendingTabCreates.get(selected.id) ?? 1) - 1;
+      if (remaining === 0) pendingTabCreates.delete(selected.id);
+      else pendingTabCreates.set(selected.id, remaining);
+    }
   }
 
   async function snapshot(params: SnapshotOptions = {}): Promise<{
@@ -241,7 +381,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   }
 
   async function listTaskSpaces() {
-    deps.spaceManager.reconcileTargets(await deps.getCdp().listPageTargets());
+    await listReconciledTabs();
     return { taskSpaces: deps.spaceManager.listPublic() };
   }
 
@@ -311,23 +451,326 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   }
 
   async function closeTaskSpace() {
-    if (!deps.spaceManager.selected()) {
+    const selected = deps.spaceManager.selected();
+    if (!selected) {
       throw makeEgoError(
         "EGO_TASK_SPACE_NOT_SELECTED",
         "task space not selected",
       );
     }
-    const targetIds = deps.spaceManager.closeSelected();
-    // Best-effort close page targets in Chrome
-    const cdp = deps.getCdp();
-    for (const targetId of targetIds) {
-      try {
-        await cdp.send("Target.closeTarget", { targetId });
-      } catch {
-        // ignore close failures
-      }
+    if (selected.ownership !== "agent" || selected.id === USER_SPACE_ID) {
+      throw makeEgoError(
+        "EGO_TASK_SPACE_USER_IN_CONTROL",
+        "task space is under user control; claim or takeOver before closing",
+      );
+    }
+    if (
+      !(await closeSpace(
+        selected.id,
+        () => deps.spaceManager.selected()?.id === selected.id,
+      ))
+    ) {
+      throw makeEgoError(
+        "EGO_OPERATION_FAILED",
+        "Some task space tabs could not be closed. Try again.",
+      );
     }
     return { done: true };
+  }
+
+  async function closeSpace(
+    id: number,
+    eligible = () => true,
+    reason?: PrunedSpace["reason"],
+  ): Promise<boolean> {
+    const initial = deps.spaceManager.get(id);
+    if (!initial || id === USER_SPACE_ID) return false;
+    const owner = initial.ownership;
+    const current = () => {
+      const space = deps.spaceManager.get(id);
+      return space?.ownership === owner &&
+        !pendingTabCreates.has(id) &&
+        eligible()
+        ? space
+        : null;
+    };
+    const initialTargets = new Set(initial.targetIds);
+    await listReconciledTabs();
+    const space = current();
+    if (!space || !space.targetIds.every((id) => initialTargets.has(id)))
+      return false;
+    const expected = new Set(space.targetIds);
+    const blanks =
+      reason === "abandoned" ? new Set(expected) : new Set<string>();
+    return closeSpaceTargets(id, expected, blanks, current, reason);
+  }
+
+  async function closeSpaceTargets(
+    spaceId: number,
+    expected: Set<string>,
+    blanks: Set<string>,
+    current: () => Space | null,
+    reason?: PrunedSpace["reason"],
+  ): Promise<boolean> {
+    const cdp = deps.getCdp();
+    const inventoryMatches = async () => {
+      const all = await cdp.listPageTargets();
+      trackPopups(all);
+      const live = new Map(all.map((tab) => [tab.targetId, tab]));
+      return [...expected].every(
+        (id) =>
+          live.has(id) &&
+          (!blanks.has(id) || live.get(id)?.url === "about:blank"),
+      );
+    };
+    const scopeMatches = () => {
+      // Reconcile together: replay can announce descendants before parents.
+      trackPopups();
+      const space = current();
+      return (
+        space?.targetIds.length === expected.size &&
+        space.targetIds.every((id) => expected.has(id))
+      );
+    };
+    const isBlank = async (targetId: string) => {
+      const info = await cdp
+        .send("Target.getTargetInfo", { targetId })
+        .catch(() => undefined);
+      return info?.targetInfo?.url === "about:blank";
+    };
+    const requestBlankClose = async (targetId: string) => {
+      const sessionId = await cdp.attach(targetId).catch(() => undefined);
+      if (!sessionId) return false;
+      const pauseTimeoutMs = 500;
+      const source = `ego-finish-guard://${randomUUID()}`;
+      let context: number | undefined;
+      let scriptId: string | undefined;
+      let ownedFrame: string | undefined;
+      let seenPause = false;
+      let signalPause: (result?: string) => void = () => {};
+      const paused = new Promise<string | undefined>((resolve) => {
+        signalPause = resolve;
+      });
+      const stop = cdp.onEvent((event) => {
+        if (event.sessionId !== sessionId) return;
+        const params = event.params;
+        if (
+          event.method === "Debugger.scriptParsed" &&
+          context !== undefined &&
+          params?.executionContextId === context &&
+          params?.url === source
+        ) {
+          scriptId = params.scriptId;
+        } else if (event.method === "Debugger.paused") {
+          seenPause = true;
+          const top = params?.callFrames?.[0];
+          ownedFrame =
+            scriptId && top?.location?.scriptId === scriptId
+              ? top.callFrameId
+              : undefined;
+          signalPause(ownedFrame);
+        } else if (event.method === "Debugger.resumed") {
+          ownedFrame = undefined;
+        }
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const { frameTree } = await cdp.send(
+          "Page.getFrameTree",
+          {},
+          sessionId,
+        );
+        const { executionContextId } = await cdp.send(
+          "Page.createIsolatedWorld",
+          { frameId: frameTree.frame.id, worldName: "ego.finish.guard" },
+          sessionId,
+        );
+        if (!Number.isSafeInteger(executionContextId) || !scopeMatches())
+          return false;
+        context = executionContextId;
+        await cdp.send("Debugger.enable", {}, sessionId, pauseTimeoutMs);
+        if (seenPause || !scopeMatches()) return false;
+        // Inspect closed shadow roots while page scripts are paused. A probe
+        // in an isolated world identifies our own pause by script and frame.
+        const probe = cdp
+          .send(
+            "Runtime.evaluate",
+            {
+              contextId: context,
+              expression: `debugger;\n//# sourceURL=${source}`,
+            },
+            sessionId,
+            pauseTimeoutMs,
+          )
+          .then(
+            () => undefined,
+            () => undefined,
+          );
+        timer = setTimeout(signalPause, pauseTimeoutMs);
+        const callFrameId = await Promise.race([paused, probe]);
+        if (!callFrameId || ownedFrame !== callFrameId) return false;
+        const { root } = await cdp.send(
+          "DOM.getDocument",
+          { depth: 2, pierce: true },
+          sessionId,
+          pauseTimeoutMs,
+        );
+        const html = root?.children?.[0];
+        const [head, body] = html?.children ?? [];
+        if (
+          html?.nodeName !== "HTML" ||
+          head?.nodeName !== "HEAD" ||
+          body?.nodeName !== "BODY" ||
+          [html, head, body].some((node) => node.shadowRoots?.length)
+        )
+          return false;
+        if (ownedFrame !== callFrameId || !scopeMatches()) return false;
+        // Evaluating on the paused frame also refuses a stale pause after resume.
+        const reply = await cdp
+          .send(
+            "Debugger.evaluateOnCallFrame",
+            {
+              callFrameId,
+              expression: `location.href === "about:blank" &&
+                document.childNodes.length === 1 &&
+                document.documentElement?.childNodes.length === 2 &&
+                document.documentElement.attributes.length === 0 &&
+                document.head?.attributes.length === 0 && !document.head.hasChildNodes() &&
+                document.body?.attributes.length === 0 && !document.body.hasChildNodes() &&
+                !document.documentElement.shadowRoot && !document.head.shadowRoot && !document.body.shadowRoot &&
+                document.adoptedStyleSheets.length === 0 &&
+                (window.close(), window.closed)`,
+              returnByValue: true,
+            },
+            sessionId,
+            pauseTimeoutMs,
+          )
+          .catch(() => undefined);
+        return reply?.result?.value !== false;
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+        if (ownedFrame) {
+          await cdp
+            .send("Debugger.resume", {}, sessionId, pauseTimeoutMs)
+            .catch(() => {});
+        }
+        stop();
+        await cdp
+          .send(
+            "Target.detachFromTarget",
+            { sessionId },
+            undefined,
+            pauseTimeoutMs,
+          )
+          .catch(() => {});
+      }
+    };
+    if (!scopeMatches()) return false;
+    const stopWatching = cdp.onEvent((msg) => {
+      if (
+        msg.method !== "Target.targetCreated" &&
+        msg.method !== "Target.targetInfoChanged"
+      )
+        return;
+      const tab = msg.params?.targetInfo;
+      if (tab?.type === "page" && typeof tab.targetId === "string")
+        rememberPopup(tab);
+    });
+    const discoverySessions: string[] = [];
+    const startDiscovery = async () => {
+      const { sessionId } = await cdp.send("Target.attachToBrowserTarget");
+      if (typeof sessionId !== "string" || !sessionId) return false;
+      discoverySessions.push(sessionId);
+      await cdp.send(
+        "Target.setDiscoverTargets",
+        {
+          discover: true,
+          filter: [{ type: "page" }],
+        },
+        sessionId,
+      );
+      return true;
+    };
+    try {
+      // Observe a popup even if a concurrent bulk list is incomplete. A space
+      // that never contained a tab has no opener to watch.
+      if (
+        (expected.size > 0 || [...closingOpeners.values()].includes(spaceId)) &&
+        !(await startDiscovery())
+      )
+        return false;
+      if (!(await inventoryMatches()) || !scopeMatches()) return false;
+      for (const targetId of blanks) {
+        if (!(await isBlank(targetId))) return false;
+      }
+      for (const targetId of [
+        ...blanks,
+        ...[...expected].filter((id) => !blanks.has(id)),
+      ]) {
+        if (!(await inventoryMatches())) return false;
+        if (blanks.has(targetId) && !(await isBlank(targetId))) return false;
+        if (!scopeMatches()) return false;
+        // Keep attribution across failed or partial inventories and retries.
+        closingOpeners.set(targetId, spaceId);
+        if (blanks.has(targetId)) {
+          if (!(await requestBlankClose(targetId))) return false;
+        } else {
+          await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+        }
+        // An acknowledgement or a missing entry in a bulk list isn't proof.
+        const deadline = Date.now() + 500;
+        while (!(await targetIsGone(cdp, targetId))) {
+          if (Date.now() >= deadline) return false;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        rememberClosedTarget(targetId);
+        expected.delete(targetId);
+      }
+      if (!(await inventoryMatches()) || !scopeMatches()) return false;
+      if ([...closingOpeners.values()].includes(spaceId)) {
+        // Discovery on a fresh browser session replays existing pages before
+        // replying, even when the ordinary list or the root events lag.
+        if (!(await startDiscovery())) return false;
+      }
+      if (!scopeMatches()) return false;
+      removeClosedSpace(spaceId, reason);
+      return true;
+    } finally {
+      stopWatching();
+      trackPopups();
+      await Promise.all(
+        discoverySessions.map((sessionId) =>
+          cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {}),
+        ),
+      );
+    }
+  }
+
+  async function closeTaskSpaceIfUnchanged(guard: FinishCloseGuard) {
+    const notClosed = { closed: false };
+    if (
+      !Array.isArray(guard.targetIds) ||
+      !Array.isArray(guard.blankTargetIds) ||
+      guard.spaceId === USER_SPACE_ID
+    ) {
+      return notClosed;
+    }
+    const expected = new Set(guard.targetIds);
+    const blanks = new Set(guard.blankTargetIds);
+    const current = () => {
+      const selected = deps.spaceManager.selected();
+      return selected?.ownership === "agent" &&
+        selected.id === guard.spaceId &&
+        !pendingTabCreates.has(guard.spaceId)
+        ? selected
+        : null;
+    };
+    if (![...blanks].every((id) => expected.has(id))) return notClosed;
+    return {
+      closed: await closeSpaceTargets(guard.spaceId, expected, blanks, current),
+    };
   }
 
   async function presentTaskSpace(params: { id?: number } = {}): Promise<{
@@ -347,8 +790,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     }
 
     const cdp = deps.getCdp();
-    const allTargets = await cdp.listPageTargets();
-    deps.spaceManager.reconcileTargets(allTargets);
+    const allTargets = await listReconciledTabs();
     const space = deps.spaceManager
       .list()
       .find((candidate) => candidate.id === spaceId);
@@ -458,6 +900,8 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         return completeTaskSpace();
       case "closeTaskSpace":
         return closeTaskSpace();
+      case "closeTaskSpaceIfUnchanged":
+        return closeTaskSpaceIfUnchanged(params);
       case "handOffTaskSpace":
         return handOffTaskSpace();
       case "presentTaskSpace":
@@ -480,5 +924,11 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     }
   }
 
-  return { handle, onEvent, attachCdpForwarding };
+  return {
+    handle,
+    listReconciledTabs,
+    closeSpace,
+    onEvent,
+    attachCdpForwarding,
+  };
 }

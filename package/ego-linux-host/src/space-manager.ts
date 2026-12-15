@@ -85,9 +85,7 @@ export type SpaceManagerOptions = {
 
 export type PrunedSpace = {
   id: number;
-  name: string;
   reason: "abandoned" | "idle";
-  targetIds: string[];
 };
 
 export type UseResult =
@@ -101,7 +99,7 @@ type PersistShape = {
   events?: SpaceEvent[];
 };
 
-const USER_SPACE_ID = 1;
+export const USER_SPACE_ID = 1;
 
 function bootstrapUserSpace(now = Date.now()): Space {
   return {
@@ -266,7 +264,9 @@ export class SpaceManager {
     };
     await mkdir(dirname(this.persistPath), { recursive: true });
 
-    const op = this.saveQueue.then(() => writePersistAtomically(this.persistPath!, payload));
+    const op = this.saveQueue.then(() =>
+      writePersistAtomically(this.persistPath!, payload),
+    );
     this.saveQueue = op.catch(() => {
       // keep the queue alive; callers keep own failure handling
     });
@@ -279,7 +279,9 @@ export class SpaceManager {
   }
 
   /** Public records without targetIds (ego listTaskSpaces shape). */
-  listPublic(): Array<Omit<Space, "targetIds"> & { recentTabTitles?: string[] }> {
+  listPublic(): Array<
+    Omit<Space, "targetIds"> & { recentTabTitles?: string[] }
+  > {
     return this.spaces.map((s) => {
       const { targetIds: _t, ...rest } = s;
       return {
@@ -405,7 +407,7 @@ export class SpaceManager {
     return this.close(this.selectedId);
   }
 
-  close(id: number): string[] {
+  close(id: number, pruneReason?: PrunedSpace["reason"]): string[] {
     const space = this.findSpace(id);
     if (!space) {
       if (this.selectedId === id) this.selectedId = null;
@@ -421,8 +423,17 @@ export class SpaceManager {
     }
     this.spaces = this.spaces.filter((s) => s.id !== space.id);
     if (this.selectedId === id) this.selectedId = null;
-    this.record("space.closed", space.id, space.name);
+    this.record(
+      pruneReason ? `space.pruned.${pruneReason}` : "space.closed",
+      space.id,
+      space.name,
+    );
     return targetIds;
+  }
+
+  get(id: number): Space | null {
+    const space = this.findSpace(id);
+    return space ? cloneSpace(space) : null;
   }
 
   selected(): Space | null {
@@ -472,6 +483,14 @@ export class SpaceManager {
     this.record("tab.assigned", dest.id, targetId);
   }
 
+  trackPopup(targetId: string, spaceId: number): void {
+    const space = this.findSpace(spaceId);
+    if (!space || this.spaceIdForTarget(targetId) !== null) return;
+    space.targetIds.push(targetId);
+    this.touch(space);
+    this.record("tab.assigned", spaceId, targetId);
+  }
+
   targetsForSelected(): string[] {
     const space = this.selectedSpace();
     return space ? [...space.targetIds] : [];
@@ -489,7 +508,8 @@ export class SpaceManager {
 
   private activeTargetForSpace(space: Space): string | null {
     if (!space) return null;
-    return space.activeTargetId && space.targetIds.includes(space.activeTargetId)
+    return space.activeTargetId &&
+      space.targetIds.includes(space.activeTargetId)
       ? space.activeTargetId
       : (space.targetIds.at(-1) ?? null);
   }
@@ -497,36 +517,32 @@ export class SpaceManager {
   setActiveTarget(targetId: string, spaceId?: number): void {
     const space = this.findSpace(spaceId ?? this.selectedId ?? -1);
     if (!space || !space.targetIds.includes(targetId)) {
-      throw Object.assign(new Error(`target not in selected task space: ${targetId}`), {
-        error_code: "EGO_TAB_NOT_IN_TASK_SPACE",
-      });
+      throw Object.assign(
+        new Error(`target not in selected task space: ${targetId}`),
+        {
+          error_code: "EGO_TAB_NOT_IN_TASK_SPACE",
+        },
+      );
     }
     space.activeTargetId = targetId;
     this.touch(space);
     this.record("tab.activated", space.id, targetId);
   }
 
-  /** Refresh tab metadata and remove target ids Chrome no longer reports. */
+  /** Refresh metadata without treating a partial observation as a close. */
   reconcileTargets(
     targets: Array<{ targetId: string; title?: string; url?: string }>,
   ): void {
     const live = new Map(targets.map((target) => [target.targetId, target]));
     const now = this.now();
     for (const space of this.spaces) {
-      const kept = space.targetIds.filter((targetId) => live.has(targetId));
-      if (kept.length !== space.targetIds.length) {
-        space.targetIds = kept;
-      }
-      if (space.activeTargetId && !kept.includes(space.activeTargetId)) {
-        space.activeTargetId = kept.at(-1);
-      }
-      const titles = kept
+      const titles = space.targetIds
         .map((targetId) => live.get(targetId)?.title ?? "")
         .filter(Boolean);
       space.recentTabTitles = titles;
       if (
         space.lastContentAt === undefined &&
-        kept.some((targetId) => {
+        space.targetIds.some((targetId) => {
           const url = live.get(targetId)?.url ?? "";
           return Boolean(url) && url !== "about:blank";
         })
@@ -537,14 +553,13 @@ export class SpaceManager {
     }
   }
 
-  /** Remove agent-owned spaces that never started or were left idle. */
-  prune(options: {
+  /** Identify stale spaces; the host must verify closure before removing them. */
+  pruneCandidates(options: {
     abandonedAfterMs: number;
     idleAfterMs: number;
   }): PrunedSpace[] {
     const now = this.now();
-    const removed: PrunedSpace[] = [];
-    const kept: Space[] = [];
+    const candidates: PrunedSpace[] = [];
     for (const space of this.spaces) {
       const protectedSpace =
         space.id === USER_SPACE_ID ||
@@ -565,20 +580,10 @@ export class SpaceManager {
           reason = "idle";
         }
       }
-      if (!reason) {
-        kept.push(space);
-        continue;
-      }
-      removed.push({
-        id: space.id,
-        name: space.name,
-        reason,
-        targetIds: [...space.targetIds],
-      });
-      this.record(`space.pruned.${reason}`, space.id, space.name);
+      if (!reason) continue;
+      candidates.push({ id: space.id, reason });
     }
-    this.spaces = kept;
-    return removed;
+    return candidates;
   }
 
   listEvents(limit = 100): SpaceEvent[] {
@@ -606,6 +611,17 @@ export class SpaceManager {
       if (s.targetIds.includes(targetId)) return s.id;
     }
     return null;
+  }
+
+  untrackTarget(targetId: string): void {
+    const space = this.spaces.find(({ targetIds }) =>
+      targetIds.includes(targetId),
+    );
+    if (!space) return;
+    space.targetIds = space.targetIds.filter((id) => id !== targetId);
+    if (space.activeTargetId === targetId) {
+      space.activeTargetId = space.targetIds.at(-1);
+    }
   }
 
   /** Assign unknown targets to the user space (id 1). Known targets unchanged. */

@@ -142,13 +142,13 @@ test("prunes abandoned and idle agent spaces but protects selected and user spac
   sm.use(selected.id);
 
   now = 31 * 60_000;
-  const removed = sm.prune({
+  const candidates = sm.pruneCandidates({
     abandonedAfterMs: 2 * 60_000,
     idleAfterMs: 30 * 60_000,
   });
 
   assert.deepEqual(
-    removed.map(({ id, reason }) => [id, reason]),
+    candidates.map(({ id, reason }) => [id, reason]),
     [
       [abandoned.id, "abandoned"],
       [idle.id, "idle"],
@@ -156,10 +156,11 @@ test("prunes abandoned and idle agent spaces but protects selected and user spac
   );
   assert.ok(sm.list().some((space) => space.id === selected.id));
   assert.ok(sm.list().some((space) => space.id === 1));
-  assert.ok(sm.listEvents().some((event) => event.type === "space.pruned.abandoned"));
+  assert.deepEqual(sm.get(idle.id)?.targetIds, ["idle-tab"]);
+  assert.ok(!sm.listEvents().some((event) => event.type.startsWith("space.pruned.")));
 });
 
-test("reconcileTargets records first content and falls back when the active tab closes", () => {
+test("reconcileTargets records content but doesn't untrack an unobserved tab", () => {
   let now = 5_000;
   const sm = new SpaceManager(undefined, { now: () => now });
   const space = sm.createAgentSpace("reconcile");
@@ -172,6 +173,8 @@ test("reconcileTargets records first content and falls back when the active tab 
     { targetId: "content", title: "Dashboard", url: "https://example.com" },
   ]);
 
+  assert.deepEqual(sm.selected()?.targetIds, ["blank", "content"]);
+  sm.untrackTarget("blank");
   const current = sm.selected();
   assert.deepEqual(current?.targetIds, ["content"]);
   assert.equal(current?.activeTargetId, "content");

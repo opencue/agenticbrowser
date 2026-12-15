@@ -14,10 +14,17 @@ export type CdpPageTarget = {
   title: string;
   url: string;
   type: string;
+  openerId?: string;
+  openerFrameId?: string;
 };
 
 export type CdpBridge = {
-  send(method: string, params?: object, sessionId?: string): Promise<any>;
+  send(
+    method: string,
+    params?: object,
+    sessionId?: string,
+    timeoutMs?: number,
+  ): Promise<any>;
   sendRaw(payload: object): void;
   onEvent(handler: (msg: any) => void): () => void;
   /**
@@ -42,7 +49,12 @@ export type CdpSessionOptions = {
 };
 
 export type CdpSession = {
-  send(method: string, params?: object, sessionId?: string): Promise<any>;
+  send(
+    method: string,
+    params?: object,
+    sessionId?: string,
+    timeoutMs?: number,
+  ): Promise<any>;
   sendRaw(payload: object): void;
   onEvent(handler: (msg: any) => void): () => void;
   /** All parsed incoming messages (id responses and events). */
@@ -67,7 +79,7 @@ export function createCdpSession(
   transport: CdpTransport,
   options: CdpSessionOptions = {},
 ): CdpSession {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let nextId = 1;
   const pending = new Map<number, Pending>();
   const eventHandlers = new Set<(msg: any) => void>();
@@ -129,13 +141,11 @@ export function createCdpSession(
     method: string,
     params?: object,
     sessionId?: string,
+    timeoutMs = defaultTimeoutMs,
   ): Promise<any> {
     if (disposed) {
       return Promise.reject(
-        makeEgoError(
-          "EGO_CDP_CHANNEL_UNAVAILABLE",
-          "CDP session is closed",
-        ),
+        makeEgoError("EGO_CDP_CHANNEL_UNAVAILABLE", "CDP session is closed"),
       );
     }
     const id = nextId++;
@@ -241,8 +251,8 @@ function wrapSessionAsBridge(
   onClose?: () => void | Promise<void>,
 ): CdpBridge {
   return {
-    send: (method, params, sessionId) =>
-      session.send(method, params, sessionId),
+    send: (method, params, sessionId, timeoutMs) =>
+      session.send(method, params, sessionId, timeoutMs),
     sendRaw: (payload) => session.sendRaw(payload),
     onEvent: (handler) => session.onEvent(handler),
     onMessage: (handler) => session.onMessage(handler),
@@ -254,11 +264,16 @@ function wrapSessionAsBridge(
     },
     async listPageTargets() {
       const result = await session.send("Target.getTargets");
-      const infos = (result?.targetInfos ?? []) as Array<{
+      if (!Array.isArray(result?.targetInfos)) {
+        throw new Error("Target.getTargets returned no target inventory");
+      }
+      const infos = result.targetInfos as Array<{
         targetId?: string;
         title?: string;
         url?: string;
         type?: string;
+        openerId?: string;
+        openerFrameId?: string;
       }>;
       return infos
         .filter((t) => t.type === "page")
@@ -267,6 +282,10 @@ function wrapSessionAsBridge(
           title: String(t.title ?? ""),
           url: String(t.url ?? ""),
           type: String(t.type ?? "page"),
+          ...(typeof t.openerId === "string" ? { openerId: t.openerId } : {}),
+          ...(typeof t.openerFrameId === "string"
+            ? { openerFrameId: t.openerFrameId }
+            : {}),
         }));
     },
     async createTarget(url: string) {
@@ -404,10 +423,7 @@ export async function connectCdp(
 
   ws.addEventListener("close", () => {
     session.dispose(
-      makeEgoError(
-        "EGO_CDP_CHANNEL_UNAVAILABLE",
-        "CDP WebSocket closed",
-      ),
+      makeEgoError("EGO_CDP_CHANNEL_UNAVAILABLE", "CDP WebSocket closed"),
     );
   });
 

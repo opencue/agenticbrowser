@@ -33,7 +33,7 @@ import {
 } from "./rpc.js";
 import { SpaceManager } from "./space-manager.js";
 
-export const HOST_VERSION = "2.3.0-linux.2";
+export const HOST_VERSION = "2.3.0-linux.3";
 // macOS sockaddr_un.sun_path is 104 bytes including the trailing NUL.
 const MAX_PORTABLE_UNIX_SOCKET_PATH_BYTES = 103;
 
@@ -229,9 +229,18 @@ export async function startDaemon(
 
   const ensureSession = async (): Promise<string> => {
     const bridge = getCdp();
+    const selectedId = spaceManager.selected()?.id;
+    const stillSelected = () =>
+      spaceManager.selected()?.id === selectedId &&
+      !spaceManager.isPageControlBlocked();
+    const selectionChanged = () =>
+      makeEgoError(
+        "EGO_OPERATION_FAILED",
+        "Task space selection or control changed while attaching. Try again.",
+      );
+    const pages = await runtime.listReconciledTabs();
+    if (!stillSelected()) throw selectionChanged();
     const allowed = new Set(spaceManager.targetsForSelected());
-    const pages = await bridge.listPageTargets();
-    spaceManager.reconcileTargets(pages);
     const inSpace = pages.filter((p) => allowed.has(p.targetId));
     const activeId = spaceManager.activeTargetForSelected();
     const active =
@@ -242,7 +251,17 @@ export async function startDaemon(
         "no tab in selected task space to attach",
       );
     }
-    return bridge.attach(active.targetId);
+    const sessionId = await bridge.attach(active.targetId);
+    if (
+      !stillSelected() ||
+      !spaceManager.targetsForSelected().includes(active.targetId)
+    ) {
+      await bridge
+        .send("Target.detachFromTarget", { sessionId })
+        .catch(() => {});
+      throw selectionChanged();
+    }
+    return sessionId;
   };
 
   const runtime = createEgoRuntime({
@@ -330,19 +349,23 @@ export async function startDaemon(
     const now = Date.now();
     if (!force && now - lastCleanupAt < 5_000) return;
     lastCleanupAt = now;
-    const bridge = getCdp();
-    const live = await bridge.listPageTargets();
-    spaceManager.reconcileTargets(live);
-    const pruned = spaceManager.prune({
+    await runtime.listReconciledTabs();
+    const policy = {
       abandonedAfterMs: config.spaceAbandonedSeconds * 1_000,
       idleAfterMs: config.spaceIdleMinutes * 60_000,
-    });
-    for (const space of pruned) {
-      for (const targetId of space.targetIds) {
-        await bridge.send("Target.closeTarget", { targetId }).catch(() => {});
-      }
+    };
+    const candidates = spaceManager.pruneCandidates(policy);
+    for (const { id, reason } of candidates) {
+      await runtime.closeSpace(
+        id,
+        () =>
+          spaceManager
+            .pruneCandidates(policy)
+            .some((space) => space.id === id && space.reason === reason),
+        reason,
+      );
     }
-    if (pruned.length > 0) await spaceManager.save();
+    if (candidates.length > 0) await spaceManager.save();
   }
 
   async function ensureControlCenter(): Promise<ControlCenter> {
@@ -369,13 +392,14 @@ export async function startDaemon(
       },
       async close(id) {
         await ensureBrowserReady();
-        const targetIds = spaceManager.close(id);
-        for (const targetId of targetIds) {
-          await getCdp()
-            .send("Target.closeTarget", { targetId })
-            .catch(() => {});
-        }
+        const done = await runtime.closeSpace(id);
         await spaceManager.save();
+        if (!done) {
+          throw makeEgoError(
+            "EGO_OPERATION_FAILED",
+            "Some task space tabs could not be closed. Try again.",
+          );
+        }
         return { done: true };
       },
     });
