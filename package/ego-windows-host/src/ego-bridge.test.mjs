@@ -39,6 +39,13 @@ function hostHandler(targets = []) {
     if (method === "Target.getTargets") {
       return { targetInfos: targets };
     }
+    if (method === "Target.getTargetInfo") {
+      const targetInfo = targets.find(
+        (target) => target.targetId === params.targetId,
+      );
+      if (!targetInfo) throw new Error("No target with given id found");
+      return { targetInfo };
+    }
     if (method === "Target.createTarget") {
       const targetId = `target-${++targetCounter}`;
       targets.push({ targetId, type: "page", url: params.url, title: "" });
@@ -47,7 +54,7 @@ function hostHandler(targets = []) {
     if (method === "Target.closeTarget") {
       const index = targets.findIndex((t) => t.targetId === params.targetId);
       if (index >= 0) targets.splice(index, 1);
-      return {};
+      return { success: index >= 0 };
     }
     if (method === "Target.attachToTarget") {
       return { sessionId: "host-sess-1" };
@@ -100,6 +107,193 @@ async function selectFreshSpace(ego, name = "research") {
   await ego.useTaskSpace(created.id);
   return created;
 }
+
+for (const guarded of [false, true]) {
+  test(`pending raw CDP creation defers ${guarded ? "guarded" : "explicit"} close until retry`, async () => {
+    await withBridge(
+      async ({ ego, registry, hostConnection, agentConnection, targets }) => {
+        const { id } = await selectFreshSpace(ego);
+        const [original] = registry.get(id).targetIds;
+        const close = (targetIds) =>
+          guarded
+            ? ego.closeTaskSpaceIfUnchanged({
+                spaceId: id,
+                targetIds,
+                blankTargetIds: [],
+              })
+            : ego.closeTaskSpace();
+
+        ego.sendCDPMessage(
+          JSON.stringify({
+            id: 0,
+            method: "Target.createTarget",
+            params: { url: "about:blank" },
+          }),
+        );
+        const deferred = await close([original]);
+        if (guarded) assert.deepEqual(deferred, { closed: false });
+        else assert.match(deferred.error, /could not be closed/);
+        assert.equal(
+          hostConnection.requests.some(
+            ({ method }) => method === "Target.closeTarget",
+          ),
+          false,
+        );
+        assert.deepEqual(registry.get(id).targetIds, [original]);
+
+        targets.push({
+          targetId: "raw-result",
+          type: "page",
+          url: "about:blank",
+          title: "",
+        });
+        agentConnection.emit(
+          JSON.stringify({ id: 0, result: { targetId: "raw-result" } }),
+        );
+        assert.deepEqual(
+          await close([original, "raw-result"]),
+          guarded ? { closed: true } : {},
+        );
+        assert.equal(registry.get(id), undefined);
+        assert.deepEqual(targets, []);
+      },
+    );
+  });
+}
+
+test("flattened sessions with the same CDP ID keep their own pending creations", async () => {
+  await withBridge(async ({ ego, registry, agentConnection, targets }) => {
+    const first = await selectFreshSpace(ego, "first");
+    const [original] = registry.get(first.id).targetIds;
+    const send = (sessionId) =>
+      ego.sendCDPMessage(
+        JSON.stringify({
+          id: 7,
+          sessionId,
+          method: "Target.createTarget",
+          params: { url: "about:blank" },
+        }),
+      );
+    send("first-session");
+    const second = await selectFreshSpace(ego, "second");
+    const [other] = registry.get(second.id).targetIds;
+    send("second-session");
+    agentConnection.emit(
+      JSON.stringify({
+        id: 7,
+        sessionId: "second-session",
+        error: { code: -32000, message: "Failed to create target" },
+      }),
+    );
+    await ego.useTaskSpace(first.id);
+    assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
+    targets.push({
+      targetId: "first-result",
+      type: "page",
+      url: "about:blank",
+    });
+    agentConnection.emit(
+      JSON.stringify({
+        id: 7,
+        sessionId: "first-session",
+        result: { targetId: "first-result" },
+      }),
+    );
+    assert.deepEqual(registry.get(first.id).targetIds, [
+      original,
+      "first-result",
+    ]);
+    assert.deepEqual(registry.get(second.id).targetIds, [other]);
+    assert.deepEqual(await ego.closeTaskSpace(), {});
+  });
+});
+
+test("direct tab creation protects the space until every creation settles", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const { id } = await selectFreshSpace(ego);
+    const request = hostConnection.request;
+    const resume = [];
+    hostConnection.request = async (method, ...args) => {
+      if (method === "Target.createTarget") {
+        await new Promise((resolve) => resume.push(resolve));
+      }
+      return request(method, ...args);
+    };
+    const first = ego.createTab();
+    const second = ego.createTab();
+    assert.equal(resume.length, 2);
+    const assertDeferred = async () => {
+      assert.deepEqual(
+        await ego.closeTaskSpaceIfUnchanged({
+          spaceId: id,
+          targetIds: [...registry.get(id).targetIds],
+          blankTargetIds: [],
+        }),
+        { closed: false },
+      );
+      assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
+      assert.equal(
+        hostConnection.requests.some(
+          ({ method }) => method === "Target.closeTarget",
+        ),
+        false,
+      );
+    };
+    await assertDeferred();
+    resume[0]();
+    await first;
+    await assertDeferred();
+    resume[1]();
+    await second;
+    assert.deepEqual(await ego.closeTaskSpace(), {});
+    assert.equal(registry.get(id), undefined);
+  });
+});
+
+test("guarded finish checks a late anchor before closing an earlier work tab", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const { id } = await selectFreshSpace(ego);
+    const [work] = registry.get(id).targetIds;
+    const { targetId: anchor } = await ego.createTab();
+    const request = hostConnection.request;
+    hostConnection.request = async (method, ...args) =>
+      method === "Target.getTargetInfo" && args[0].targetId === anchor
+        ? {
+            targetInfo: {
+              targetId: anchor,
+              url: "https://example.test/unsaved",
+            },
+          }
+        : request(method, ...args);
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: id,
+        targetIds: [work, anchor],
+        blankTargetIds: [anchor],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(registry.get(id).targetIds, [work, anchor]);
+  });
+});
+
+test("a synchronous send failure does not leave a pending raw creation", async () => {
+  await withBridge(async ({ ego, registry, agentConnection }) => {
+    const { id } = await selectFreshSpace(ego);
+    agentConnection.sendRaw = () => {
+      throw new Error("transport closed");
+    };
+    assert.throws(
+      () =>
+        ego.sendCDPMessage(
+          JSON.stringify({ id: 1, method: "Target.createTarget" }),
+        ),
+      /transport closed/,
+    );
+    assert.deepEqual(await ego.closeTaskSpace(), {});
+    assert.equal(registry.get(id), undefined);
+  });
+});
 
 test("createTaskSpace returns the shape the runtime normalizes", async () => {
   await withBridge(async ({ ego }) => {
@@ -163,6 +357,182 @@ test("listTabs without a selected space resolves EGO_TASK_SPACE_NOT_SELECTED", a
   await withBridge(async ({ ego }) => {
     const result = await ego.listTabs();
     assert.equal(result.error_code, "EGO_TASK_SPACE_NOT_SELECTED");
+  });
+});
+
+test("a partial inventory cannot erase a tracked tab that reappears", async () => {
+  await withBridge(async ({ ego, hostConnection, registry, targets }) => {
+    const space = await selectFreshSpace(ego);
+    const { targetId } = await ego.createTab(
+      "https://example.test/temporary-omission",
+    );
+    const request = hostConnection.request.bind(hostConnection);
+    let hide = true;
+    hostConnection.request = async (method, ...args) => {
+      const result = await request(method, ...args);
+      if (hide && method === "Target.getTargets") {
+        return {
+          targetInfos: result.targetInfos.filter(
+            (target) => target.targetId !== targetId,
+          ),
+        };
+      }
+      return result;
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const partial = await ego.listTabs();
+      assert.equal(partial.verifiedScope, false);
+      assert.equal(partial.tabs.length, 1);
+      assert.ok(registry.get(space.id).targetIds.includes(targetId));
+    }
+    hide = false;
+    const complete = await ego.listTabs();
+    assert.equal(complete.verifiedScope, true);
+    assert.ok(complete.tabs.some((tab) => tab.targetId === targetId));
+
+    targets.splice(
+      targets.findIndex((tab) => tab.targetId === targetId),
+      1,
+    );
+    const closed = await ego.listTabs();
+    assert.equal(closed.verifiedScope, true);
+    assert.ok(!registry.get(space.id).targetIds.includes(targetId));
+  });
+});
+
+test("listTabs is unverified while ego.createTab is outstanding", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const { id } = await selectFreshSpace(ego);
+    const [original] = registry.get(id).targetIds;
+
+    const request = hostConnection.request;
+    const resume = [];
+    hostConnection.request = async (method, ...args) => {
+      if (method === "Target.createTarget") {
+        await new Promise((resolve) => resume.push(resolve));
+      }
+      return request(method, ...args);
+    };
+
+    const pending = ego.createTab("https://example.com");
+    assert.equal(resume.length, 1, "createTab awaits its host reply");
+
+    const unverified = await ego.listTabs();
+    assert.equal(unverified.verifiedScope, false);
+    assert.deepEqual(
+      unverified.tabs.map((tab) => tab.targetId),
+      [original],
+    );
+
+    resume[0]();
+    await pending;
+
+    const space = registry.get(id);
+    assert.equal(space.targetIds.length, 2);
+    assert.ok(space.targetIds.includes(original));
+
+    const verified = await ego.listTabs();
+    assert.equal(verified.verifiedScope, true);
+    assert.equal(verified.tabs.length, 2);
+    assert.ok(verified.tabs.some((tab) => tab.targetId !== original));
+  });
+});
+
+test("listTabs is unverified while a raw Target.createTarget is outstanding", async () => {
+  await withBridge(async ({ ego, registry, agentConnection, targets }) => {
+    const { id } = await selectFreshSpace(ego);
+    const [original] = registry.get(id).targetIds;
+
+    ego.sendCDPMessage(
+      JSON.stringify({
+        id: 17,
+        method: "Target.createTarget",
+        params: { url: "about:blank" },
+      }),
+    );
+
+    // No reply has landed yet: not verified, and no timer clears it.
+    const unverified = await ego.listTabs();
+    assert.equal(unverified.verifiedScope, false);
+    assert.deepEqual(
+      unverified.tabs.map((tab) => tab.targetId),
+      [original],
+    );
+
+    agentConnection.emit('{"id":17,"result":{"targetId":"raw-sniffed-tab"}}');
+    targets.push({
+      targetId: "raw-sniffed-tab",
+      type: "page",
+      url: "about:blank",
+      title: "",
+    });
+
+    const verified = await ego.listTabs();
+    assert.equal(verified.verifiedScope, true);
+    assert.equal(verified.tabs.length, 2);
+    assert.deepEqual(
+      verified.tabs.map((tab) => tab.targetId).sort(),
+      [original, "raw-sniffed-tab"].sort(),
+    );
+    assert.equal(registry.get(id).activeTargetId, "raw-sniffed-tab");
+  });
+});
+
+test("an outstanding create only unverifies its own space", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const first = await selectFreshSpace(ego, "first");
+    const [firstTab] = registry.get(first.id).targetIds;
+    const second = await ego.createTaskSpace("second");
+    await ego.useTaskSpace(second.id);
+
+    const request = hostConnection.request;
+    const resume = [];
+    hostConnection.request = async (method, ...args) => {
+      if (method === "Target.createTarget") {
+        await new Promise((resolve) => resume.push(resolve));
+      }
+      return request(method, ...args);
+    };
+    const pending = ego.createTab(); // outstanding in "second"
+
+    await ego.useTaskSpace(first.id);
+    const unaffected = await ego.listTabs();
+    assert.equal(unaffected.verifiedScope, true);
+    assert.deepEqual(
+      unaffected.tabs.map((tab) => tab.targetId),
+      [firstTab],
+    );
+
+    await ego.useTaskSpace(second.id);
+    assert.equal((await ego.listTabs()).verifiedScope, false);
+
+    resume[0]();
+    await pending;
+    assert.equal((await ego.listTabs()).verifiedScope, true);
+  });
+});
+
+test("listTabs is unverified when a create starts during inventory", async () => {
+  await withBridge(async ({ ego, hostConnection, agentConnection }) => {
+    await selectFreshSpace(ego);
+    const request = hostConnection.request;
+    let resume;
+    hostConnection.request = async (method, ...args) => {
+      if (method === "Target.getTargets") {
+        await new Promise((resolve) => (resume = resolve));
+      }
+      return request(method, ...args);
+    };
+    const inventory = ego.listTabs();
+    ego.sendCDPMessage(
+      JSON.stringify({ id: 21, method: "Target.createTarget" }),
+    );
+    resume();
+    assert.equal((await inventory).verifiedScope, false);
+    agentConnection.emit('{"id":21,"error":{"message":"creation rejected"}}');
+    hostConnection.request = request;
+    assert.equal((await ego.listTabs()).verifiedScope, true);
   });
 });
 
@@ -297,11 +667,212 @@ test("closeTaskSpace closes every tracked tab and removes the space", async () =
   });
 });
 
+test("guarded finish refuses an anchor that is no longer blank", async () => {
+  await withBridge(async ({ ego, registry, targets, hostConnection }) => {
+    const space = await selectFreshSpace(ego);
+    const [targetId] = registry.get(space.id).targetIds;
+    targets.find((tab) => tab.targetId === targetId).url =
+      "https://example.com/user";
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [targetId],
+      }),
+      { closed: false },
+    );
+    assert.equal(
+      hostConnection.requests.some(
+        ({ method }) => method === "Target.closeTarget",
+      ),
+      false,
+    );
+    assert.ok(registry.get(space.id));
+    targets.find((tab) => tab.targetId === targetId).url = "about:blank";
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [targetId],
+      }),
+      { closed: true },
+    );
+    assert.equal(registry.get(space.id), undefined);
+  });
+});
+
+for (const guarded of [true, false]) {
+  test(`${guarded ? "guarded finish" : "explicit close"} keeps ownership when an acknowledged close is pending`, async () => {
+    await withBridge(async ({ ego, registry, targets, hostConnection }) => {
+      const space = await selectFreshSpace(ego);
+      const [targetId] = registry.get(space.id).targetIds;
+      const guard = {
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [],
+      };
+      const close = () =>
+        guarded ? ego.closeTaskSpaceIfUnchanged(guard) : ego.closeTaskSpace();
+      const request = hostConnection.request;
+      hostConnection.request = (method, ...args) =>
+        method === "Target.closeTarget"
+          ? Promise.resolve({ success: true })
+          : request(method, ...args);
+      const pending = await close();
+      if (guarded) assert.deepEqual(pending, { closed: false });
+      else assert.match(pending.error, /could not be closed/);
+      assert.deepEqual(registry.get(space.id).targetIds, [targetId]);
+      assert.equal(targets[0].targetId, targetId);
+      hostConnection.request = request;
+      if (guarded) {
+        const empty = { ...guard, targetIds: [] };
+        assert.deepEqual(await ego.closeTaskSpaceIfUnchanged(empty), {
+          closed: false,
+        });
+        targets.length = 0; // Chromium finishes the original request late.
+        assert.deepEqual(await ego.listTabs(), {
+          tabs: [],
+          verifiedScope: true,
+        });
+        await ego.handOffTaskSpace();
+        assert.deepEqual(await ego.closeTaskSpaceIfUnchanged(empty), {
+          closed: false,
+        });
+        await ego.takeOverTaskSpace();
+        assert.deepEqual(
+          await ego.closeTaskSpaceIfUnchanged({
+            ...empty,
+            blankTargetIds: [targetId],
+          }),
+          { closed: false },
+        );
+        assert.deepEqual(await ego.closeTaskSpaceIfUnchanged(empty), {
+          closed: true,
+        });
+        assert.ok(
+          !hostConnection.requests.some(
+            ({ method }) => method === "Target.closeTarget",
+          ),
+        );
+      } else {
+        assert.deepEqual(await close(), {});
+      }
+      assert.equal(registry.get(space.id), undefined);
+    });
+  });
+}
+
+test("guarded finish does not close an anchor moved to another space during verification", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const space = await selectFreshSpace(ego);
+    const other = await ego.createTaskSpace("other");
+    const [targetId] = registry.get(space.id).targetIds;
+    const request = hostConnection.request;
+    hostConnection.request = async (method, ...args) => {
+      const result = await request(method, ...args);
+      if (method === "Target.getTargetInfo") {
+        registry.untrackTarget(targetId);
+        registry.trackTarget(targetId, other.id);
+      }
+      return result;
+    };
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [targetId],
+      }),
+      { closed: false },
+    );
+    assert.ok(registry.get(other.id).targetIds.includes(targetId));
+    assert.ok(
+      !hostConnection.requests.some(
+        ({ method }) => method === "Target.closeTarget",
+      ),
+    );
+  });
+});
+
+test("guarded finish does not close an anchor when another guarded tab moves", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const space = await selectFreshSpace(ego);
+    const other = await ego.createTaskSpace("other");
+    const [anchor] = registry.get(space.id).targetIds;
+    const { targetId: moved } = await ego.createTab("https://a.example");
+    const request = hostConnection.request;
+    hostConnection.request = async (method, ...args) => {
+      const result = await request(method, ...args);
+      if (method === "Target.getTargetInfo" && args[0].targetId === anchor) {
+        registry.untrackTarget(moved);
+        registry.trackTarget(moved, other.id);
+      }
+      return result;
+    };
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: space.id,
+        targetIds: [anchor, moved],
+        blankTargetIds: [anchor],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(registry.get(space.id).targetIds, [anchor]);
+    assert.ok(registry.get(other.id).targetIds.includes(moved));
+    assert.ok(
+      !hostConnection.requests.some(
+        ({ method }) => method === "Target.closeTarget",
+      ),
+    );
+  });
+});
+
+test("explicit close stops on handoff and blocks retries until takeover", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const space = await selectFreshSpace(ego);
+    const { targetId: remaining } = await ego.createTab("https://a.example");
+    const request = hostConnection.request;
+    hostConnection.request = async (method, ...args) => {
+      const result = await request(method, ...args);
+      if (method === "Target.closeTarget") await ego.handOffTaskSpace();
+      return result;
+    };
+    assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
+    assert.equal(registry.get(space.id).ownership, "agentDelegatedToUser");
+    assert.deepEqual(registry.get(space.id).targetIds, [remaining]);
+
+    hostConnection.request = request;
+    assert.equal(
+      (await ego.closeTaskSpace()).error_code,
+      "EGO_TASK_SPACE_USER_IN_CONTROL",
+    );
+    assert.deepEqual(registry.get(space.id).targetIds, [remaining]);
+    assert.ok(
+      !hostConnection.requests.some(
+        ({ method, params }) =>
+          method === "Target.closeTarget" && params.targetId === remaining,
+      ),
+    );
+
+    await ego.takeOverTaskSpace();
+    assert.deepEqual(await ego.closeTaskSpace(), {});
+    assert.equal(registry.get(space.id), undefined);
+  });
+});
+
 test("completeTaskSpace keeps the tabs and hands the space to the user", async () => {
   await withBridge(async ({ ego, registry, hostConnection }) => {
     const created = await selectFreshSpace(ego);
     await ego.completeTaskSpace();
-    assert.equal(registry.get(created.id).ownership, "agentDelegatedToUser");
+    assert.equal(registry.get(created.id).ownership, "user");
+    assert.equal(
+      (await ego.closeTaskSpace()).error_code,
+      "EGO_TASK_SPACE_USER_IN_CONTROL",
+    );
+    assert.equal(
+      (await ego.takeOverTaskSpace()).error_code,
+      "EGO_TASK_SPACE_INACTIVE",
+    );
+    assert.equal(registry.get(created.id).ownership, "user");
     const closes = hostConnection.requests.filter(
       (request) => request.method === "Target.closeTarget",
     );
@@ -435,10 +1006,8 @@ test("snapshot() wraps a Target.attachToTarget failure in EGO_SNAPSHOT_FAILED", 
   const dir = await mkdtemp(join(tmpdir(), "ego-host-bridge-snap-err-"));
   try {
     const hostConnection = fakeConnection(async (method) => {
-      if (method === "Target.createTarget")
-        return { targetId: "t-snap-err" };
-      if (method === "Target.attachToTarget")
-        throw new Error("CDP timeout");
+      if (method === "Target.createTarget") return { targetId: "t-snap-err" };
+      if (method === "Target.attachToTarget") throw new Error("CDP timeout");
       return {};
     });
     const agentConnection = fakeConnection();
@@ -466,12 +1035,10 @@ test("snapshot() throws EGO_SNAPSHOT_FAILED when getFullAXTree returns no nodes"
   const dir = await mkdtemp(join(tmpdir(), "ego-host-bridge-snap-nodes-"));
   try {
     const hostConnection = fakeConnection(async (method) => {
-      if (method === "Target.createTarget")
-        return { targetId: "t-snap-nodes" };
+      if (method === "Target.createTarget") return { targetId: "t-snap-nodes" };
       if (method === "Target.attachToTarget")
         return { sessionId: "sess-nodes" };
-      if (method === "Accessibility.getFullAXTree")
-        return {}; // missing nodes key
+      if (method === "Accessibility.getFullAXTree") return {}; // missing nodes key
       return {};
     });
     const agentConnection = fakeConnection();
