@@ -16,6 +16,7 @@ type FakeCdp = CdpBridge & {
 
 function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
   let nextTarget = 1;
+  let nextDiscoverySession = 1;
   const fake: FakeCdp = {
     targets: [...initial],
     rawSent: [],
@@ -32,11 +33,11 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
     async send(method: string, params?: object, sessionId?: string) {
       fake.calls.push({ method, params, sessionId });
       if (method === "Target.attachToBrowserTarget") {
-        return { sessionId: "close-check" };
+        return { sessionId: `close-check-${nextDiscoverySession++}` };
       }
       if (
         method === "Target.setDiscoverTargets" &&
-        sessionId === "close-check"
+        sessionId?.startsWith("close-check-")
       ) {
         for (const targetInfo of fake.targets) {
           fake.deliverMessage({
@@ -56,7 +57,11 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
       if (method === "Runtime.evaluate" && sessionId?.startsWith("session-")) {
         const targetId = sessionId.slice("session-".length);
         const target = fake.targets.find((tab) => tab.targetId === targetId);
-        const closed = target?.url === "about:blank";
+        const expression =
+          (params as { expression?: string })?.expression ?? "";
+        const closed =
+          target?.url === "about:blank" &&
+          !(target.title && expression.includes("hasChildNodes"));
         if (closed) {
           fake.closedTargets.push(targetId);
           fake.targets = fake.targets.filter(
@@ -805,6 +810,24 @@ test("guarded finish cannot close a navigated anchor from a stale direct reply",
   assert.deepEqual(fakeCdp.closedTargets, []);
 });
 
+test("guarded finish preserves a populated about:blank document", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("unsaved-anchor");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  fakeCdp.targets[0].title = "unsaved draft";
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [targetId],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(sm.get(space.id)?.targetIds, [targetId]);
+  assert.deepEqual(fakeCdp.closedTargets, []);
+});
+
 for (const source of [
   "replay",
   "earlier inventory",
@@ -857,12 +880,17 @@ for (const source of [
       "late-popup",
       "popup-child",
     ]);
-    assert.ok(
-      fakeCdp.calls.some(
-        ({ method, params }) =>
-          method === "Target.detachFromTarget" &&
-          (params as { sessionId?: string })?.sessionId === "close-check",
-      ),
+    assert.deepEqual(
+      fakeCdp.calls
+        .filter(({ method }) => method === "Target.setDiscoverTargets")
+        .map(({ sessionId }) => sessionId),
+      ["close-check-1", "close-check-2"],
+    );
+    assert.deepEqual(
+      fakeCdp.calls
+        .filter(({ method }) => method === "Target.detachFromTarget")
+        .map(({ params }) => (params as { sessionId?: string })?.sessionId),
+      ["close-check-1", "close-check-2"],
     );
   });
 }

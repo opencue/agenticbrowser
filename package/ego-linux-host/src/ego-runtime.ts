@@ -559,8 +559,14 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
             "Runtime.evaluate",
             {
               contextId: executionContextId,
-              expression:
-                'location.href === "about:blank" && (window.close(), window.closed)',
+              expression: `location.href === "about:blank" &&
+                document.childNodes.length === 1 &&
+                document.documentElement?.childNodes.length === 2 &&
+                document.documentElement.attributes.length === 0 &&
+                document.head?.attributes.length === 0 && !document.head.hasChildNodes() &&
+                document.body?.attributes.length === 0 && !document.body.hasChildNodes() &&
+                document.adoptedStyleSheets.length === 0 &&
+                (window.close(), window.closed)`,
               returnByValue: true,
             },
             sessionId,
@@ -586,12 +592,29 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       if (tab?.type === "page" && typeof tab.targetId === "string")
         rememberPopup(tab);
     });
-    let verificationSession: string | undefined;
+    const discoverySessions: string[] = [];
+    const startDiscovery = async () => {
+      const { sessionId } = await cdp.send("Target.attachToBrowserTarget");
+      if (typeof sessionId !== "string" || !sessionId) return false;
+      discoverySessions.push(sessionId);
+      await cdp.send(
+        "Target.setDiscoverTargets",
+        {
+          discover: true,
+          filter: [{ type: "page" }],
+        },
+        sessionId,
+      );
+      return true;
+    };
     try {
       // Observe a popup even if a concurrent bulk list is incomplete. A space
       // that never contained a tab has no opener to watch.
-      if (expected.size > 0 || [...closingOpeners.values()].includes(spaceId))
-        await cdp.send("Target.setDiscoverTargets", { discover: true });
+      if (
+        (expected.size > 0 || [...closingOpeners.values()].includes(spaceId)) &&
+        !(await startDiscovery())
+      )
+        return false;
       if (!(await inventoryMatches()) || !scopeMatches()) return false;
       for (const targetId of blanks) {
         if (!(await isBlank(targetId))) return false;
@@ -623,18 +646,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       if ([...closingOpeners.values()].includes(spaceId)) {
         // Discovery on a fresh browser session replays existing pages before
         // replying, even when the ordinary list or the root events lag.
-        const attached = await cdp.send("Target.attachToBrowserTarget");
-        if (typeof attached?.sessionId !== "string" || !attached.sessionId)
-          return false;
-        verificationSession = attached.sessionId;
-        await cdp.send(
-          "Target.setDiscoverTargets",
-          {
-            discover: true,
-            filter: [{ type: "page" }],
-          },
-          verificationSession,
-        );
+        if (!(await startDiscovery())) return false;
       }
       if (!scopeMatches()) return false;
       removeClosedSpace(spaceId, reason);
@@ -642,11 +654,11 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     } finally {
       stopWatching();
       trackPopups();
-      if (verificationSession) {
-        await cdp
-          .send("Target.detachFromTarget", { sessionId: verificationSession })
-          .catch(() => {});
-      }
+      await Promise.all(
+        discoverySessions.map((sessionId) =>
+          cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {}),
+        ),
+      );
     }
   }
 
