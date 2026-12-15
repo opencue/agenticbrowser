@@ -1191,6 +1191,47 @@ test("created-space initialization times out when no default tab appears", async
   });
 });
 
+test("background discovery waits for verified tab scope before publishing a Page", async () => {
+  await withFixture(async (fixture) => {
+    resetPageNotices();
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    let verified = true;
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async listTabs() {
+        return Object.assign(await fixture.services.listTabs(), {
+          verifiedScope: verified,
+        });
+      },
+    });
+    await initializeTaskSpaceHandle(task);
+    const opener = await openTestPage(task, "https://example.test/source");
+    const targetInfo = {
+      targetId: "conditional-popup",
+      type: "page",
+      openerId: opener.targetId,
+      url: "https://example.test/popup",
+    };
+    fixture.addExternalTab(targetInfo.targetId, targetInfo.url, {
+      openerId: targetInfo.openerId,
+    });
+    async function discover() {
+      fixture.emitBrowserEvent("Target.targetCreated", { targetInfo });
+      await fixture.services.gate.withSpace(7, () => undefined);
+    }
+
+    verified = false;
+    await discover();
+    assert.deepEqual(Object.keys((await ledger.read(7)).pages), [opener.label]);
+    assert.deepEqual(consumeUnhandledPageNotices(), []);
+
+    verified = true;
+    await discover();
+    assert.ok(await waitForLedgerTarget(ledger, 7, targetInfo.targetId));
+    assert.equal(consumeUnhandledPageNotices().length, 1);
+  });
+});
+
 test("background target discovery waits for the lease that emits a popup event", async () => {
   await withFixture(async (fixture) => {
     resetPageNotices();
@@ -3513,6 +3554,50 @@ test("claim repairs a retained ledger after terminal persistence fails", async (
       (await ledger.getPage(7, page.label)).createdInTask,
       undefined,
     );
+  });
+});
+
+test("handback retry reuses a promoted blank anchor and counts it once", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      pageBudget: 1,
+      async handOffTaskSpace() {},
+    });
+    const page = await openTestPage(task, "https://example.test/work");
+    await page.close();
+    const [{ targetId: anchor }] = await task.tabs();
+    await task.handOff();
+
+    let promotions = 0;
+    let failRead = false;
+    const add = ledger.addPage.bind(ledger);
+    const read = ledger.read.bind(ledger);
+    ledger.addPage = async (...args) => {
+      const result = await add(...args);
+      promotions++;
+      failRead = true;
+      return result;
+    };
+    ledger.read = async (...args) => {
+      if (failRead) {
+        failRead = false;
+        throw new Error("read interrupted after promotion");
+      }
+      return read(...args);
+    };
+    await assert.rejects(
+      () => captureTaskSpaceUserBoundary(task),
+      /read interrupted after promotion/,
+    );
+    await captureTaskSpaceUserBoundary(task);
+    assert.equal(task.userPage().targetId, anchor);
+    const pages = Object.values((await ledger.read(7)).pages);
+    assert.equal(promotions, 1);
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].createdInTask, true);
+    await assert.rejects(() => task.newPage(), /page budget/i);
   });
 });
 

@@ -125,8 +125,9 @@ export class NativeOperationGate {
     if (!page || typeof page !== "object") {
       throw new TypeError("withPage requires a page target");
     }
-    assertSpaceId(page.spaceId);
-    if (typeof page.targetId !== "string" || page.targetId.length === 0) {
+    const { spaceId, targetId } = page;
+    assertSpaceId(spaceId);
+    if (typeof targetId !== "string" || targetId.length === 0) {
       throw new TypeError("withPage requires a non-empty targetId");
     }
     if (typeof operation !== "function") {
@@ -135,27 +136,22 @@ export class NativeOperationGate {
 
     const inPage = async () => {
       const sessionId = await this.#services.ensureSession(
-        page.targetId,
+        targetId,
         options.sessionTimeoutMs,
       );
       options.signal?.throwIfAborted();
       return operation({
-        spaceId: page.spaceId,
-        targetId: page.targetId,
+        spaceId,
+        targetId,
         sessionId,
       });
     };
     // Nested calls run inside the outer operation's lease and Page turn.
     const mode = options.mode ?? "exclusive";
-    const nested = this.#nested(
-      page.spaceId,
-      mode,
-      page.targetId,
-      options.signal,
-    );
+    const nested = this.#nested(spaceId, mode, targetId, options.signal);
     if (nested) return nested.then(inPage);
 
-    return this.#runInSpace(page.spaceId, page.targetId, options, inPage);
+    return this.#runInSpace(spaceId, targetId, options, inPage);
   }
 
   /** Serialize native calls that themselves select, create or claim a space. */

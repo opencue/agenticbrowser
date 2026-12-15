@@ -355,6 +355,52 @@ describe("the space's blank anchor tab is used, not stranded", () => {
     });
   }
 
+  it("persists surviving IDs after an anchor changes during a guarded close", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: undefined,
+      targetIds: ["work", "anchor"],
+      activeTargetId: "work",
+    });
+    const targets = new Map(
+      ["work", "anchor"].map((targetId) => [
+        targetId,
+        { type: "page", targetId, url: "about:blank" },
+      ]),
+    );
+    const closed = [];
+    const api = createTaskSpacesApi({
+      async call(method, params) {
+        if (method === "Target.getTargets") {
+          return { targetInfos: [...targets.values()] };
+        }
+        if (method === "Target.getTargetInfo") {
+          const targetInfo = targets.get(params.targetId);
+          if (!targetInfo) throw new Error("No target with given id found");
+          return { targetInfo };
+        }
+        if (method === "Target.closeTarget") {
+          closed.push(params.targetId);
+          targets.delete(params.targetId);
+          targets.get("anchor").url = "https://example.test/user";
+        }
+        return {};
+      },
+    });
+    assert.deepEqual(
+      await api.closeTaskSpaceIfUnchanged({
+        spaceId: 1,
+        targetIds: ["work", "anchor"],
+        blankTargetIds: ["anchor"],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(closed, ["work"]);
+    const disk = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.deepEqual(disk.spaces[0].targetIds, ["anchor"]);
+    assert.equal(disk.spaces[0].activeTargetId, "anchor");
+  });
+
   it("keeps an isolated context registered and tracks late user tabs until explicit close", async () => {
     await seed(baseSpace);
     const calls = [];

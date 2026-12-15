@@ -72,6 +72,32 @@ test("NativeOperationGate holds the selected space for the full operation", asyn
   ]);
 });
 
+test("a queued Page attaches to the same target and space it reserved", async () => {
+  const blocker = deferred();
+  const selected = [];
+  const gate = new NativeOperationGate({
+    async selectSpace(spaceId) {
+      selected.push(spaceId);
+    },
+    async ensureSession(targetId) {
+      return `session:${targetId}`;
+    },
+  });
+  const first = gate.withSpace(1, () => blocker.promise);
+  const descriptor = { spaceId: 2, targetId: "original" };
+  const next = gate.withPage(descriptor, (context) => context);
+  descriptor.spaceId = 3;
+  descriptor.targetId = "replacement";
+  blocker.resolve();
+  await first;
+  assert.deepEqual(await next, {
+    spaceId: 2,
+    targetId: "original",
+    sessionId: "session:original",
+  });
+  assert.deepEqual(selected, [1, 2]);
+});
+
 test("NativeOperationGate releases the queue after an operation fails", async () => {
   const selected = [];
   const gate = new NativeOperationGate({

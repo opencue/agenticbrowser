@@ -2608,6 +2608,7 @@ class TaskSpace {
           const tabs = await this.#services.listTabs();
           if (await this.#statusWithoutTabs()) return;
           signal.throwIfAborted();
+          if (tabs.verifiedScope === false) return;
           const tab = tabs.find(
             (candidate) => candidate.targetId === info.targetId,
           );

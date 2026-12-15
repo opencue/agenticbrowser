@@ -375,7 +375,8 @@ export function createTaskSpacesApi(
         .catch(() => ({}));
       if (targetInfo?.url !== "about:blank") throw changed;
     };
-    const attempted = await closeTargets(
+    let started = false;
+    await closeTargets(
       state,
       ids,
       async () => {
@@ -389,16 +390,15 @@ export function createTaskSpacesApi(
           // each anchor immediately before closing it.
           for (const id of blankIds) await assertBlank(id);
         }
+        started = true;
       },
       guard ? assertBlank : undefined,
-    ).then(
-      () => true,
-      (error) => {
-        if (error === changed) return false;
-        throw error;
-      },
-    );
-    if (!attempted) return false;
+    ).catch((error) => {
+      if (error !== changed) throw error;
+    });
+    // A guard may trip after some tabs closed. Reconcile confirmed closures
+    // before returning, so retry cannot mistake them for live tracked targets.
+    if (!started) return false;
     // ACK and absence from a bulk inventory are not proof of destruction.
     const deadline = Date.now() + 500;
     const gone = await Promise.all(
