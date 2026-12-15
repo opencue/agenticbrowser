@@ -1542,7 +1542,8 @@ test("selected-space takeover rejects a remembered space missing from the list",
       },
     },
     async () => {
-      await useTaskSpace(85);
+      const task = await useTaskSpace(85);
+      await task.tabs();
       listed = false;
       await assert.rejects(() => takeOverTaskSpace(), /task space.*not found/i);
     },

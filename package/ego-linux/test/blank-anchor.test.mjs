@@ -215,7 +215,8 @@ describe("the space's blank anchor tab is used, not stranded", () => {
       targetIds: ["work", "anchor"],
     });
     const live = ["work", "anchor"].map((targetId) => ({
-      type: "page", targetId,
+      type: "page",
+      targetId,
       url: targetId === "anchor" ? "about:blank" : "https://example.test/work",
     }));
     const closed = [];
@@ -223,8 +224,10 @@ describe("the space's blank anchor tab is used, not stranded", () => {
       async call(method, params) {
         if (method === "Target.getTargets") return { targetInfos: live };
         if (method === "Target.getTargetInfo") {
-          if (params.targetId === "anchor") return { targetInfo: { url: "https://example.test/user" } };
-          if (closed.includes(params.targetId)) throw new Error("No target with given id found");
+          if (params.targetId === "anchor")
+            return { targetInfo: { url: "https://example.test/user" } };
+          if (closed.includes(params.targetId))
+            throw new Error("No target with given id found");
           return { targetInfo: live[0] };
         }
         if (method === "Target.closeTarget") closed.push(params.targetId);
