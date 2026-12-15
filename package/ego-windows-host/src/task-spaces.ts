@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { withStateLock } from "./state-lock.js";
 
 /** How many times to retry a rename that Windows refused due to a held file. */
 const RENAME_RETRY_LIMIT = 10;
@@ -53,8 +54,15 @@ export class TaskSpaceRegistry {
   currentId: number | null;
   spaces: Map<number, TaskSpace>;
   private readonly pendingCreationsDir: string;
+  private persistedCurrentId: number | null = null;
+  private initialized = false;
+  private pendingUpdate = Promise.resolve();
 
-  constructor(stateDir: string, browserInstanceId = "unknown-browser") {
+  constructor(
+    stateDir: string,
+    browserInstanceId = "unknown-browser",
+    readonly shared = false,
+  ) {
     this.stateDir = stateDir;
     this.statePath = join(stateDir, "spaces.json");
     const browserKey = createHash("sha256")
@@ -64,7 +72,29 @@ export class TaskSpaceRegistry {
     this.nextId = 1;
     this.currentId = null;
     this.spaces = new Map();
-    this.load();
+    if (!shared) this.load();
+  }
+
+  /** Refresh ownership and membership and keep them stable through a CDP action. */
+  withFreshState<T>(operation: () => T | Promise<T>): T | Promise<T> {
+    if (!this.shared) return operation();
+    const update = this.pendingUpdate.then(() =>
+      withStateLock(this.stateDir, () => {
+        const selected = this.currentId;
+        this.load(true);
+        if (this.initialized) {
+          this.currentId =
+            selected !== null && this.spaces.has(selected) ? selected : null;
+        }
+        this.initialized = true;
+        return operation();
+      }),
+    );
+    this.pendingUpdate = update.then(
+      () => {},
+      () => {},
+    );
+    return update;
   }
 
   list(): TaskSpace[] {
@@ -124,6 +154,7 @@ export class TaskSpaceRegistry {
       return null;
     }
     this.currentId = id;
+    this.persistedCurrentId = id;
     this.save();
     return space;
   }
@@ -143,6 +174,7 @@ export class TaskSpaceRegistry {
     if (this.currentId === id) {
       this.currentId = null;
     }
+    if (this.persistedCurrentId === id) this.persistedCurrentId = null;
     this.save();
   }
 
@@ -202,38 +234,67 @@ export class TaskSpaceRegistry {
     }
   }
 
-  private load() {
+  private load(strict = false) {
     let raw: string;
     try {
       raw = readFileSync(this.statePath, "utf8");
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.nextId = 1;
+        this.currentId = this.persistedCurrentId = null;
+        this.spaces.clear();
+        return;
+      }
+      if (strict) throw error;
       return;
     }
     try {
       const state: PersistedState = JSON.parse(raw);
-      if (!Number.isFinite(state?.nextId)) {
-        return;
+      if (
+        !Number.isSafeInteger(state?.nextId) ||
+        !Array.isArray(state.spaces)
+      ) {
+        throw new Error("Unverified task space registry");
       }
-      this.nextId = state.nextId;
-      this.currentId = state.currentId ?? null;
-      for (const space of state.spaces || []) {
-        if (Number.isFinite(space?.id) && typeof space?.name === "string") {
-          this.spaces.set(space.id, {
+      const spaces = new Map<number, TaskSpace>();
+      for (const space of state.spaces) {
+        if (
+          Number.isSafeInteger(space?.id) &&
+          typeof space?.name === "string"
+        ) {
+          if (
+            strict &&
+            (spaces.has(space.id) ||
+              !Array.isArray(space.targetIds) ||
+              !space.targetIds.every(
+                (targetId) => typeof targetId === "string",
+              ) ||
+              !["agent", "agentDelegatedToUser", "user"].includes(
+                space.ownership,
+              ))
+          ) {
+            throw new Error("Unverified task space registry");
+          }
+          spaces.set(space.id, {
             ...space,
             targetIds: Array.isArray(space.targetIds) ? space.targetIds : [],
             activeTargetId: space.activeTargetId ?? null,
           });
-        }
+        } else if (strict) throw new Error("Unverified task space registry");
       }
-    } catch {
-      // A corrupt state file starts fresh instead of blocking the host.
+      this.nextId = state.nextId;
+      this.currentId = this.persistedCurrentId = state.currentId ?? null;
+      this.spaces = spaces;
+    } catch (error) {
+      // Only diagnostic/non-shared reads may tolerate corrupt state.
+      if (strict) throw error;
     }
   }
 
   private save() {
     const state: PersistedState = {
       nextId: this.nextId,
-      currentId: this.currentId,
+      currentId: this.persistedCurrentId,
       spaces: this.list(),
     };
     mkdirSync(this.stateDir, { recursive: true });

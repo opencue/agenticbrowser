@@ -306,13 +306,10 @@ export function createEgoBridge(options: BridgeOptions) {
         undefined,
         undefined,
         (outcome) => {
-          try {
+          ignoreUpdate(() => {
             if ("result" in outcome) track(outcome.result);
             release();
-          } catch {
-            // Invalid late success or registry write failure is still
-            // uncertain; do not authorize a close.
-          }
+          });
         },
       );
       const targetId = track(created);
@@ -604,7 +601,7 @@ export function createEgoBridge(options: BridgeOptions) {
         );
       };
       const inventoryMatches = async () => {
-        const inventory = await bridge.listTabs();
+        const inventory = await listTabs();
         return (
           inventory.verifiedScope === true &&
           inventory.tabs.length === expected.size &&
@@ -729,6 +726,53 @@ export function createEgoBridge(options: BridgeOptions) {
     async animationHighlightMouseToPosition(_x?: number, _y?: number) {},
   };
 
+  const listTabs = bridge.listTabs;
+
+  function ignoreUpdate(operation: () => void) {
+    try {
+      void Promise.resolve(registry.withFreshState(operation)).catch(() => {});
+    } catch {
+      // A failed update must not hide CDP events or clear an unsettled creation.
+    }
+  }
+
+  function forward(raw: string) {
+    const callback = bridge.onCDPMessage;
+    if (typeof callback === "function") callback(raw);
+  }
+
+  if (registry.shared) {
+    for (const method of [
+      "listTabs",
+      "createTab",
+      "listTaskSpaces",
+      "createTaskSpace",
+      "useTaskSpace",
+      "claimTaskSpace",
+      "handOffTaskSpace",
+      "takeOverTaskSpace",
+      "completeTaskSpace",
+      "closeTaskSpace",
+      "closeTaskSpaceIfUnchanged",
+      "snapshot",
+    ]) {
+      const operation = bridge[method];
+      bridge[method] = (...args: unknown[]) =>
+        registry.withFreshState(() => operation(...args));
+    }
+    const send = bridge.sendCDPMessage;
+    bridge.sendCDPMessage = (payload: string) => {
+      void Promise.resolve(registry.withFreshState(() => send(payload))).catch(
+        (error) => {
+          const callback = bridge.onSendCDPMessageError;
+          if (typeof callback === "function") {
+            callback(error?.message ?? String(error), error?.error_code);
+          }
+        },
+      );
+    };
+  }
+
   agentConnection.onMessage((raw) => {
     let data;
     try {
@@ -740,11 +784,7 @@ export function createEgoBridge(options: BridgeOptions) {
       data?.method === "Target.targetDestroyed" &&
       typeof data.params?.targetId === "string"
     ) {
-      try {
-        registry.untrackTarget(data.params.targetId);
-      } catch {
-        // Keep forwarding Chromium events even if local bookkeeping failed.
-      }
+      ignoreUpdate(() => registry.untrackTarget(data.params.targetId));
     }
     const request = rawRequests.get(data?.id);
     if (request) {
@@ -756,20 +796,6 @@ export function createEgoBridge(options: BridgeOptions) {
         const { originalId, sessionId, spaceId } = request;
         const targetId = data.result?.targetId;
         const created = typeof targetId === "string" && targetId;
-        if (spaceId === null || created || data.error) {
-          rawRequests.delete(data.id);
-          rawRequestKeys.delete(request.key);
-          try {
-            if (spaceId !== null && created && !data.error) {
-              registry.trackTarget(targetId, spaceId);
-              registry.setActive(targetId, spaceId);
-            }
-            request.settleCreate?.();
-          } catch {
-            // The marker still blocks closure; do not hide the wire reply or
-            // reserve its ID after Chromium has already settled the command.
-          }
-        }
         if (originalId !== data.id || missingSession) {
           raw = JSON.stringify({
             ...data,
@@ -777,12 +803,28 @@ export function createEgoBridge(options: BridgeOptions) {
             ...(sessionId !== null ? { sessionId } : {}),
           });
         }
+        if (spaceId === null || created || data.error) {
+          rawRequests.delete(data.id);
+          rawRequestKeys.delete(request.key);
+          const settle = () => {
+            if (spaceId !== null && created && !data.error) {
+              registry.trackTarget(targetId, spaceId);
+              registry.setActive(targetId, spaceId);
+            }
+            request.settleCreate?.();
+          };
+          if (request.settleCreate && registry.shared) {
+            void Promise.resolve(registry.withFreshState(settle)).then(
+              () => forward(raw),
+              () => forward(raw),
+            );
+            return;
+          }
+          if (request.settleCreate) ignoreUpdate(settle);
+        }
       }
     }
-    const callback = bridge.onCDPMessage;
-    if (typeof callback === "function") {
-      callback(raw);
-    }
+    forward(raw);
   });
 
   return bridge;

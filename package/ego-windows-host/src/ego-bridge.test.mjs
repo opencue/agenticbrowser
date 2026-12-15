@@ -164,13 +164,13 @@ function hostHandler(targets = []) {
   };
 }
 
-async function withBridge(run) {
+async function withBridge(run, shared = false) {
   const dir = await mkdtemp(join(tmpdir(), "ego-host-bridge-"));
   try {
     const targets = [];
     const hostConnection = fakeConnection(hostHandler(targets));
     const agentConnection = fakeConnection();
-    const registry = new TaskSpaceRegistry(dir);
+    const registry = new TaskSpaceRegistry(dir, undefined, shared);
     const ego = createEgoBridge({
       hostConnection,
       agentConnection,
@@ -188,6 +188,53 @@ async function selectFreshSpace(ego, name = "research") {
   await ego.useTaskSpace(created.id);
   return created;
 }
+
+test("parallel CLIs cannot close a handed-off space from stale registry state", async () => {
+  await withBridge(async ({ ego, registry, hostConnection, targets }) => {
+    const { id } = await selectFreshSpace(ego);
+    const peer = createEgoBridge({
+      registry: new TaskSpaceRegistry(registry.stateDir, undefined, true),
+      hostConnection,
+      agentConnection: fakeConnection(),
+    });
+
+    await peer.handOffTaskSpace();
+    assert.equal(
+      (await ego.closeTaskSpace()).error_code,
+      "EGO_TASK_SPACE_USER_IN_CONTROL",
+    );
+    assert.equal(targets.length, 1);
+    assert.equal(
+      new TaskSpaceRegistry(registry.stateDir).get(id).ownership,
+      "agentDelegatedToUser",
+    );
+  }, true);
+});
+
+test("parallel CLI creation invalidates a guarded close without changing the local selection", async () => {
+  await withBridge(async ({ ego, registry, hostConnection, targets }) => {
+    const { id } = await selectFreshSpace(ego);
+    const peer = createEgoBridge({
+      registry: new TaskSpaceRegistry(registry.stateDir, undefined, true),
+      hostConnection,
+      agentConnection: fakeConnection(),
+    });
+    const before = registry.get(id).targetIds.slice();
+    await peer.createTab("https://example.test/");
+    await selectFreshSpace(peer, "different CLI's selection");
+
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: id,
+        targetIds: before,
+        blankTargetIds: [],
+      }),
+      { closed: false },
+    );
+    assert.equal((await ego.listTabs()).tabs.length, 2);
+    assert.equal(targets.length, 3);
+  }, true);
+});
 
 for (const guarded of [false, true]) {
   test(`pending raw CDP creation defers ${guarded ? "guarded" : "explicit"} close until retry`, async () => {
