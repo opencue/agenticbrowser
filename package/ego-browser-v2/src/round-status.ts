@@ -229,7 +229,12 @@ export function sortPages(pages: RoundStatusPage[]): RoundStatusPage[] {
  */
 function reuseHint(status: RoundSpaceStatus): string {
   if (status.state !== "ready") return "";
-  const own = (status.pages ?? []).filter((page) => page.createdInTask);
+  // Only the agent's own Pages may be reused or closed. User-origin and
+  // unknown-origin Pages are protected even when they count against the
+  // page budget.
+  const own = (status.pages ?? []).filter(
+    (page) => page.createdInTask && page.openedBy === "agent",
+  );
   if (own.length < REUSE_HINT_PAGE_COUNT) return "";
   const labels = own.map((page) => page.label).join(", ");
   return ` | you opened ${own.length} Pages (${labels}); to save RAM, consider reusing ones you have already used with goto() or closing them with page.close()`;

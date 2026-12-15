@@ -244,6 +244,8 @@ export class PageLedgerStore {
     await this.#update(spaceId, (ledger) => {
       for (const page of Object.values(ledger.pages)) {
         delete page.createdInTask;
+        // The user can change the document; do not later reuse its ref IDs.
+        if (page.refs) page.refs = { nextRef: page.refs.nextRef, refs: [] };
       }
       ledger.userControlPending = true;
     });
@@ -438,27 +440,34 @@ export class PageLedgerStore {
       (unlabeled.length > 0 ||
         !current.initialized ||
         current.userControlPending);
+    const assertUnchangedControl = (ledger: PageLedger) => {
+      if (
+        options.assignLabels &&
+        (ledger.userControlPending !== current.userControlPending ||
+          ledger.initialized !== current.initialized)
+      ) {
+        throw new Error(
+          `task space ${spaceId} changed control during tab reconciliation; retry`,
+        );
+      }
+    };
     if (
       !hasMissingPage &&
       !hasMissingUnmanaged &&
       retiredRetained.size === 0 &&
       !needsLabels
     ) {
-      return current;
+      // Another writer may have changed the ledger since the inventory began.
+      const latest = options.before ? await this.read(spaceId) : current;
+      options.signal?.throwIfAborted();
+      assertUnchangedControl(latest);
+      return latest;
     }
 
     return this.#update(
       spaceId,
       (ledger) => {
-        if (
-          options.assignLabels &&
-          (ledger.userControlPending !== current.userControlPending ||
-            ledger.initialized !== current.initialized)
-        ) {
-          throw new Error(
-            `task space ${spaceId} changed control during tab reconciliation; retry`,
-          );
-        }
+        assertUnchangedControl(ledger);
         // A later writer may have registered a live tab after the inventory
         // was taken. Absence from that inventory is evidence only for entries
         // that already existed and still describe the same target. Retire

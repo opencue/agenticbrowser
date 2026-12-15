@@ -252,3 +252,33 @@ test("a timed-out refresh is aborted and its late cache writes are ignored", asy
     '[7 "" unknown (round status deadline reached, check listTaskSpaces())]\n',
   );
 });
+
+test("reuse hint ignores Pages that are not the agent's, even when budgeted", () => {
+  resetRoundStatus();
+  const own = (label) => ({ ...page(label, label), createdInTask: true });
+  const budgeted = (label, title, openedBy) => ({
+    ...page(label, title, openedBy),
+    createdInTask: true,
+  });
+  const pages = [
+    own("p1"),
+    own("p2"),
+    own("p3"),
+    own("p4"),
+    budgeted("p5", "Sign in", "unknown"),
+    budgeted("p6", "Profile", "user"),
+  ];
+  touchRoundSpace(7, "research");
+  recordRoundSpaceStatus(7, { state: "ready", pages });
+  assert.doesNotMatch(
+    line(),
+    /you opened/,
+    "four agent Pages give no suggestion",
+  );
+
+  recordRoundSpaceStatus(7, { state: "ready", pages: [...pages, own("p7")] });
+  assert.equal(
+    line(),
+    '[7 "research" ready: p1 "p1", p2 "p2", p3 "p3", p4 "p4", p5 "Sign in" (user), p6 "Profile" (user), p7 "p7" | you opened 5 Pages (p1, p2, p3, p4, p7); to save RAM, consider reusing ones you have already used with goto() or closing them with page.close()]\n',
+  );
+});

@@ -1111,3 +1111,111 @@ test("an aborted reconcile writes nothing once its read returns late", async () 
     );
   });
 });
+
+test("retainForUser retires snapshot refs without reusing IDs or Page labels", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({
+      rootDir,
+      browserInstanceId: "browser-a",
+    });
+    await store.initializeCreatedSpace(6, "target-a");
+    await store.setPageRefs(6, "p1", {
+      nextRef: 2,
+      refs: [
+        {
+          refId: "1",
+          backendNodeId: 42,
+          documentId: "document-a",
+          active: true,
+        },
+      ],
+    });
+    assert.ok((await store.getPage(6, "p1")).refs);
+
+    await store.retainForUser(6);
+    const retained = await store.read(6);
+    const retiredRefs = { nextRef: 2, refs: [] };
+    const retainedPage = {
+      targetId: "target-a",
+      openedBy: "agent",
+      refs: retiredRefs,
+    };
+    assert.deepEqual(retained.pages, { p1: retainedPage });
+    assert.equal(retained.userControlPending, true);
+    assert.deepEqual(retained.usedLabels, ["p1"]);
+    assert.deepEqual((await store.getPage(6, "p1")).refs, retiredRefs);
+
+    // The label is still claimed: a later claim reuses it and closes only
+    // the agent's own Page.
+    const claimed = await store.reconcile(6, ["target-a", "target-user"], {
+      assignLabels: true,
+      afterUserControl: true,
+    });
+    assert.deepEqual(claimed.pages, {
+      p1: retainedPage,
+      p2: { targetId: "target-user", openedBy: "unknown" },
+    });
+    assert.deepEqual((await store.getPage(6, "p1")).refs, retiredRefs);
+  });
+});
+
+test("reconcile fast path returns the latest ledger after an intervening write", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.addPage(4, "target-live");
+    const before = await store.read(4);
+
+    // An intervening writer closes p1; the stale snapshot must not win.
+    const writer = new PageLedgerStore({ rootDir });
+    await writer.closePage(4, "p1");
+
+    const reconciled = await store.reconcile(4, ["target-live"], { before });
+    assert.deepEqual(Object.keys(reconciled.pages), []);
+    assert.deepEqual(reconciled.usedLabels, ["p1"]);
+    await assert.rejects(() => store.getPage(4, "p1"), /page p1 was closed/);
+  });
+});
+
+test("reconcile fast path does not keep a stale user-control boundary after an intervening claim", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.addPage(4, "target-agent");
+    await store.beginUserControl(4);
+    const before = await store.read(4);
+    assert.equal(before.userControlPending, true);
+
+    // An intervening round claims the space and clears the boundary.
+    const writer = new PageLedgerStore({ rootDir });
+    await writer.reconcile(4, ["target-agent", "target-user"], {
+      assignLabels: true,
+      afterUserControl: true,
+    });
+
+    // No apparent change to the live tabs: the stale snapshot must not be
+    // returned, and the cleared boundary must not come back.
+    const reconciled = await store.reconcile(
+      4,
+      ["target-agent", "target-user"],
+      { before },
+    );
+    assert.equal(reconciled.userControlPending, false);
+    assert.deepEqual(reconciled.pages, {
+      p1: { targetId: "target-agent", openedBy: "agent", createdInTask: true },
+      p2: { targetId: "target-user", openedBy: "unknown" },
+    });
+  });
+});
+
+test("reconcile fast path rejects an intervening handoff when assigning labels", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.initializeCreatedSpace(4, "target-agent");
+    const before = await store.read(4);
+    await new PageLedgerStore({ rootDir }).beginUserControl(4);
+
+    await assert.rejects(
+      store.reconcile(4, ["target-agent"], { before, assignLabels: true }),
+      /changed control during tab reconciliation/,
+    );
+  });
+});
