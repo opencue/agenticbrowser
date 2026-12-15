@@ -2210,6 +2210,16 @@ for (const verifiedScope of [false, undefined]) {
       );
       hide = true;
 
+      if (verifiedScope === false) {
+        await assert.rejects(
+          () => task.finish({ keep: [] }),
+          /inventory.*retry/,
+        );
+        assert.deepEqual(lifecycleCalls, []);
+        assert.ok(fixture.tabs.has(own.targetId));
+        assert.ok(fixture.tabs.has("protected"));
+        return;
+      }
       const result = await task.finish({ keep: [] });
       assert.equal(result.closedSpace, false);
       assert.deepEqual(result.closedManagedLabels, [own.label]);

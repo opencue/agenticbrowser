@@ -134,7 +134,10 @@ export function createEgoBridge(options: BridgeOptions) {
         parsed = null;
       }
       const createId =
-        parsed?.method === "Target.createTarget" ? parsed.id : undefined;
+        parsed?.method === "Target.createTarget" &&
+        typeof parsed.id === "number"
+          ? parsed.id
+          : undefined;
       if (
         parsed?.method === "Target.activateTarget" &&
         parsed.params?.targetId

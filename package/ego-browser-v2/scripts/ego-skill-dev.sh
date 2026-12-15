@@ -33,7 +33,7 @@ guide_head() {
   "$CLI" skill 2>&1 | head -2 | sed 's/^/  /' || true
 }
 
-install() {
+install() (
   local repo=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -69,31 +69,71 @@ install() {
   rm -f "$log"
   [ -f "$pkg/dist/out/index.js" ] || die "build produced no dist/out/index.js"
 
-  # Keep a debug SDK this script did not install, once, instead of
-  # overwriting it.
+  local sdk_stage="" skill_stage="" backup="" committed=false
+  # Stage next to each destination so moving the finished copy into place
+  # never falls back to a potentially partial cross-filesystem copy.
+  restore_stage() {
+    local stage="$1" destination="$2"
+    [ -n "$stage" ] || return 0
+    if [ "$committed" = false ]; then
+      # If publish moved new/ out, first move it aside before restoring old/.
+      if [ ! -e "$stage/new" ] && [ -e "$destination" ] &&
+        { [ -e "$stage/old" ] || [ -e "$stage/ready" ]; }; then
+        mv "$destination" "$stage/new" || return 1
+      fi
+      if [ -e "$stage/old" ]; then
+        mv "$stage/old" "$destination" || return 1
+      fi
+    fi
+    rm -rf "$stage"
+  }
+  finish_install() {
+    local status=$?
+    trap - EXIT
+    restore_stage "$skill_stage" "$DEV_ENTRY" ||
+      { echo "Recovery copy retained at $skill_stage" >&2; status=1; }
+    restore_stage "$sdk_stage" "$DEBUG_DIR" ||
+      { echo "Recovery copy retained at $sdk_stage" >&2; status=1; }
+    exit "$status"
+  }
+  trap finish_install EXIT
+  trap 'exit 1' HUP INT TERM
+  mkdir -p "$(dirname "$DEBUG_DIR")" "$(dirname "$DEV_ENTRY")"
+  sdk_stage=$(mktemp -d "$DEBUG_DIR.stage.XXXXXX")
+  skill_stage=$(mktemp -d "$DEV_ENTRY.stage.XXXXXX")
+  mkdir "$sdk_stage/new" "$skill_stage/new"
+  rsync -a --delete --exclude "$MARKER" "$pkg/dist/out/" "$sdk_stage/new/"
+  rsync -a --delete --exclude "$MARKER" "$pkg/dist/out/agent-skills/ego-browser/" "$skill_stage/new/"
+  [ -f "$sdk_stage/new/index.js" ] && [ -f "$skill_stage/new/SKILL.md" ] ||
+    die "build produced an incomplete SDK or entry Skill"
+
   if [ -e "$DEBUG_DIR" ] && [ ! -f "$DEBUG_DIR/$MARKER" ]; then
-    local backup="$DEBUG_DIR.bak-$(date +%Y%m%d-%H%M%S)"
-    mv "$DEBUG_DIR" "$backup"
-    echo "Moved the existing debug SDK to $backup"
+    backup="$DEBUG_DIR.bak-$(date +%Y%m%d-%H%M%S)"
+    [ ! -e "$backup" ] && [ ! -L "$backup" ] || die "backup already exists: $backup"
   fi
-  mkdir -p "$DEBUG_DIR"
-  # A copy, not a symlink: ego lite reads the guide from the directory that
-  # holds index.js, and the build replaces dist/ while it runs.
-  rsync -a --delete --exclude "$MARKER" "$pkg/dist/out/" "$DEBUG_DIR/"
   local branch commit
   branch=$(git -C "$repo" branch --show-current)
   commit=$(git -C "$repo" rev-parse --short HEAD)
   local dirty=""
   [ -z "$(git -C "$repo" status --porcelain -- package/ego-browser-v2 skills/ego-browser)" ] || dirty=" +uncommitted changes"
   printf 'repo=%s\nbranch=%s\ncommit=%s%s\ninstalled=%s\n' \
-    "$repo" "$branch" "$commit" "$dirty" "$(date '+%Y-%m-%d %H:%M:%S')" > "$DEBUG_DIR/$MARKER"
+    "$repo" "$branch" "$commit" "$dirty" "$(date '+%Y-%m-%d %H:%M:%S')" > "$sdk_stage/new/$MARKER"
+  cp "$sdk_stage/new/$MARKER" "$skill_stage/new/$MARKER"
+  : > "$sdk_stage/ready"
+  : > "$skill_stage/ready"
+  if [ -e "$DEBUG_DIR" ]; then mv "$DEBUG_DIR" "$sdk_stage/old"; fi
+  if [ -e "$DEV_ENTRY" ]; then mv "$DEV_ENTRY" "$skill_stage/old"; fi
+  mv "$sdk_stage/new" "$DEBUG_DIR"
+  mv "$skill_stage/new" "$DEV_ENTRY"
+  if [ -n "$backup" ]; then
+    mv "$sdk_stage/old" "$backup"
+  fi
+  committed=true
+  [ -z "$backup" ] || echo "Moved the existing debug SDK to $backup"
   echo "Installed SDK and usage guide from $branch@$commit$dirty"
 
   # The app's entry Skill lives inside the signed app bundle, so the agents'
   # links are pointed at a copy instead of writing into the bundle.
-  mkdir -p "$DEV_ENTRY"
-  rsync -a --delete --exclude "$MARKER" "$pkg/dist/out/agent-skills/ego-browser/" "$DEV_ENTRY/"
-  cp "$DEBUG_DIR/$MARKER" "$DEV_ENTRY/$MARKER"
   for link in "${AGENT_LINKS[@]}"; do
     if [ ! -L "$link" ]; then
       echo "  skip $link: not an app-managed Skill link"
@@ -110,7 +150,7 @@ install() {
   echo "ego-browser skill now prints:"
   guide_head
   echo "Start a new agent conversation to use it."
-}
+)
 
 status() {
   echo "Debug SDK: $DEBUG_DIR"

@@ -1905,6 +1905,19 @@ class TaskSpace {
         before,
         tabs,
       );
+      const visibleTargets = new Set(tabs.map((tab) => tab.targetId));
+      if (
+        tabs.verifiedScope === false ||
+        (!completeInventory &&
+          Object.values(ledger.pages).some(
+            (page) =>
+              page.openedBy === "agent" && !visibleTargets.has(page.targetId),
+          ))
+      ) {
+        throw new Error(
+          `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
+        );
+      }
       const keepLabels =
         options.keep === "all"
           ? new Set(Object.keys(ledger.pages))

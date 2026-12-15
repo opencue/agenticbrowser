@@ -597,6 +597,7 @@ export async function completeTaskSpace(
     throw new Error("completeTaskSpace requires ego runtime");
   }
   return withSelection(async () => {
+    const verifiedAt = taskSpaceLookupVersion();
     const match = await findTaskSpace(nameOrId, "completeTaskSpace");
     if (options.keep) {
       if (match.ownership === "user") {
@@ -606,8 +607,10 @@ export async function completeTaskSpace(
       if (typeof ego.completeTaskSpace !== "function") {
         throw new Error("completeTaskSpace requires ego.completeTaskSpace");
       }
-      await legacyTaskSpaceFinish(createTaskSpaceHandle(match), true, () =>
-        invokeEgo("completeTaskSpace", () => ego.completeTaskSpace()),
+      await legacyTaskSpaceFinish(
+        createTaskSpaceHandle(match, {}, { verifiedAt }),
+        true,
+        () => invokeEgo("completeTaskSpace", () => ego.completeTaskSpace()),
       );
     } else {
       if (match.ownership === "user") {
@@ -619,7 +622,11 @@ export async function completeTaskSpace(
         throw new Error("completeTaskSpace requires ego.closeTaskSpace");
       }
       await legacyTaskSpaceFinish(
-        createTaskSpaceHandle({ ...match, ownership: "agent" }),
+        createTaskSpaceHandle(
+          { ...match, ownership: "agent" },
+          {},
+          { verifiedAt },
+        ),
         false,
         () => invokeEgo("completeTaskSpace", () => ego.closeTaskSpace()),
       );
@@ -641,22 +648,23 @@ export async function handOffTaskSpace(nameOrId?: string | number) {
     throw new Error("handOffTaskSpace requires ego.handOffTaskSpace");
   }
   return withSelection(async () => {
+    const verifiedAt = taskSpaceLookupVersion();
+    const locator = nameOrId ?? selectedNativeTaskSpace(ego);
     const match =
-      nameOrId === undefined
+      locator === undefined
         ? undefined
-        : await findTaskSpace(nameOrId, "handOffTaskSpace");
+        : await findTaskSpace(locator, "handOffTaskSpace");
     if (match?.ownership === "user") {
       return { done: false, skipped: "user-owned" as const };
     }
     if (match) await selectTaskSpace(ego, match, "handOffTaskSpace");
-    const id = match?.id ?? selectedNativeTaskSpace(ego);
     const handOff = () =>
       invokeEgo("handOffTaskSpace", () => ego.handOffTaskSpace());
-    if (id === undefined) {
+    if (!match) {
       await handOff();
     } else {
       await legacyTaskSpaceHandoff(
-        createTaskSpaceHandle(match ?? { id, name: "", ownership: "agent" }),
+        createTaskSpaceHandle(match, {}, { verifiedAt }),
         handOff,
       );
     }
@@ -678,12 +686,11 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
     const verifiedAt = taskSpaceLookupVersion();
     const selected =
       nameOrId === undefined ? selectedNativeTaskSpace(ego) : undefined;
+    const locator = nameOrId ?? selected;
     const descriptor =
-      nameOrId !== undefined
-        ? await findTaskSpace(nameOrId, "takeOverTaskSpace")
-        : selected !== undefined && typeof ego.listTaskSpaces === "function"
-          ? (await listTaskSpaces()).find((space) => space.id === selected)
-          : undefined;
+      locator === undefined
+        ? undefined
+        : await findTaskSpace(locator, "takeOverTaskSpace");
     if (descriptor) {
       const id = taskSpaceNumericId(descriptor, "takeOverTaskSpace");
       assertTaskSpaceLookupVersion(id, verifiedAt);
@@ -693,8 +700,7 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
           "takeOverTaskSpace",
         );
       }
-      if (nameOrId !== undefined)
-        await selectTaskSpace(ego, descriptor, "takeOverTaskSpace");
+      await selectTaskSpace(ego, descriptor, "takeOverTaskSpace");
       assertTaskSpaceLookupVersion(id, verifiedAt);
     }
     const result = await invokeEgo("takeOverTaskSpace", () =>
@@ -739,20 +745,21 @@ async function probeCurrentAgentControl() {
 }
 
 /**
- * Block until the agent regains control of the named task space.
+ * Block until the agent regains control of the named or currently selected task space.
  * Polls a harmless probe until it succeeds, or throws when the timeout
  * elapses. Read-only — does not call takeOverTaskSpace.
- * @param {string|number} nameOrId Task space id or name.
+ * @param {string|number} [nameOrId] Task space id or name.
  * @param {{ interval?: number, timeout?: number }} [options] interval & timeout in seconds (default 20s / 600s).
  * @returns {Promise<void>}
  */
 export async function waitForAgentControl(
-  nameOrId: string | number,
+  nameOrId?: string | number,
   options: { interval?: number; timeout?: number } = {},
 ) {
   if (
-    (typeof nameOrId !== "string" && typeof nameOrId !== "number") ||
-    nameOrId === ""
+    nameOrId !== undefined &&
+    ((typeof nameOrId !== "string" && typeof nameOrId !== "number") ||
+      nameOrId === "")
   ) {
     throw new Error("waitForAgentControl requires a task space name or id");
   }
@@ -760,13 +767,17 @@ export async function waitForAgentControl(
   if (!ego) {
     throw new Error("waitForAgentControl requires ego runtime");
   }
-  const match = await findTaskSpace(nameOrId, "waitForAgentControl");
+  const locator = nameOrId ?? selectedNativeTaskSpace(ego);
+  const match =
+    locator === undefined
+      ? undefined
+      : await findTaskSpace(locator, "waitForAgentControl");
   const interval = typeof options.interval === "number" ? options.interval : 20;
   const timeout = typeof options.timeout === "number" ? options.timeout : 600;
   const deadline = Date.now() + timeout * 1000;
   while (true) {
     const available = await withSelection(async () => {
-      await selectTaskSpace(ego, match, "waitForAgentControl");
+      if (match) await selectTaskSpace(ego, match, "waitForAgentControl");
       return probeCurrentAgentControl();
     });
     if (available) return;

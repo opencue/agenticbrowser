@@ -1522,6 +1522,33 @@ test("selected-space legacy handoff and takeover share v2 control boundaries", a
   );
 });
 
+test("selected-space takeover rejects a remembered space missing from the list", async () => {
+  let listed = true;
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: listed
+            ? [{ id: 85, name: "lost", ownership: "agent" }]
+            : [],
+        };
+      },
+      async useTaskSpace() {},
+      async listTabs() {
+        return { tabs: [{ targetId: "before", active: true }] };
+      },
+      async takeOverTaskSpace() {
+        assert.fail("must not take over a different space");
+      },
+    },
+    async () => {
+      await useTaskSpace(85);
+      listed = false;
+      await assert.rejects(() => takeOverTaskSpace(), /task space.*not found/i);
+    },
+  );
+});
+
 test("useOrCreateTaskSpace rejects unknown ownership", async () => {
   await withEgo(
     {
@@ -1564,6 +1591,20 @@ function taskSpaceEgo(snapshot) {
     snapshot,
   };
 }
+
+test("waitForAgentControl accepts the currently selected space without a locator", async () => {
+  let probes = 0;
+  await withEgo(
+    {
+      async snapshot() {
+        probes++;
+        return { snapshot: "" };
+      },
+    },
+    () => waitForAgentControl(undefined, { timeout: 0 }),
+  );
+  assert.equal(probes, 1);
+});
 
 test("waitForAgentControl retries while snapshot reports user control", async () => {
   const restore = helperExports.__testing.setOverrides({
