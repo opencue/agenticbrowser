@@ -34,7 +34,18 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
       if (method === "Target.closeTarget") {
         const tid = (params as { targetId?: string })?.targetId;
         if (tid) fake.closedTargets.push(tid);
+        fake.targets = fake.targets.filter(({ targetId }) => targetId !== tid);
         return { success: true };
+      }
+      if (method === "Target.getTargetInfo") {
+        const { targetId } = params as { targetId: string };
+        const targetInfo = fake.targets.find((tab) => tab.targetId === targetId);
+        if (!targetInfo) {
+          throw new Error(
+            "CDP error for Target.getTargetInfo: No target with given id found",
+          );
+        }
+        return { targetInfo };
       }
       if (method === "Accessibility.enable") return {};
       if (method === "Browser.getWindowForTarget") return { windowId: 7 };
@@ -229,12 +240,50 @@ test("createTab creates target and assigns to selected space", async () => {
     url: "https://example.com",
   });
   assert.ok(created.targetId);
+  assert.equal(created.created, true);
   assert.deepEqual(sm.targetsForSelected(), [created.targetId]);
 
   const listed = await runtime.handle("listTabs", {});
+  assert.equal(listed.verifiedScope, true);
   assert.equal(listed.tabs.length, 1);
   assert.equal(listed.tabs[0].targetId, created.targetId);
   assert.equal(listed.tabs[0].url, "https://example.com");
+});
+
+test("close waits until all concurrent Linux bridge tab creations are registered", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("creating");
+  sm.use(space.id);
+  const createTarget = fakeCdp.createTarget;
+  const release: Array<() => void> = [];
+  fakeCdp.createTarget = async (url) => {
+    const targetId = await createTarget(url);
+    await new Promise<void>((resolve) => release.push(resolve));
+    return targetId;
+  };
+  const first = runtime.handle("createTab");
+  const second = runtime.handle("createTab");
+  await Promise.resolve();
+  try {
+    release[0]();
+    const { targetId } = await first;
+    assert.deepEqual(
+      await runtime.handle("closeTaskSpaceIfUnchanged", {
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [],
+      }),
+      { closed: false },
+    );
+    assert.equal(await runtime.closeSpace(space.id), false);
+    assert.equal((await runtime.handle("listTabs")).verifiedScope, false);
+    assert.deepEqual(fakeCdp.closedTargets, []);
+  } finally {
+    release[1]();
+    await Promise.allSettled([first, second]);
+  }
+  assert.equal((await runtime.handle("listTabs")).tabs.length, 2);
+  assert.equal(await runtime.closeSpace(space.id), true);
 });
 
 test("createTab fails without selected space", async () => {
@@ -243,6 +292,20 @@ test("createTab fails without selected space", async () => {
     () => runtime.handle("createTab", { url: "https://x" }),
     (err: any) => err.error_code === "EGO_TASK_SPACE_NOT_SELECTED",
   );
+});
+
+test("repeated partial lists do not erase a tab from the verified scope", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("partial");
+  sm.use(space.id);
+  const page = await runtime.handle("createTab", { url: "about:blank" });
+  const originalList = fakeCdp.listPageTargets;
+  fakeCdp.listPageTargets = async () => [];
+  assert.equal((await runtime.handle("listTabs")).verifiedScope, false);
+  assert.equal((await runtime.handle("listTabs")).verifiedScope, false);
+  assert.deepEqual(sm.targetsForSelected(), [page.targetId]);
+  fakeCdp.listPageTargets = originalList;
+  assert.equal((await runtime.handle("listTabs")).verifiedScope, true);
 });
 
 test("task space create / use / claim / handOff / takeOver", async () => {
@@ -388,6 +451,130 @@ test("closeTaskSpace removes agent space and closes targets", async () => {
     undefined,
   );
   assert.deepEqual(fakeCdp.closedTargets, ["t-close"]);
+});
+
+for (const guarded of [true, false]) {
+  test(`${guarded ? "guarded finish" : "explicit close"} keeps a pending hidden tab registered`, async () => {
+    const { sm, fakeCdp, runtime } = setup();
+    const space = sm.createAgentSpace("pending-close");
+    sm.use(space.id);
+    const { targetId } = await runtime.handle("createTab");
+    const guard = { spaceId: space.id, targetIds: [targetId], blankTargetIds: [] };
+    const close = () =>
+      guarded
+        ? runtime.handle("closeTaskSpaceIfUnchanged", guard)
+        : runtime.handle("closeTaskSpace");
+    const { send, listPageTargets } = fakeCdp;
+    let hidden = false;
+    fakeCdp.send = async (method, ...args) => {
+      if (method !== "Target.closeTarget") return send(method, ...args);
+      hidden = true;
+      return { success: true };
+    };
+    fakeCdp.listPageTargets = () =>
+      hidden ? Promise.resolve([]) : listPageTargets();
+
+    if (guarded) assert.deepEqual(await close(), { closed: false });
+    else await assert.rejects(close, /could not be closed/);
+    await runtime.handle("listTaskSpaces");
+    assert.deepEqual(sm.selected()?.targetIds, [targetId]);
+    assert.equal(fakeCdp.targets[0].targetId, targetId);
+    fakeCdp.send = send;
+    hidden = false;
+    if (guarded) {
+      const empty = { ...guard, targetIds: [] };
+      assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", empty), {
+        closed: false,
+      });
+      fakeCdp.targets.length = 0; // Chromium finishes the original request late.
+      assert.deepEqual(await runtime.handle("listTabs"), {
+        tabs: [],
+        verifiedScope: true,
+      });
+      await runtime.handle("handOffTaskSpace");
+      assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", empty), {
+        closed: false,
+      });
+      await runtime.handle("takeOverTaskSpace");
+      assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", empty), {
+        closed: true,
+      });
+      assert.deepEqual(fakeCdp.closedTargets, []);
+    } else {
+      assert.deepEqual(await close(), { done: true });
+    }
+    assert.equal(sm.list().some(({ id }) => id === space.id), false);
+  });
+}
+
+test("guarded finish refuses a live untracked popup from a work tab", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("work");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  fakeCdp.targets.push({
+    targetId: "popup",
+    title: "Work in a new tab",
+    url: "https://example.test/work",
+    type: "page",
+    openerId: targetId,
+  });
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(fakeCdp.closedTargets, []);
+  assert.equal(sm.selected()?.id, space.id);
+});
+
+test("guarded finish refuses an unlisted target and never closes another space", async () => {
+  const { sm, fakeCdp, runtime } = setup({
+    targets: [
+      {
+        targetId: "user-tab",
+        title: "User",
+        url: "https://u.example",
+        type: "page",
+      },
+    ],
+  });
+  sm.adoptOrphanTargets(["user-tab"]);
+  const space = sm.createAgentSpace("guarded");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab", {
+    url: "about:blank",
+  });
+  const guard = {
+    spaceId: space.id,
+    targetIds: [targetId],
+    blankTargetIds: [targetId],
+  };
+  const second = await runtime.handle("createTab", {
+    url: "https://a.example",
+  });
+  assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", guard), {
+    closed: false,
+  });
+  assert.deepEqual(fakeCdp.closedTargets, []);
+
+  const result = await runtime.handle("closeTaskSpaceIfUnchanged", {
+    ...guard,
+    targetIds: [targetId, second.targetId],
+  });
+  assert.deepEqual(result, { closed: true });
+  assert.equal(
+    sm.list().some(({ id }) => id === space.id),
+    false,
+  );
+  assert.deepEqual(fakeCdp.closedTargets, [targetId, second.targetId]);
+  assert.deepEqual(
+    fakeCdp.targets.map(({ targetId }) => targetId),
+    ["user-tab"],
+  );
 });
 
 test("sendCDPMessage forwards when agent controls space", async () => {

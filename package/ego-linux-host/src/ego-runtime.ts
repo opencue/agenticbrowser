@@ -5,11 +5,11 @@
  * blocks on snapshot / page-domain CDP.
  */
 
-import type { CdpBridge } from "./cdp-bridge.js";
+import type { CdpBridge, CdpPageTarget } from "./cdp-bridge.js";
 import { makeEgoError } from "./errors.js";
 import type { RpcEvent } from "./rpc.js";
 import { snapshotPage, type SnapshotOptions } from "./snapshot-engine.js";
-import type { SpaceManager } from "./space-manager.js";
+import type { PrunedSpace, Space, SpaceManager } from "./space-manager.js";
 
 /** Browser-level CDP domains that remain allowed under user control. */
 function isBrowserLevelMethod(method: string): boolean {
@@ -28,6 +28,12 @@ export type EgoRuntimeDeps = {
 
 export type EgoRuntime = {
   handle(method: string, params?: any): Promise<any>;
+  listReconciledTabs(): Promise<CdpPageTarget[]>;
+  closeSpace(
+    id: number,
+    eligible?: () => boolean,
+    reason?: PrunedSpace["reason"],
+  ): Promise<boolean>;
   /** Subscribe to runtime-pushed events (cdp.message, cdp.sendError). */
   onEvent(handler: (ev: RpcEvent) => void): () => void;
   /**
@@ -35,6 +41,12 @@ export type EgoRuntime = {
    * Call after connect / reconnect. Returns unsubscribe.
    */
   attachCdpForwarding(): () => void;
+};
+
+export type FinishCloseGuard = {
+  spaceId: number;
+  targetIds: string[];
+  blankTargetIds: string[];
 };
 
 function normalizeMethod(method: string): string {
@@ -67,6 +79,7 @@ function publicSpace(space: {
  */
 export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   const eventHandlers = new Set<(ev: RpcEvent) => void>();
+  const pendingTabCreates = new Map<number, number>();
   let detachCdp: (() => void) | undefined;
 
   function emit(ev: RpcEvent): void {
@@ -119,10 +132,42 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     });
   }
 
-  async function listTabs(): Promise<{ tabs: any[] }> {
-    const all = await deps.getCdp().listPageTargets();
+  async function targetIsGone(cdp: CdpBridge, targetId: string): Promise<boolean> {
+    try {
+      await cdp.send("Target.getTargetInfo", { targetId });
+    } catch (error) {
+      return (
+        error instanceof Error &&
+        error.message ===
+          "CDP error for Target.getTargetInfo: No target with given id found"
+      );
+    }
+    return false;
+  }
+
+  async function listReconciledTabs() {
+    const cdp = deps.getCdp();
+    const tracked = deps.spaceManager.list().flatMap((space) => space.targetIds);
+    const all = await cdp.listPageTargets();
+    const visible = new Set(all.map(({ targetId }) => targetId));
+    await Promise.all(
+      tracked.filter((id) => !visible.has(id)).map(async (id) => {
+        if (await targetIsGone(cdp, id)) deps.spaceManager.untrackTarget(id);
+      }),
+    );
     deps.spaceManager.reconcileTargets(all);
-    const allowed = new Set(deps.spaceManager.targetsForSelected());
+    return all;
+  }
+
+  async function listTabs(): Promise<{ tabs: any[]; verifiedScope: boolean }> {
+    const all = await listReconciledTabs();
+    const selected = deps.spaceManager.selected();
+    const visible = new Set(all.map(({ targetId }) => targetId));
+    const verifiedScope =
+      selected !== null &&
+      !pendingTabCreates.has(selected.id) &&
+      selected.targetIds.every((id) => visible.has(id));
+    const allowed = new Set(selected?.targetIds);
     const filtered = all.filter((t) => allowed.has(t.targetId));
     const activeTargetId = deps.spaceManager.activeTargetForSelected();
     const fallbackTargetId = filtered.at(-1)?.targetId;
@@ -133,11 +178,12 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       active: t.targetId === (activeTargetId ?? fallbackTargetId),
       index,
     }));
-    return { tabs };
+    return { tabs, verifiedScope };
   }
 
   async function createTab(params: { url?: string } = {}): Promise<{
     targetId: string;
+    created: true;
   }> {
     const selected = deps.spaceManager.selected();
     if (!selected) {
@@ -150,9 +196,25 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       typeof params?.url === "string" && params.url !== ""
         ? params.url
         : "about:blank";
-    const targetId = await deps.getCdp().createTarget(url);
-    deps.spaceManager.assignTarget(targetId);
-    return { targetId };
+    const cdp = deps.getCdp();
+    pendingTabCreates.set(
+      selected.id,
+      (pendingTabCreates.get(selected.id) ?? 0) + 1,
+    );
+    try {
+      const targetId = await cdp.createTarget(url);
+      try {
+        deps.spaceManager.assignTarget(targetId, selected.id);
+      } catch (error) {
+        await cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
+        throw error;
+      }
+      return { targetId, created: true };
+    } finally {
+      const remaining = (pendingTabCreates.get(selected.id) ?? 1) - 1;
+      if (remaining === 0) pendingTabCreates.delete(selected.id);
+      else pendingTabCreates.set(selected.id, remaining);
+    }
   }
 
   async function snapshot(params: SnapshotOptions = {}): Promise<{
@@ -241,7 +303,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   }
 
   async function listTaskSpaces() {
-    deps.spaceManager.reconcileTargets(await deps.getCdp().listPageTargets());
+    await listReconciledTabs();
     return { taskSpaces: deps.spaceManager.listPublic() };
   }
 
@@ -311,23 +373,148 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   }
 
   async function closeTaskSpace() {
-    if (!deps.spaceManager.selected()) {
+    const selected = deps.spaceManager.selected();
+    if (!selected) {
       throw makeEgoError(
         "EGO_TASK_SPACE_NOT_SELECTED",
         "task space not selected",
       );
     }
-    const targetIds = deps.spaceManager.closeSelected();
-    // Best-effort close page targets in Chrome
-    const cdp = deps.getCdp();
-    for (const targetId of targetIds) {
-      try {
-        await cdp.send("Target.closeTarget", { targetId });
-      } catch {
-        // ignore close failures
-      }
+    if (!(await closeSpace(selected.id, () => deps.spaceManager.selected()?.id === selected.id))) {
+      throw makeEgoError(
+        "EGO_OPERATION_FAILED",
+        "Some task space tabs could not be closed. Try again.",
+      );
     }
     return { done: true };
+  }
+
+  async function closeSpace(
+    id: number,
+    eligible = () => true,
+    reason?: PrunedSpace["reason"],
+  ): Promise<boolean> {
+    const initial = deps.spaceManager.get(id);
+    if (!initial) return false;
+    const owner = initial.ownership;
+    const current = () => {
+      const space = deps.spaceManager.get(id);
+      return space?.ownership === owner &&
+        !pendingTabCreates.has(id) &&
+        eligible()
+        ? space
+        : null;
+    };
+    if (reason) {
+      // Reconcile just before pruning this candidate. An unlisted but still
+      // tracked tab is not evidence that the workspace is safe to sweep.
+      const visible = new Set(
+        (await listReconciledTabs()).map(({ targetId }) => targetId),
+      );
+      if (!current()?.targetIds.every((targetId) => visible.has(targetId))) {
+        return false;
+      }
+    }
+    const space = current();
+    if (!space) return false;
+    const expected = new Set(space.targetIds);
+    const blanks = reason === "abandoned" ? new Set(expected) : new Set<string>();
+    if (!(await closeTargets(expected, blanks, current))) {
+      return false;
+    }
+    // The await above yields; validate one last time before deleting.
+    if (current()?.targetIds.length !== 0) return false;
+    deps.spaceManager.close(id, reason);
+    return true;
+  }
+
+  async function closeTargets(
+    expected: Set<string>,
+    blanks: Set<string>,
+    current: () => Space | null,
+    inventoryUnchanged?: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const cdp = deps.getCdp();
+    const isBlank = async (targetId: string) => {
+      const info = await cdp
+        .send("Target.getTargetInfo", { targetId })
+        .catch(() => undefined);
+      return info?.targetInfo?.url === "about:blank";
+    };
+    for (const targetId of blanks) {
+      if (!(await isBlank(targetId))) return false;
+    }
+    for (const targetId of expected) {
+      if (inventoryUnchanged && !(await inventoryUnchanged())) return false;
+      if (blanks.has(targetId) && !(await isBlank(targetId))) return false;
+      const space = current();
+      if (
+        space?.targetIds.length !== expected.size ||
+        !space.targetIds.every((id) => expected.has(id))
+      ) {
+        return false;
+      }
+      await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+      // An acknowledgement or a missing entry in a bulk list isn't proof.
+      const deadline = Date.now() + 500;
+      while (!(await targetIsGone(cdp, targetId))) {
+        if (Date.now() >= deadline) return false;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      deps.spaceManager.untrackTarget(targetId);
+      expected.delete(targetId);
+    }
+    return true;
+  }
+
+  async function closeTaskSpaceIfUnchanged(guard: FinishCloseGuard) {
+    const notClosed = { closed: false };
+    if (
+      !Array.isArray(guard.targetIds) ||
+      !Array.isArray(guard.blankTargetIds)
+    ) {
+      return notClosed;
+    }
+    const expected = new Set(guard.targetIds);
+    const blanks = new Set(guard.blankTargetIds);
+    const originalTargets = new Set(expected);
+    const current = () => {
+      const selected = deps.spaceManager.selected();
+      return selected?.ownership === "agent" &&
+        selected.id === guard.spaceId &&
+        !pendingTabCreates.has(guard.spaceId)
+        ? selected
+        : null;
+    };
+    const cdp = deps.getCdp();
+    const openedByWorkTab = (tab: { targetId: string; openerId?: string }) =>
+      tab.openerId !== undefined &&
+      originalTargets.has(tab.openerId) &&
+      !originalTargets.has(tab.targetId);
+    const live = new Map(
+      (await cdp.listPageTargets()).map((tab) => [tab.targetId, tab]),
+    );
+    const before = current();
+    if (
+      !before ||
+      [...live.values()].some(openedByWorkTab) ||
+      before.targetIds.length !== expected.size ||
+      !before.targetIds.every((id) => expected.has(id) && live.has(id)) ||
+      ![...blanks].every(
+        (id) => expected.has(id) && live.get(id)?.url === "about:blank",
+      )
+    ) {
+      return notClosed;
+    }
+    const inventoryUnchanged = async () =>
+      !(await cdp.listPageTargets()).some(openedByWorkTab);
+    if (!(await closeTargets(expected, blanks, current, inventoryUnchanged))) {
+      return notClosed;
+    }
+    if (!(await inventoryUnchanged())) return notClosed;
+    if (current()?.targetIds.length !== 0) return notClosed;
+    deps.spaceManager.close(guard.spaceId);
+    return { closed: true };
   }
 
   async function presentTaskSpace(params: { id?: number } = {}): Promise<{
@@ -347,8 +534,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     }
 
     const cdp = deps.getCdp();
-    const allTargets = await cdp.listPageTargets();
-    deps.spaceManager.reconcileTargets(allTargets);
+    const allTargets = await listReconciledTabs();
     const space = deps.spaceManager
       .list()
       .find((candidate) => candidate.id === spaceId);
@@ -458,6 +644,8 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         return completeTaskSpace();
       case "closeTaskSpace":
         return closeTaskSpace();
+      case "closeTaskSpaceIfUnchanged":
+        return closeTaskSpaceIfUnchanged(params);
       case "handOffTaskSpace":
         return handOffTaskSpace();
       case "presentTaskSpace":
@@ -480,5 +668,5 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     }
   }
 
-  return { handle, onEvent, attachCdpForwarding };
+  return { handle, listReconciledTabs, closeSpace, onEvent, attachCdpForwarding };
 }

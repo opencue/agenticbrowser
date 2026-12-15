@@ -14,6 +14,7 @@ export type CdpPageTarget = {
   title: string;
   url: string;
   type: string;
+  openerId?: string;
 };
 
 export type CdpBridge = {
@@ -254,11 +255,15 @@ function wrapSessionAsBridge(
     },
     async listPageTargets() {
       const result = await session.send("Target.getTargets");
-      const infos = (result?.targetInfos ?? []) as Array<{
+      if (!Array.isArray(result?.targetInfos)) {
+        throw new Error("Target.getTargets returned no target inventory");
+      }
+      const infos = result.targetInfos as Array<{
         targetId?: string;
         title?: string;
         url?: string;
         type?: string;
+        openerId?: string;
       }>;
       return infos
         .filter((t) => t.type === "page")
@@ -267,6 +272,7 @@ function wrapSessionAsBridge(
           title: String(t.title ?? ""),
           url: String(t.url ?? ""),
           type: String(t.type ?? "page"),
+          ...(typeof t.openerId === "string" ? { openerId: t.openerId } : {}),
         }));
     },
     async createTarget(url: string) {

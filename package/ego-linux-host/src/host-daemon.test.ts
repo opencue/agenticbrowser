@@ -205,6 +205,67 @@ test("control center sweep removes abandoned spaces while keeping the selected g
   });
 });
 
+test("dashboard sweep and explicit close retain a live tab after close is acknowledged", async () => {
+  await withTempDir(async (dir) => {
+    const config = { ...testConfig(dir), spaceAbandonedSeconds: 0.001 };
+    const tab = { targetId: "pending", type: "page", title: "", url: "about:blank" };
+    let alive = false;
+    let hidden = true;
+    let closeCalls = 0;
+    let pending = true;
+    const daemon = await startDaemon({
+      config,
+      ensureChrome: async () => ({
+        pid: null, cdpPort: config.cdpPort, userDataDir: config.userDataDir, async kill() {},
+      }),
+      connectCdp: async () => ({
+        async send(method: string) {
+          if (method === "Target.closeTarget") {
+            closeCalls++;
+            if (!pending) alive = false;
+            return { success: true };
+          }
+          if (method === "Target.getTargetInfo") {
+            if (alive) return { targetInfo: tab };
+            throw new Error("CDP error for Target.getTargetInfo: No target with given id found");
+          }
+          return {};
+        },
+        async createTarget() {
+          alive = true;
+          return tab.targetId;
+        },
+        async listPageTargets() { return alive && !hidden ? [tab] : []; },
+        sendRaw() {},
+        onEvent() { return () => {}; },
+        async attach() { return "session"; },
+        async close() {},
+      }),
+    });
+    try {
+      const old = await rpcCall(daemon.socketPath, "ego.createTaskSpace", { name: "pending" });
+      await rpcCall(daemon.socketPath, "ego.useTaskSpace", { id: old.id });
+      await rpcCall(daemon.socketPath, "ego.createTab");
+      await rpcCall(daemon.socketPath, "ego.createTaskSpace", { name: "selected" });
+      const { url } = await rpcCall(daemon.socketPath, "controlCenter");
+      const control = new URL(url);
+      const state = () => fetch(new URL("/api/state" + control.search, url)).then((r) => r.json());
+      assert.equal((await state()).spaces.find((space: any) => space.id === old.id)?.tabCount, 1);
+      assert.equal(closeCalls, 0, "a partial inventory cannot authorize pruning");
+      hidden = false;
+      const close = () => fetch(new URL(`/api/spaces/${old.id}/close${control.search}`, url), { method: "POST" });
+      assert.equal((await close()).status, 500);
+      assert.ok(alive);
+      pending = false;
+      assert.deepEqual(await (await close()).json(), { done: true });
+      assert.equal((await state()).spaces.some((space: any) => space.id === old.id), false);
+      assert.equal(alive, false);
+    } finally {
+      await daemon.close();
+    }
+  });
+});
+
 test("daemon rejects unknown methods", async () => {
   await withTempDir(async (dir) => {
     const daemon = await startDaemon({
