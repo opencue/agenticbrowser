@@ -54,6 +54,31 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
       }
       if (method === "Page.createIsolatedWorld")
         return { executionContextId: 1 };
+      const expression = (params as { expression?: string })?.expression ?? "";
+      if (method === "Runtime.evaluate" && expression.startsWith("debugger;")) {
+        fake.deliverMessage({
+          sessionId,
+          method: "Debugger.scriptParsed",
+          params: {
+            executionContextId: 1,
+            scriptId: "guard-script",
+            url: expression.split("sourceURL=")[1],
+          },
+        });
+        fake.deliverMessage({
+          sessionId,
+          method: "Debugger.paused",
+          params: {
+            callFrames: [
+              {
+                location: { scriptId: "guard-script" },
+                callFrameId: "guard-frame",
+              },
+            ],
+          },
+        });
+        return {};
+      }
       if (method === "DOM.getDocument") {
         assert.deepEqual(params, { depth: 2, pierce: true });
         const target = fake.targets.find(
@@ -70,11 +95,16 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
           root: { children: [{ nodeName: "HTML", children: [head, body] }] },
         };
       }
-      if (method === "Runtime.evaluate" && sessionId?.startsWith("session-")) {
+      if (
+        method === "Debugger.evaluateOnCallFrame" &&
+        sessionId?.startsWith("session-")
+      ) {
+        assert.equal(
+          (params as { callFrameId: string }).callFrameId,
+          "guard-frame",
+        );
         const targetId = sessionId.slice("session-".length);
         const target = fake.targets.find((tab) => tab.targetId === targetId);
-        const expression =
-          (params as { expression?: string })?.expression ?? "";
         const closed =
           target?.url === "about:blank" &&
           !(target.title && expression.includes("hasChildNodes"));
@@ -826,14 +856,43 @@ test("guarded finish cannot close a navigated anchor from a stale direct reply",
   assert.deepEqual(fakeCdp.closedTargets, []);
 });
 
-for (const content of ["light DOM", "closed shadow DOM"]) {
+for (const content of [
+  "light DOM",
+  "closed shadow DOM",
+  "late closed shadow DOM",
+]) {
   test(`guarded finish preserves about:blank with ${content}`, async () => {
     const { sm, fakeCdp, runtime } = setup();
     const space = sm.createAgentSpace("unsaved-anchor");
     sm.use(space.id);
     const { targetId } = await runtime.handle("createTab");
     if (content === "light DOM") fakeCdp.targets[0].title = "unsaved draft";
-    else Object.assign(fakeCdp.targets[0], { closedShadow: true });
+    else if (content === "closed shadow DOM") {
+      Object.assign(fakeCdp.targets[0], { closedShadow: true });
+    } else {
+      const { send } = fakeCdp;
+      fakeCdp.send = async (method, ...args) => {
+        const probe =
+          method === "Runtime.evaluate" &&
+          (args[0] as { expression?: string })?.expression?.startsWith(
+            "debugger;",
+          );
+        if (probe) {
+          // The last opener task before the renderer pauses writes its draft.
+          Object.assign(fakeCdp.targets[0], { closedShadow: true });
+        }
+        const result = await send(method, ...args);
+        if (method === "DOM.getDocument") {
+          // A separate opener can write to this blank page between CDP calls.
+          if (
+            !fakeCdp.calls.some(({ method }) => method === "Debugger.enable")
+          ) {
+            Object.assign(fakeCdp.targets[0], { closedShadow: true });
+          }
+        }
+        return result;
+      };
+    }
     assert.deepEqual(
       await runtime.handle("closeTaskSpaceIfUnchanged", {
         spaceId: space.id,
@@ -846,6 +905,30 @@ for (const content of ["light DOM", "closed shadow DOM"]) {
     assert.deepEqual(fakeCdp.closedTargets, []);
   });
 }
+
+test("guarded finish does not close after its renderer pause has ended", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("resumed");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  const { send } = fakeCdp;
+  fakeCdp.send = async (method, params, sessionId) => {
+    const result = await send(method, params, sessionId);
+    if (method === "DOM.getDocument") {
+      fakeCdp.deliverMessage({ method: "Debugger.resumed", sessionId });
+    }
+    return result;
+  };
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [targetId],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(fakeCdp.closedTargets, []);
+});
 
 for (const source of [
   "replay",

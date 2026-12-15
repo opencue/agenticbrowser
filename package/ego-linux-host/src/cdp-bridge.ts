@@ -19,7 +19,12 @@ export type CdpPageTarget = {
 };
 
 export type CdpBridge = {
-  send(method: string, params?: object, sessionId?: string): Promise<any>;
+  send(
+    method: string,
+    params?: object,
+    sessionId?: string,
+    timeoutMs?: number,
+  ): Promise<any>;
   sendRaw(payload: object): void;
   onEvent(handler: (msg: any) => void): () => void;
   /**
@@ -44,7 +49,12 @@ export type CdpSessionOptions = {
 };
 
 export type CdpSession = {
-  send(method: string, params?: object, sessionId?: string): Promise<any>;
+  send(
+    method: string,
+    params?: object,
+    sessionId?: string,
+    timeoutMs?: number,
+  ): Promise<any>;
   sendRaw(payload: object): void;
   onEvent(handler: (msg: any) => void): () => void;
   /** All parsed incoming messages (id responses and events). */
@@ -69,7 +79,7 @@ export function createCdpSession(
   transport: CdpTransport,
   options: CdpSessionOptions = {},
 ): CdpSession {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let nextId = 1;
   const pending = new Map<number, Pending>();
   const eventHandlers = new Set<(msg: any) => void>();
@@ -131,6 +141,7 @@ export function createCdpSession(
     method: string,
     params?: object,
     sessionId?: string,
+    timeoutMs = defaultTimeoutMs,
   ): Promise<any> {
     if (disposed) {
       return Promise.reject(
@@ -240,8 +251,8 @@ function wrapSessionAsBridge(
   onClose?: () => void | Promise<void>,
 ): CdpBridge {
   return {
-    send: (method, params, sessionId) =>
-      session.send(method, params, sessionId),
+    send: (method, params, sessionId, timeoutMs) =>
+      session.send(method, params, sessionId, timeoutMs),
     sendRaw: (payload) => session.sendRaw(payload),
     onEvent: (handler) => session.onEvent(handler),
     onMessage: (handler) => session.onMessage(handler),

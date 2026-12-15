@@ -5,6 +5,7 @@
  * blocks on snapshot / page-domain CDP.
  */
 
+import { randomUUID } from "node:crypto";
 import type { CdpBridge, CdpPageTarget } from "./cdp-bridge.js";
 import { makeEgoError } from "./errors.js";
 import type { RpcEvent } from "./rpc.js";
@@ -540,6 +541,39 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     const requestBlankClose = async (targetId: string) => {
       const sessionId = await cdp.attach(targetId).catch(() => undefined);
       if (!sessionId) return false;
+      const pauseTimeoutMs = 500;
+      const source = `ego-finish-guard://${randomUUID()}`;
+      let context: number | undefined;
+      let scriptId: string | undefined;
+      let ownedFrame: string | undefined;
+      let seenPause = false;
+      let signalPause: (result?: string) => void = () => {};
+      const paused = new Promise<string | undefined>((resolve) => {
+        signalPause = resolve;
+      });
+      const stop = cdp.onEvent((event) => {
+        if (event.sessionId !== sessionId) return;
+        const params = event.params;
+        if (
+          event.method === "Debugger.scriptParsed" &&
+          context !== undefined &&
+          params?.executionContextId === context &&
+          params?.url === source
+        ) {
+          scriptId = params.scriptId;
+        } else if (event.method === "Debugger.paused") {
+          seenPause = true;
+          const top = params?.callFrames?.[0];
+          ownedFrame =
+            scriptId && top?.location?.scriptId === scriptId
+              ? top.callFrameId
+              : undefined;
+          signalPause(ownedFrame);
+        } else if (event.method === "Debugger.resumed") {
+          ownedFrame = undefined;
+        }
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const { frameTree } = await cdp.send(
           "Page.getFrameTree",
@@ -551,11 +585,35 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
           { frameId: frameTree.frame.id, worldName: "ego.finish.guard" },
           sessionId,
         );
-        // The DOM domain can see closed shadow roots that page JS cannot.
+        if (!Number.isSafeInteger(executionContextId) || !scopeMatches())
+          return false;
+        context = executionContextId;
+        await cdp.send("Debugger.enable", {}, sessionId, pauseTimeoutMs);
+        if (seenPause || !scopeMatches()) return false;
+        // Inspect closed shadow roots while page scripts are paused. A probe
+        // in an isolated world identifies our own pause by script and frame.
+        const probe = cdp
+          .send(
+            "Runtime.evaluate",
+            {
+              contextId: context,
+              expression: `debugger;\n//# sourceURL=${source}`,
+            },
+            sessionId,
+            pauseTimeoutMs,
+          )
+          .then(
+            () => undefined,
+            () => undefined,
+          );
+        timer = setTimeout(signalPause, pauseTimeoutMs);
+        const callFrameId = await Promise.race([paused, probe]);
+        if (!callFrameId || ownedFrame !== callFrameId) return false;
         const { root } = await cdp.send(
           "DOM.getDocument",
           { depth: 2, pierce: true },
           sessionId,
+          pauseTimeoutMs,
         );
         const html = root?.children?.[0];
         const [head, body] = html?.children ?? [];
@@ -566,14 +624,13 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
           [html, head, body].some((node) => node.shadowRoots?.length)
         )
           return false;
-        if (!Number.isSafeInteger(executionContextId) || !scopeMatches())
-          return false;
-        // Compare and close in one renderer task, not two browser commands.
+        if (ownedFrame !== callFrameId || !scopeMatches()) return false;
+        // Evaluating on the paused frame also refuses a stale pause after resume.
         const reply = await cdp
           .send(
-            "Runtime.evaluate",
+            "Debugger.evaluateOnCallFrame",
             {
-              contextId: executionContextId,
+              callFrameId,
               expression: `location.href === "about:blank" &&
                 document.childNodes.length === 1 &&
                 document.documentElement?.childNodes.length === 2 &&
@@ -586,14 +643,27 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
               returnByValue: true,
             },
             sessionId,
+            pauseTimeoutMs,
           )
           .catch(() => undefined);
         return reply?.result?.value !== false;
       } catch {
         return false;
       } finally {
+        clearTimeout(timer);
+        if (ownedFrame) {
+          await cdp
+            .send("Debugger.resume", {}, sessionId, pauseTimeoutMs)
+            .catch(() => {});
+        }
+        stop();
         await cdp
-          .send("Target.detachFromTarget", { sessionId })
+          .send(
+            "Target.detachFromTarget",
+            { sessionId },
+            undefined,
+            pauseTimeoutMs,
+          )
           .catch(() => {});
       }
     };
