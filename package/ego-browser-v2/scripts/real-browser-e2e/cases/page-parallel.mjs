@@ -31,7 +31,7 @@ export function pageParallelLoadCase() {
 
     // Input waits for the shared work and still lands on its own Page.
     const target = pages[1];
-    await target.goto(baseUrl + "/?parallel-click=1");
+    await target.goto(baseUrl + "/?parallel-click=1", { waitUntil: "domcontentloaded" });
     await Promise.all([
       pages[2].goto(baseUrl + "/slow-page?ms=800&group=" + group + "-mixed"),
       target.click("loc=role:button[name='Increment counter']", {

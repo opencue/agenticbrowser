@@ -259,6 +259,18 @@ export function egoSource(body, context) {
       return page;
     }
 
+    async function directIframeTarget(task, page, pathname) {
+      const { frameTree } = await page.cdp("Page.getFrameTree");
+      const { targetInfos } = await task.cdp("Target.getTargets");
+      return targetInfos.find((target) =>
+        target.type === "iframe" &&
+        (target.parentFrameId
+          ? target.parentFrameId === frameTree.frame.id
+          : target.parentId === page.targetId) &&
+        target.url.includes(pathname)
+      )?.targetId;
+    }
+
     async function waitForJsValue(expression, expected, message, debugExpression = null) {
       const deadline = Date.now() + 2000;
       let last;

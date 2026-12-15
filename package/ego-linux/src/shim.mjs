@@ -177,6 +177,12 @@ export async function createEgoShim({
       cursor.reading();
       return snapshot.snapshot(options);
     },
+    async snapshotInSession(options, sessions) {
+      const error = taskSpaces.pageControlErrorSync();
+      if (error) return error;
+      cursor.reading();
+      return snapshot.snapshot(options, sessions);
+    },
 
     // --- Task spaces --------------------------------------------------------
     listTaskSpaces: taskSpaces.listTaskSpaces,

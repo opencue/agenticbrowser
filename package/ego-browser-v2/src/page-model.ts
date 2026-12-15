@@ -34,6 +34,7 @@ import {
   snapshotRaw,
   type CaptureScreenshotOptions,
   type SnapshotOptions,
+  type SnapshotSessions,
 } from "./driver/observe.js";
 import {
   clickPointInPage,
@@ -556,7 +557,10 @@ type PageModelServices = {
     content: PageClipboardContent,
     action: () => Promise<T>,
   ): Promise<T>;
-  snapshot(options?: SnapshotOptions): Promise<any>;
+  snapshot(
+    options?: SnapshotOptions,
+    getSessions?: () => Promise<SnapshotSessions>,
+  ): Promise<any>;
   screenshot(
     path: string | undefined,
     options: CaptureScreenshotOptions,
@@ -1691,7 +1695,7 @@ class TaskSpace {
     const before = await this.#readPageInventory();
     const tabs = await this.#services.listTabs();
     assertCurrent();
-    if (tabs.length === 0) {
+    if (tabs.length === 0 || tabs.verifiedScope === false) {
       return false;
     }
     let { ledger } = await this.#reconcilePageInventory(
@@ -2982,14 +2986,23 @@ class Page {
         if (!rootRefId && options.root !== undefined) {
           await resolveLocatorRoot();
         }
-        const result = await this.#services.snapshot({
-          ...snapshotOptions,
-          ...(root === undefined ? {} : { root }),
-          ...(rootFrameId === undefined ? {} : { frameId: rootFrameId }),
-          scope: snapshotScope,
-          includeActionMarks: options.includeActionMarks ?? true,
-          includeStableLocator: options.includeStableLocator ?? true,
-        });
+        const result = await this.#services.snapshot(
+          {
+            ...snapshotOptions,
+            ...(root === undefined ? {} : { root }),
+            ...(rootFrameId === undefined ? {} : { frameId: rootFrameId }),
+            scope: snapshotScope,
+            includeActionMarks: options.includeActionMarks ?? true,
+            includeStableLocator: options.includeStableLocator ?? true,
+          },
+          async () => {
+            const frames = await this.#frameSessions(page);
+            return {
+              sessionId: (rootFrameId && frames.get(rootFrameId)) || sessionId,
+              frames,
+            };
+          },
+        );
         const iframeSessions =
           Array.isArray(result?.refs) && result.refs.length > 0
             ? await this.#frameSessions(page)
@@ -3866,12 +3879,14 @@ class Page {
       async () => {
         this.#assertTaskOpen();
         const tabs = await this.#services.listTabs();
+        if (tabs.verifiedScope === false) {
+          throw new Error(
+            `page ${this.label} has an incomplete tab inventory; retry before closing`,
+          );
+        }
         const live = tabs.some((tab) => tab.targetId === page.targetId);
         if (!live) {
-          if (
-            tabs.verifiedScope === false ||
-            !(await this.#services.browserTargetClosed(page.targetId))
-          ) {
+          if (!(await this.#services.browserTargetClosed(page.targetId))) {
             throw new Error(
               `page ${this.label} was not visible; retry before closing`,
             );

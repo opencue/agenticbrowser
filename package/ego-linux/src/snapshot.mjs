@@ -180,7 +180,7 @@ function cssEscapeIdent(value) {
 }
 
 /** A document's nodes, decoded from the string table into a usable shape. */
-function decodeDocument(document, strings) {
+function decodeDocument(document, strings, offset) {
   const nodes = document.nodes;
   const count = nodes.nodeName?.length || 0;
   const str = (index) =>
@@ -225,7 +225,9 @@ function decodeDocument(document, strings) {
       clickable: clickable.has(i),
       inputValue: inputValue.has(i) ? str(inputValue.get(i)) : undefined,
       inputChecked: inputChecked.has(i),
-      contentDocumentIndex: contentDocumentIndex.get(i),
+      contentDocumentIndex: contentDocumentIndex.has(i)
+        ? offset + contentDocumentIndex.get(i)
+        : undefined,
     };
     decoded.push(node);
     if (node.parent >= 0) {
@@ -246,6 +248,7 @@ function decodeDocument(document, strings) {
     scrollX: document.scrollOffsetX || 0,
     scrollY: document.scrollOffsetY || 0,
     url: str(document.documentURL),
+    frameId: str(document.frameId),
   };
 }
 
@@ -356,10 +359,34 @@ function intersectsViewport(bounds, viewport) {
   );
 }
 
-function renderDocument(doc, documents, options, out, refs, depth, seenDocs) {
+function renderDocument(
+  doc,
+  documents,
+  options,
+  out,
+  refs,
+  depth,
+  seenDocs,
+  rootIndex = 0,
+) {
   const { viewport, includeActionMarks, includeStableLocator } = options;
 
   const emit = (indent, line) => out.push(`${"  ".repeat(indent)}${line}`);
+  const addRef = (node, role, name) => {
+    const backendNodeId = node.backendNodeId;
+    if (backendNodeId === undefined) return null;
+    const refId = options.refId(backendNodeId);
+    refs.push({
+      backendNodeId,
+      role,
+      name,
+      ...(refId === backendNodeId ? {} : { refId }),
+      ...((options.frameId || doc !== documents[0]) && doc.frameId
+        ? { frameId: doc.frameId }
+        : {}),
+    });
+    return refId;
+  };
 
   const walk = (index, indent) => {
     const node = doc.nodes[index];
@@ -401,7 +428,12 @@ function renderDocument(doc, documents, options, out, refs, depth, seenDocs) {
       if (childDoc && !seenDocs.has(node.contentDocumentIndex)) {
         seenDocs.add(node.contentDocumentIndex);
         const name = accessibleName(doc, node, role);
-        emit(indent, `iframe${name ? ` "${name}"` : ""} [url=${childDoc.url}]`);
+        const ref = addRef(node, "iframe", name);
+        const marker = ref === null ? "" : `ref=${ref}, `;
+        emit(
+          indent,
+          `iframe${name ? ` "${name}"` : ""} [${marker}url=${childDoc.url}]`,
+        );
         renderDocument(
           childDoc,
           documents,
@@ -436,15 +468,12 @@ function renderDocument(doc, documents, options, out, refs, depth, seenDocs) {
     // node is in scope there anyway.
     const name =
       shouldEmit || addressable ? accessibleName(doc, node, role) : "";
-    if (addressable) {
-      refs.push({ backendNodeId: node.backendNodeId, role, name });
-    }
-
+    const ref = addressable ? addRef(node, role, name) : null;
     if (shouldEmit) {
       const marks = [];
 
-      if (addressable) {
-        marks.push(`ref=${node.backendNodeId}`);
+      if (ref !== null) {
+        marks.push(`ref=${ref}`);
       }
       if (includeStableLocator) {
         const locator = stableLocator(node, role, name);
@@ -488,7 +517,58 @@ function renderDocument(doc, documents, options, out, refs, depth, seenDocs) {
     for (const child of doc.children.get(index) || []) walk(child, nextIndent);
   };
 
-  walk(0, depth);
+  walk(rootIndex, depth);
+}
+
+async function captureDocuments(cdp, mainSession, frames) {
+  const documents = [];
+  const framesById = new Map();
+  async function capture(session) {
+    const { documents: batch = [], strings = [] } = await cdp.call(
+      "DOMSnapshot.captureSnapshot",
+      { computedStyles: [], includeDOMRects: false, includePaintOrder: false },
+      session,
+    );
+    const offset = documents.length;
+    for (const raw of batch) {
+      const doc = decodeDocument(raw, strings, offset);
+      framesById.set(doc.frameId, { doc, session });
+      documents.push(doc);
+    }
+    return batch.length > 0 ? offset : undefined;
+  }
+  await capture(mainSession);
+  if (!frames?.parentFrameIds) return documents;
+
+  // A capture contains local documents only. Attach remote documents at their
+  // exact frame-owner node, never by URL (two sibling frames can share it).
+  const pending = new Map(frames);
+  let progressed;
+  do {
+    progressed = false;
+    for (const [frame, session] of pending) {
+      const parent = framesById.get(frames.parentFrameIds.get(frame));
+      if (framesById.has(frame) || session === mainSession) {
+        pending.delete(frame);
+      } else if (parent) {
+        pending.delete(frame);
+        progressed = true;
+        const owner = await cdp
+          .call("DOM.getFrameOwner", { frameId: frame }, parent.session)
+          .catch(() => undefined);
+        if (owner?.backendNodeId === undefined) continue;
+        const node = parent.doc.nodes.find(
+          (entry) => entry.backendNodeId === owner.backendNodeId,
+        );
+        if (!node || node.contentDocumentIndex !== undefined) continue;
+        const index = await capture(session).catch(() => undefined);
+        if (index !== undefined && documents[index].frameId === frame) {
+          node.contentDocumentIndex = index;
+        }
+      }
+    }
+  } while (progressed && pending.size > 0);
+  return documents;
 }
 
 export function createSnapshotApi(cdp, { listTabs } = {}) {
@@ -500,8 +580,8 @@ export function createSnapshotApi(cdp, { listTabs } = {}) {
   });
 
   return {
-    async snapshot(options = {}) {
-      const sessionId = await sessionForActiveTab();
+    async snapshot(options = {}, sessions) {
+      const sessionId = sessions?.sessionId ?? (await sessionForActiveTab());
       const scope = options.scope ?? "full_page";
 
       let viewport = null;
@@ -518,36 +598,55 @@ export function createSnapshotApi(cdp, { listTabs } = {}) {
         }
       }
 
-      const captured = await cdp.call(
-        "DOMSnapshot.captureSnapshot",
-        {
-          computedStyles: [],
-          includeDOMRects: false,
-          includePaintOrder: false,
-        },
+      const documents = await captureDocuments(
+        cdp,
         sessionId,
+        sessions?.frames,
       );
+      if (!documents.length && scope !== "subtree") {
+        return { content: "", refs: [] };
+      }
 
-      const strings = captured.strings || [];
-      const documents = (captured.documents || []).map((document) =>
-        decodeDocument(document, strings),
-      );
-      if (!documents.length) return { content: "", refs: [] };
+      const documentIndex = options.frameId
+        ? documents.findIndex((doc) => doc.frameId === options.frameId)
+        : 0;
+      const doc = documents[documentIndex];
+      const rootIndex =
+        scope === "subtree"
+          ? doc?.nodes.findIndex((node) => node.backendNodeId === options.root)
+          : 0;
+      if (!doc || rootIndex === undefined || rootIndex < 0) {
+        throw new Error("snapshot subtree root is no longer in its document");
+      }
 
       const out = [];
       const refs = [];
+      const usedRefs = new Set();
+      let nextRef = 0;
+      for (const { nodes } of documents) {
+        for (const node of nodes) {
+          nextRef = Math.max(nextRef, node.backendNodeId ?? 0);
+        }
+      }
       renderDocument(
-        documents[0],
+        doc,
         documents,
         {
           viewport,
+          frameId: options.frameId,
+          refId(backendNodeId) {
+            if (usedRefs.has(backendNodeId)) return ++nextRef;
+            usedRefs.add(backendNodeId);
+            return backendNodeId;
+          },
           includeActionMarks: options.includeActionMarks ?? true,
           includeStableLocator: options.includeStableLocator ?? true,
         },
         out,
         refs,
         0,
-        new Set([0]),
+        new Set([documentIndex]),
+        rootIndex,
       );
 
       return { content: out.join("\n"), refs };

@@ -411,7 +411,7 @@ export function pageRenderBlockedScreenshotCase() {
       );
       assertIncludes(
         screenshotError?.message,
-        "nothing was stopped",
+        "Nothing was stopped.",
         "the error says nothing was stopped"
       );
       assertIncludes(

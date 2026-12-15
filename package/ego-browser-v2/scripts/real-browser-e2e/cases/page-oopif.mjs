@@ -41,12 +41,7 @@ export function pageOopifActionCase() {
       "the outer document receives trusted wheel input"
     );
 
-    const frame = (await task.cdp("Target.getTargets")).targetInfos.find(
-      (target) =>
-        target.type === "iframe" &&
-        target.parentId === page.targetId &&
-        target.url.includes("/frame.html")
-    )?.targetId;
+    const frame = await directIframeTarget(task, page, "/frame.html");
     assert(frame, "the cross-site iframe remains addressable after Page actions");
     assertEqual(
       await js("return document.querySelector('#iframe-result')?.textContent", frame),
@@ -117,12 +112,7 @@ export function pageOopifRestoreCase() {
     assertIncludes(snapshot, "Run iframe action", "a later round observes the iframe");
     await page.click('text="Run iframe action"');
 
-    const frame = (await task.cdp("Target.getTargets")).targetInfos.find(
-      (target) =>
-        target.type === "iframe" &&
-        target.parentId === page.targetId &&
-        target.url.includes("/frame.html")
-    )?.targetId;
+    const frame = await directIframeTarget(task, page, "/frame.html");
     assert(frame, "the restored Page keeps its cross-site iframe target");
     assertEqual(
       await js("return document.querySelector('#iframe-result')?.textContent", frame),

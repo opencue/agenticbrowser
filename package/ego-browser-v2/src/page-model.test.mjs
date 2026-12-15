@@ -2158,6 +2158,46 @@ test("a partial handback inventory cannot classify an unseen user tab as agent-o
   });
 });
 
+test("handback waits for the active tab from an authoritative inventory", async () => {
+  await withFixture(async (fixture) => {
+    let partial = false;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        if (!partial) return tabs;
+        partial = false;
+        return Object.assign([{ ...tabs[0], active: true }], {
+          verifiedScope: false,
+        });
+      },
+    });
+    await openTestPage(task, "https://example.test/first");
+    const active = await openTestPage(task, "https://example.test/active");
+    partial = true;
+    await captureTaskSpaceUserBoundary(task);
+    assert.equal(task.userPage().targetId, active.targetId);
+  });
+});
+
+test("Page.close cannot change tabs using an explicitly partial inventory", async () => {
+  await withFixture(async (fixture) => {
+    let partial = false;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        return partial ? Object.assign(tabs, { verifiedScope: false }) : tabs;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/agent");
+    partial = true;
+    await assert.rejects(() => page.close(), /incomplete tab inventory/);
+    assert.deepEqual([...fixture.tabs.keys()], [page.targetId]);
+    partial = false;
+    await page.close();
+    assert.equal(fixture.tabs.has(page.targetId), false);
+  });
+});
+
 test("finish does not close an initialized space when a previously unseen tab is omitted", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];

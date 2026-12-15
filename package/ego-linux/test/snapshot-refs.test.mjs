@@ -120,6 +120,74 @@ test("full_page renders and addresses everything", async () => {
   assert.deepEqual(refIds(result), [100, 200]);
 });
 
+test("subtree captures the supplied page session and emits only the root", async () => {
+  const { api, calls } = makeApi();
+  const result = await api.snapshot(
+    { scope: "subtree", root: 100 },
+    {
+      sessionId: "page",
+    },
+  );
+  assert.match(result.content, /Visible button/);
+  assert.doesNotMatch(result.content, /Below the fold/);
+  assert.deepEqual(refIds(result), [100]);
+  assert.deepEqual(calls, ["DOMSnapshot.captureSnapshot"]);
+});
+
+test("remote iframe refs distinguish nodes with the same renderer-local id", async () => {
+  const top = capturedFixture();
+  top.documents[0].frameId = top.strings.push("top") - 1;
+  const hostNodes = top.documents[0].nodes;
+  hostNodes.parentIndex.push(1);
+  hostNodes.nodeType.push(1);
+  hostNodes.nodeName.push(top.strings.push("IFRAME") - 1);
+  hostNodes.nodeValue.push(S.EMPTY);
+  hostNodes.backendNodeId.push(500);
+  hostNodes.attributes.push([]);
+  const child = capturedFixture();
+  child.documents[0].frameId = child.strings.push("child") - 1;
+  child.strings[S.VISIBLE] = "Remote button";
+  const frames = new Map([["child", "remote"]]);
+  frames.parentFrameIds = new Map([["child", "top"]]);
+  const api = createSnapshotApi({
+    async call(method, params, session) {
+      if (method === "DOMSnapshot.captureSnapshot") {
+        return session === "page" ? top : child;
+      }
+      assert.equal(method, "DOM.getFrameOwner");
+      assert.deepEqual(params, { frameId: "child" });
+      assert.equal(session, "page");
+      return { backendNodeId: 500 };
+    },
+  });
+  const result = await api.snapshot(
+    { scope: "full_page" },
+    {
+      sessionId: "page",
+      frames,
+    },
+  );
+  const sameId = result.refs.filter((ref) => ref.backendNodeId === 100);
+  assert.equal(sameId.length, 2);
+  const remoteRef = sameId.find((ref) => ref.frameId === "child");
+  assert.ok(remoteRef.refId > 500);
+  assert.match(
+    result.content,
+    new RegExp(`Remote button.*ref=${remoteRef.refId}`),
+  );
+  const root = await api.snapshot(
+    {
+      scope: "subtree",
+      frameId: "child",
+      root: 100,
+    },
+    { sessionId: "remote", frames },
+  );
+  assert.match(root.content, /Remote button/);
+  assert.doesNotMatch(root.content, /Below the fold|Visible button/);
+  assert.equal(root.refs[0].frameId, "child");
+});
+
 test("viewport scope still costs one layout-metrics round trip", async () => {
   // Scoping is applied while rendering an already-decoded document, so the only
   // extra CDP traffic it buys is the viewport read. Worth pinning: if this ever

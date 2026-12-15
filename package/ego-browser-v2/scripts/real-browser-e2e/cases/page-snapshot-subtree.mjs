@@ -573,12 +573,9 @@ export function pageSnapshotFrameRootCollisionCase() {
         { state: "visible" }
       );
 
-      const frameTarget = (await task.cdp("Target.getTargets")).targetInfos.find(
-        (target) =>
-          target.type === "iframe" &&
-          target.parentId === page.targetId &&
-          target.url.includes("/snapshot-subtree-frame-content")
-      )?.targetId;
+      const frameTarget = await directIframeTarget(
+        task, page, "/snapshot-subtree-frame-content"
+      );
       assert(frameTarget, "the cross-origin fixture runs in an OOPIF target");
       const frameSession = (
         await cdp("Target.attachToTarget", {
@@ -779,13 +776,8 @@ export function pageSnapshotIframeViewportCase() {
         await page.waitForSelector(actionLocator, { state: "visible" });
 
         if (mode === "cross-origin") {
-          const targets = (await task.cdp("Target.getTargets")).targetInfos;
           assert(
-            targets.some((target) =>
-              target.type === "iframe" &&
-              target.parentId === page.targetId &&
-              target.url.includes("/snapshot-subtree-frame-content")
-            ),
+            await directIframeTarget(task, page, "/snapshot-subtree-frame-content"),
             "the cross-origin fixture runs in an OOPIF target"
           );
         }
