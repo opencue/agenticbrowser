@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createEgoBridge } from "../dist/src/ego-bridge.js";
+import { CdpCommandError } from "../dist/src/cdp-connection.js";
 import { TaskSpaceRegistry } from "../dist/src/task-spaces.js";
 
 function fakeConnection(handler = async () => ({})) {
@@ -277,6 +278,61 @@ test("guarded finish checks a late anchor before closing an earlier work tab", a
   });
 });
 
+test("guarded finish checks all remaining anchors before closing a work tab", async () => {
+  await withBridge(async ({ ego, registry, hostConnection, targets }) => {
+    const { id } = await selectFreshSpace(ego);
+    const [seed] = registry.get(id).targetIds;
+    const { targetId: work } = await ego.createTab("https://example.test/work");
+    const { targetId: first } = await ego.createTab();
+    const { targetId: second } = await ego.createTab();
+    const request = hostConnection.request;
+    hostConnection.request = async (method, ...args) => {
+      if (method === "Target.getTargetInfo" && args[0].targetId === second) {
+        targets.find((tab) => tab.targetId === first).url =
+          "https://example.test/unsaved";
+      }
+      return request(method, ...args);
+    };
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: id,
+        targetIds: [work, seed, first, second],
+        blankTargetIds: [first, second],
+      }),
+      { closed: false },
+    );
+    assert.equal(
+      hostConnection.requests.some(
+        ({ method }) => method === "Target.closeTarget",
+      ),
+      false,
+    );
+  });
+});
+
+test("reuse of an outstanding raw creation request ID does not move its scope", async () => {
+  await withBridge(async ({ ego, registry, agentConnection, targets }) => {
+    const first = await selectFreshSpace(ego, "first");
+    const second = await ego.createTaskSpace("second");
+    const request = '{"id":7,"method":"Target.createTarget"}';
+    ego.sendCDPMessage(request);
+    await ego.useTaskSpace(second.id);
+    assert.throws(
+      () => ego.sendCDPMessage(request),
+      /request ID is already in use/,
+    );
+    assert.equal(agentConnection.sentRaw.length, 1);
+    assert.equal((await ego.listTabs()).verifiedScope, true);
+    await ego.useTaskSpace(first.id);
+    assert.equal((await ego.listTabs()).verifiedScope, false);
+    targets.push({ targetId: "result", type: "page", url: "about:blank" });
+    agentConnection.emit('{"id":7,"result":{"targetId":"result"}}');
+    assert.equal((await ego.listTabs()).verifiedScope, true);
+    assert.ok(registry.get(first.id).targetIds.includes("result"));
+    assert.ok(!registry.get(second.id).targetIds.includes("result"));
+  });
+});
+
 test("a synchronous send failure does not leave a pending raw creation", async () => {
   await withBridge(async ({ ego, registry, agentConnection }) => {
     const { id } = await selectFreshSpace(ego);
@@ -512,6 +568,32 @@ test("an outstanding create only unverifies its own space", async () => {
     assert.equal((await ego.listTabs()).verifiedScope, true);
   });
 });
+
+for (const definite of [true, false]) {
+  test(`a ${definite ? "rejected" : "timed-out"} creation keeps the correct inventory status`, async () => {
+    await withBridge(async ({ ego, hostConnection, registry }) => {
+      const { id } = await selectFreshSpace(ego);
+      const request = hostConnection.request;
+      hostConnection.request = async (method, ...args) => {
+        if (method === "Target.createTarget") {
+          throw definite
+            ? new CdpCommandError("creation rejected")
+            : new Error("creation timed out");
+        }
+        return request(method, ...args);
+      };
+      await assert.rejects(
+        () => ego.createTab(),
+        /creation (rejected|timed out)/,
+      );
+      assert.equal((await ego.listTabs()).verifiedScope, definite);
+      if (!definite) {
+        assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
+        assert.equal(registry.get(id).targetIds.length, 1);
+      }
+    });
+  });
+}
 
 test("listTabs is unverified when a create starts during inventory", async () => {
   await withBridge(async ({ ego, hostConnection, agentConnection }) => {
@@ -864,6 +946,10 @@ test("completeTaskSpace keeps the tabs and hands the space to the user", async (
     const created = await selectFreshSpace(ego);
     await ego.completeTaskSpace();
     assert.equal(registry.get(created.id).ownership, "user");
+    assert.equal(
+      (await ego.handOffTaskSpace()).error_code,
+      "EGO_TASK_SPACE_USER_IN_CONTROL",
+    );
     assert.equal(
       (await ego.closeTaskSpace()).error_code,
       "EGO_TASK_SPACE_USER_IN_CONTROL",

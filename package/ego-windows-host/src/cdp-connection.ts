@@ -5,6 +5,9 @@ const REQUEST_TIMEOUT_MS = 15000;
 // and the runtime never share a websocket, so ids cannot actually collide.
 const FIRST_HOST_ID = 1_000_000;
 
+/** A rejection by Chromium, not an indeterminate transport failure. */
+export class CdpCommandError extends Error {}
+
 type SocketLike = {
   send(payload: string): void;
   close(): void;
@@ -132,7 +135,9 @@ export class CdpConnection {
     const entry = this.pending.get(data.id);
     this.pending.delete(data.id);
     if (data.error) {
-      entry.reject(new Error(data.error.message || JSON.stringify(data.error)));
+      entry.reject(
+        new CdpCommandError(data.error.message || JSON.stringify(data.error)),
+      );
       return;
     }
     entry.resolve(data.result ?? {});

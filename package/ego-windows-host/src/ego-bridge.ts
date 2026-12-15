@@ -1,4 +1,4 @@
-import { CdpConnection } from "./cdp-connection.js";
+import { CdpCommandError, CdpConnection } from "./cdp-connection.js";
 import { TaskSpaceRegistry, TaskSpace } from "./task-spaces.js";
 import { renderAxTree } from "./ax-snapshot.js";
 
@@ -80,8 +80,11 @@ export function createEgoBridge(options: BridgeOptions) {
   // reply arrives.
   const sniffedCreates = new Map<string, number>();
   const creatingTabs = new Map<number, number>();
+  const uncertainCreates = new Set<number>();
   const hasOutstandingCreate = (spaceId: number) =>
-    creatingTabs.has(spaceId) || [...sniffedCreates.values()].includes(spaceId);
+    creatingTabs.has(spaceId) ||
+    uncertainCreates.has(spaceId) ||
+    [...sniffedCreates.values()].includes(spaceId);
 
   async function targetIsGone(targetId: string): Promise<boolean> {
     try {
@@ -150,6 +153,12 @@ export function createEgoBridge(options: BridgeOptions) {
       ) {
         registry.setActive(parsed.params.targetId);
       } else if (createKey !== undefined) {
+        if (sniffedCreates.has(createKey)) {
+          throw egoError({
+            error: "Target.createTarget request ID is already in use.",
+            error_code: "EGO_INVALID_ARGUMENT",
+          });
+        }
         sniffedCreates.set(createKey, space.id);
       }
       try {
@@ -222,9 +231,17 @@ export function createEgoBridge(options: BridgeOptions) {
         const created = await hostConnection.request("Target.createTarget", {
           url,
         });
+        if (typeof created?.targetId !== "string" || !created.targetId) {
+          throw new Error("Target.createTarget returned no target ID");
+        }
         registry.trackTarget(created.targetId, space.id);
         registry.setActive(created.targetId, space.id);
         return { targetId: created.targetId, created: true };
+      } catch (error) {
+        // A timeout or disconnect cannot prove that Chrome did not open a
+        // tab. Do not remove the space while the result is unattributed.
+        if (!(error instanceof CdpCommandError)) uncertainCreates.add(space.id);
+        throw error;
       } finally {
         const remaining = (creatingTabs.get(space.id) ?? 1) - 1;
         if (remaining > 0) creatingTabs.set(space.id, remaining);
@@ -286,6 +303,9 @@ export function createEgoBridge(options: BridgeOptions) {
       const space = registry.current();
       if (!space) {
         return NOT_SELECTED;
+      }
+      if (space.ownership === "user") {
+        return USER_IN_CONTROL;
       }
       registry.setOwnership(space.id, "agentDelegatedToUser");
       return { visible: !options.headless };
@@ -360,22 +380,27 @@ export function createEgoBridge(options: BridgeOptions) {
           ? space
           : null;
       };
-      const inventory = await bridge.listTabs();
-      const before = current();
+      const inventoryMatches = async () => {
+        const inventory = await bridge.listTabs();
+        const space = current();
+        return (
+          space?.targetIds.length === expected.size &&
+          space.targetIds.every((id) => expected.has(id)) &&
+          inventory.verifiedScope === true &&
+          inventory.tabs.length === expected.size &&
+          inventory.tabs.every(
+            ({ targetId, url }: { targetId: string; url: string }) =>
+              expected.has(targetId) &&
+              (!blanks.has(targetId) || url === "about:blank"),
+          )
+        );
+      };
       if (
-        !before ||
-        before.targetIds.length !== expected.size ||
-        !before.targetIds.every((id) => expected.has(id)) ||
         [...blanks].some((id) => !expected.has(id)) ||
-        inventory.verifiedScope !== true ||
-        inventory.tabs.length !== expected.size ||
-        !inventory.tabs.every(
-          ({ targetId, url }: { targetId: string; url: string }) =>
-            expected.has(targetId) &&
-            (!blanks.has(targetId) || url === "about:blank"),
-        )
-      )
+        !(await inventoryMatches())
+      ) {
         return { closed: false };
+      }
 
       const isBlank = async (targetId: string) => {
         const info = await hostConnection
@@ -390,13 +415,7 @@ export function createEgoBridge(options: BridgeOptions) {
         if (blanks.has(targetId) && !(await isBlank(targetId))) {
           return { closed: false };
         }
-        const space = current();
-        if (
-          space?.targetIds.length !== expected.size ||
-          !space.targetIds.every((id) => expected.has(id))
-        ) {
-          return { closed: false };
-        }
+        if (!(await inventoryMatches())) return { closed: false };
         if (!(await closeTrackedTarget(targetId))) return { closed: false };
         expected.delete(targetId);
       }
