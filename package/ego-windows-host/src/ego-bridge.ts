@@ -639,7 +639,11 @@ export function createEgoBridge(options: BridgeOptions) {
       data?.method === "Target.targetDestroyed" &&
       typeof data.params?.targetId === "string"
     ) {
-      registry.untrackTarget(data.params.targetId);
+      try {
+        registry.untrackTarget(data.params.targetId);
+      } catch {
+        // Keep forwarding Chromium events even if local bookkeeping failed.
+      }
     }
     const request = rawRequests.get(data?.id);
     if (request) {
@@ -651,14 +655,19 @@ export function createEgoBridge(options: BridgeOptions) {
         const { originalId, sessionId, spaceId } = request;
         const targetId = data.result?.targetId;
         const created = typeof targetId === "string" && targetId;
-        if (spaceId !== null && created && !data.error) {
-          registry.trackTarget(targetId, spaceId);
-          registry.setActive(targetId, spaceId);
-        }
         if (spaceId === null || created || data.error) {
-          request.settleCreate?.();
           rawRequests.delete(data.id);
           rawRequestKeys.delete(request.key);
+          try {
+            if (spaceId !== null && created && !data.error) {
+              registry.trackTarget(targetId, spaceId);
+              registry.setActive(targetId, spaceId);
+            }
+            request.settleCreate?.();
+          } catch {
+            // The marker still blocks closure; do not hide the wire reply or
+            // reserve its ID after Chromium has already settled the command.
+          }
         }
         if (originalId !== data.id || missingSession) {
           raw = JSON.stringify({

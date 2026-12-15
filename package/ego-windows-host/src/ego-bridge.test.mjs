@@ -1215,6 +1215,25 @@ test("a raw Target.activateTarget updates the active tab", async () => {
   });
 });
 
+test("a raw reply reaches the caller even when tab bookkeeping fails", async () => {
+  await withBridge(async ({ ego, registry, agentConnection }) => {
+    await selectFreshSpace(ego);
+    const seen = [];
+    ego.onCDPMessage = (raw) => seen.push(raw);
+    ego.sendCDPMessage('{"id":91,"method":"Target.createTarget"}');
+    registry.trackTarget = () => {
+      throw new Error("state write failed");
+    };
+    const reply = '{"id":91,"result":{"targetId":"created"}}';
+    agentConnection.emit(reply);
+    assert.deepEqual(seen, [reply]);
+    assert.equal((await ego.listTabs()).verifiedScope, false);
+    assert.doesNotThrow(() =>
+      ego.sendCDPMessage('{"id":91,"method":"Target.getTargets"}'),
+    );
+  });
+});
+
 test("incoming CDP messages reach onCDPMessage verbatim", async () => {
   await withBridge(async ({ ego, agentConnection }) => {
     const seen = [];
