@@ -214,6 +214,13 @@ test(
         shim.cdp.call("Browser.getWindowForTarget", { targetId });
       const openedWindow = (await windowFor(opened.targetId)).windowId;
       const space = await shim.ego.createTaskSpace("background agent");
+      await open();
+      await Promise.all([open(), open()]);
+      assert.deepEqual(
+        (await pages()).map((page) => page.targetId),
+        [opened.targetId],
+        "opening from a targetless space reuses the visible tab",
+      );
       const { targetId } = await shim.ego.createTab("about:blank");
       assert.notEqual(targetId, opened.targetId);
       assert.equal((await windowFor(targetId)).windowId, openedWindow);
