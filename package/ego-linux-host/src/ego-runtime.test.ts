@@ -445,7 +445,28 @@ for (const guarded of [true, false]) {
     assert.equal(fakeCdp.targets[0].targetId, targetId);
     fakeCdp.send = send;
     hidden = false;
-    assert.deepEqual(await close(), guarded ? { closed: true } : { done: true });
+    if (guarded) {
+      const empty = { ...guard, targetIds: [] };
+      assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", empty), {
+        closed: false,
+      });
+      fakeCdp.targets.length = 0; // Chromium finishes the original request late.
+      assert.deepEqual(await runtime.handle("listTabs"), {
+        tabs: [],
+        verifiedScope: true,
+      });
+      await runtime.handle("handOffTaskSpace");
+      assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", empty), {
+        closed: false,
+      });
+      await runtime.handle("takeOverTaskSpace");
+      assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", empty), {
+        closed: true,
+      });
+      assert.deepEqual(fakeCdp.closedTargets, []);
+    } else {
+      assert.deepEqual(await close(), { done: true });
+    }
     assert.equal(sm.list().some(({ id }) => id === space.id), false);
   });
 }

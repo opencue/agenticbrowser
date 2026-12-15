@@ -333,9 +333,9 @@ export function createEgoBridge(options: BridgeOptions) {
       const before = current();
       if (
         !before ||
-        expected.size === 0 ||
         before.targetIds.length !== expected.size ||
         !before.targetIds.every((id) => expected.has(id)) ||
+        [...blanks].some((id) => !expected.has(id)) ||
         inventory.verifiedScope !== true ||
         inventory.tabs.length !== expected.size ||
         !inventory.tabs.every(

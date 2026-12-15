@@ -402,7 +402,39 @@ for (const guarded of [true, false]) {
       assert.deepEqual(registry.get(space.id).targetIds, [targetId]);
       assert.equal(targets[0].targetId, targetId);
       hostConnection.request = request;
-      assert.deepEqual(await close(), guarded ? { closed: true } : {});
+      if (guarded) {
+        const empty = { ...guard, targetIds: [] };
+        assert.deepEqual(await ego.closeTaskSpaceIfUnchanged(empty), {
+          closed: false,
+        });
+        targets.length = 0; // Chromium finishes the original request late.
+        assert.deepEqual(await ego.listTabs(), {
+          tabs: [],
+          verifiedScope: true,
+        });
+        await ego.handOffTaskSpace();
+        assert.deepEqual(await ego.closeTaskSpaceIfUnchanged(empty), {
+          closed: false,
+        });
+        await ego.takeOverTaskSpace();
+        assert.deepEqual(
+          await ego.closeTaskSpaceIfUnchanged({
+            ...empty,
+            blankTargetIds: [targetId],
+          }),
+          { closed: false },
+        );
+        assert.deepEqual(await ego.closeTaskSpaceIfUnchanged(empty), {
+          closed: true,
+        });
+        assert.ok(
+          !hostConnection.requests.some(
+            ({ method }) => method === "Target.closeTarget",
+          ),
+        );
+      } else {
+        assert.deepEqual(await close(), {});
+      }
       assert.equal(registry.get(space.id), undefined);
     });
   });

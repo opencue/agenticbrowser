@@ -1866,12 +1866,45 @@ class TaskSpace {
       if (await this.#statusWithoutTabs()) {
         throw new Error("Task space is no longer under agent control");
       }
-      const { ledger, tabs, completeInventory } = await this.#reconcilePages();
+      const before = await this.#readPageInventory();
+      const tabs = await this.#services.listTabs();
+      const keepsNothing = options.keep !== "all" && options.keep.length === 0;
       if (tabs.length === 0) {
+        const known = ledgerTargetIds(before);
+        // A guarded close can time out before the last target vanishes. An
+        // empty inventory alone is not proof; verify the previous targets.
+        if (
+          before &&
+          !before.userControlPending &&
+          keepsNothing &&
+          tabs.verifiedScope === true &&
+          !tabs.retainLastTab &&
+          known.size > 0 &&
+          (
+            await Promise.all(
+              [...known].map((id) => this.#services.browserTargetClosed(id)),
+            )
+          ).every(Boolean) &&
+          (await this.#services.closeTaskSpaceIfUnchanged({
+            spaceId: this.spaceId,
+            targetIds: [],
+            blankTargetIds: [],
+          }))
+        ) {
+          return this.#closedReceipt(
+            Object.entries(before.pages)
+              .filter(([, page]) => page.openedBy === "agent")
+              .map(([label]) => label),
+          );
+        }
         throw new Error(
           `task space ${this.id} did not expose tabs; retry before finishing`,
         );
       }
+      const { ledger, completeInventory } = await this.#reconcilePageInventory(
+        before,
+        tabs,
+      );
       const keepLabels =
         options.keep === "all"
           ? new Set(Object.keys(ledger.pages))
@@ -1917,8 +1950,6 @@ class TaskSpace {
         Object.values(ledger.pages).some((page) => page.openedBy !== "agent") ||
         preservedUnmanagedCount > 0 ||
         Object.values(ledger.unmanagedTargets).includes("unknown");
-      const keepsNothing = options.keep !== "all" && options.keep.length === 0;
-
       const nothingLeft =
         keepsNothing || Object.keys(ledger.pages).length === 0;
       if (
@@ -1932,15 +1963,7 @@ class TaskSpace {
           blankTargetIds: agentUnmanagedTargets,
         }))
       ) {
-        recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
-        await this.#discardTerminalState();
-        return {
-          spaceId: this.spaceId,
-          closedSpace: true,
-          keptManagedLabels: [],
-          closedManagedLabels: labelsToClose,
-          preservedUnmanagedCount,
-        };
+        return this.#closedReceipt(labelsToClose);
       }
 
       // Old native apps can end a space by closing its last tab. Close only
@@ -1984,15 +2007,10 @@ class TaskSpace {
         closePolicy === "allow-last" &&
         (await this.#services.taskSpaceOwnership?.(this.spaceId)) === null
       ) {
-        recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
-        await this.#discardTerminalState();
-        return {
-          spaceId: this.spaceId,
-          closedSpace: true,
-          keptManagedLabels: [],
+        return this.#closedReceipt(
           closedManagedLabels,
           preservedUnmanagedCount,
-        };
+        );
       }
       const closedManagedLabelSet = new Set(closedManagedLabels);
       const keptManagedLabels = Object.keys(ledger.pages).filter(
@@ -2018,6 +2036,21 @@ class TaskSpace {
         preservedUnmanagedCount,
       };
     });
+  }
+
+  async #closedReceipt(
+    closedManagedLabels: string[],
+    preservedUnmanagedCount = 0,
+  ): Promise<TaskFinishReceipt> {
+    recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
+    await this.#discardTerminalState();
+    return {
+      spaceId: this.spaceId,
+      closedSpace: true,
+      keptManagedLabels: [],
+      closedManagedLabels,
+      preservedUnmanagedCount,
+    };
   }
 
   /**
@@ -2382,14 +2415,9 @@ class TaskSpace {
     const live = new Set(tabs.map((tab) => tab.targetId));
     const boundary =
       afterUserControl || !before?.initialized || before.userControlPending;
-    const known = before
-      ? new Set([
-          ...Object.values(before.pages).map((page) => page.targetId),
-          ...Object.keys(before.unmanagedTargets),
-          ...(before.retainedTargets ?? []),
-        ])
-      : new Set<string>();
-    const missing = [...known].filter((targetId) => !live.has(targetId));
+    const missing = [...ledgerTargetIds(before)].filter(
+      (targetId) => !live.has(targetId),
+    );
     const verifiedScope = tabs.verifiedScope;
     const browserIds =
       verifiedScope !== false && live.size > 0 && boundary && !verifiedScope
@@ -5684,6 +5712,16 @@ function taskSpaceLocatorText(space: { id: number; name: string }): string {
 }
 
 /** Tabs still showing a blank document, such as an untouched SDK anchor. */
+function ledgerTargetIds(ledger: PageLedger | undefined): Set<string> {
+  return ledger
+    ? new Set([
+        ...Object.values(ledger.pages).map((page) => page.targetId),
+        ...Object.keys(ledger.unmanagedTargets),
+        ...(ledger.retainedTargets ?? []),
+      ])
+    : new Set();
+}
+
 function blankTabIds(tabs: RuntimeTab[]): string[] {
   return tabs
     .filter((tab) => tab.url === "about:blank")

@@ -452,7 +452,6 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     const before = current();
     if (
       !before ||
-      expected.size === 0 ||
       before.targetIds.length !== expected.size ||
       !before.targetIds.every((id) => expected.has(id) && live.has(id)) ||
       ![...blanks].every(

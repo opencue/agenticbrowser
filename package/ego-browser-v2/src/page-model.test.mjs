@@ -1998,6 +1998,62 @@ test("finish refuses an empty first inventory and preserves later user tabs", as
   });
 });
 
+test("finish retries after the last tab is confirmed closed in a verified empty space", async () => {
+  await withFixture(async (fixture) => {
+    let hide = false;
+    const guards = [];
+    const { task } = finishFixtureTask(fixture, [], {
+      async listTabs() {
+        return hide
+          ? Object.assign([], { verifiedScope: true })
+          : fixture.services.listTabs();
+      },
+      async closeTaskSpaceIfUnchanged(guard) {
+        guards.push(guard);
+        if (guards.length === 1) throw new Error("close confirmation pending");
+        return true;
+      },
+      async completeTaskSpace() {
+        assert.fail("retry must close the empty space, not hand it off");
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/last");
+    const finish = () => task.finish({ keep: [] });
+    await assert.rejects(finish, /close confirmation pending/);
+
+    hide = true;
+    await assert.rejects(finish, /did not expose tabs/);
+    assert.equal(guards.length, 1, "an omitted but live tab is not closed");
+    fixture.tabs.delete(page.targetId);
+
+    await assert.rejects(
+      () => task.finish({ keep: "all" }),
+      /did not expose tabs/,
+    );
+    assert.equal(
+      guards.length,
+      1,
+      "only an explicit keep: [] may remove an empty space",
+    );
+    const receipt = await finish();
+    assert.equal(receipt.closedSpace, true);
+    assert.deepEqual(receipt.closedManagedLabels, [page.label]);
+    assert.deepEqual(guards[1], {
+      spaceId: 7,
+      targetIds: [],
+      blankTargetIds: [],
+    });
+    assert.equal(
+      fixture.calls.some(
+        ([name, method]) =>
+          name === "cdp" &&
+          (method === "Target.closeTarget" || method === "Target.createTarget"),
+      ),
+      false,
+    );
+  });
+});
+
 test("matching unverified inventories cannot authorize whole-space closure", async () => {
   await withFixture(async (fixture) => {
     const calls = [];
