@@ -387,7 +387,21 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       const space = deps.spaceManager.get(id);
       return space?.ownership === initial.ownership && eligible() ? space : null;
     };
-    if (!(await closeTargets(new Set(initial.targetIds), new Set(), current))) {
+    if (reason) {
+      // Reconcile just before pruning this candidate. An unlisted but still
+      // tracked tab is not evidence that the workspace is safe to sweep.
+      const visible = new Set(
+        (await listReconciledTabs()).map(({ targetId }) => targetId),
+      );
+      if (!current()?.targetIds.every((targetId) => visible.has(targetId))) {
+        return false;
+      }
+    }
+    const space = current();
+    if (!space) return false;
+    const expected = new Set(space.targetIds);
+    const blanks = reason === "abandoned" ? new Set(expected) : new Set<string>();
+    if (!(await closeTargets(expected, blanks, current))) {
       return false;
     }
     // The await above yields; validate one last time before deleting.

@@ -11,6 +11,7 @@ import {
   ensurePrivateStateDir,
   securePrivateStateFile,
 } from "./private-state.mjs";
+import { targetIsGone } from "./tabs.mjs";
 
 /**
  * Task spaces, emulated as tracked sets of tabs.
@@ -283,18 +284,6 @@ export function createTaskSpacesApi(
     return live;
   }
 
-  async function targetIsGone(targetId) {
-    try {
-      await cdp.call("Target.getTargetInfo", { targetId }, undefined, {
-        timeoutMs: 750,
-        retries: 0,
-      });
-    } catch (error) {
-      return error?.message === "No target with given id found";
-    }
-    return false;
-  }
-
   /**
    * Visible-on-demand only: before the last page target closes, leave a blank
    * one behind so the window survives — agents cannot open a new one. The
@@ -340,12 +329,12 @@ export function createTaskSpacesApi(
   }
 
   /** Close one space's tabs without letting the last window disappear. */
-  async function closeTargets(state, targetIds, beforeClose, canClose) {
+  async function closeTargets(state, targetIds, beforeClose, assertTarget) {
     const ids = [...(targetIds || [])];
     await keepWindowOpen(state, ids);
     if (beforeClose) await beforeClose();
     for (const targetId of ids) {
-      if (canClose && !(await canClose(targetId))) continue;
+      if (assertTarget) await assertTarget(targetId);
       await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
     }
   }
@@ -377,6 +366,13 @@ export function createTaskSpacesApi(
     const ids = guard?.targetIds ?? space.targetIds ?? [];
     const blankIds = new Set(guard?.blankTargetIds);
     const changed = new Error("Task space tabs changed");
+    const assertBlank = async (id) => {
+      if (!blankIds.has(id)) return;
+      const { targetInfo } = await cdp
+        .call("Target.getTargetInfo", { targetId: id })
+        .catch(() => ({}));
+      if (targetInfo?.url !== "about:blank") throw changed;
+    };
     const attempted = await closeTargets(
       state,
       ids,
@@ -385,17 +381,14 @@ export function createTaskSpacesApi(
         // write fails, reconciliation will discard closed targets, not live ones.
         delete space.pendingFirstTab;
         await writeState(state);
-        if (guard && !(await guardedTargetsMatch(space, guard))) throw changed;
+        if (guard) {
+          if (!(await guardedTargetsMatch(space, guard))) throw changed;
+          // Verify all anchors before any other tab is closed, then recheck
+          // each anchor immediately before closing it.
+          for (const id of blankIds) await assertBlank(id);
+        }
       },
-      guard
-        ? async (id) => {
-            if (!blankIds.has(id)) return true;
-            const { targetInfo } = await cdp
-              .call("Target.getTargetInfo", { targetId: id })
-              .catch(() => ({}));
-            return targetInfo?.url === "about:blank";
-          }
-        : undefined,
+      guard ? assertBlank : undefined,
     ).then(
       () => true,
       (error) => {
@@ -408,7 +401,7 @@ export function createTaskSpacesApi(
     const deadline = Date.now() + 500;
     const gone = await Promise.all(
       ids.map(async (id) => {
-        while (!(await targetIsGone(id))) {
+        while (!(await targetIsGone(cdp, id))) {
           if (Date.now() >= deadline) return false;
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
@@ -712,7 +705,7 @@ export function createTaskSpacesApi(
     for (const space of state.spaces) {
       const tracked = space.targetIds || [];
       const gone = await Promise.all(
-        tracked.map((id) => !live.has(id) && targetIsGone(id)),
+        tracked.map((id) => !live.has(id) && targetIsGone(cdp, id)),
       );
       const kept = tracked.filter((_, i) => !gone[i]);
       if (space.browserContextId) {
@@ -761,23 +754,26 @@ export function createTaskSpacesApi(
     if (readoptRestoredPages(state, live)) changed = true;
     if (await pruneAbandoned(state, live)) changed = true;
 
+    const emptyIsolated = state.spaces.some(
+      (space) =>
+        space.targetIds.length === 0 &&
+        space.pendingFirstTab !== true &&
+        space.browserContextId,
+    );
+    const contexts = emptyIsolated
+      ? await cdp.call("Target.getBrowserContexts").catch(() => ({}))
+      : {};
     const surviving = state.spaces.filter(
-      (space) => space.targetIds.length > 0 || space.pendingFirstTab === true,
+      (space) =>
+        space.targetIds.length > 0 ||
+        space.pendingFirstTab === true ||
+        // A missing tab is not proof that its context is empty. Continue to
+        // track it until explicitly closed or Chrome confirms it is gone.
+        (space.browserContextId &&
+          (!Array.isArray(contexts.browserContextIds) ||
+            contexts.browserContextIds.includes(space.browserContextId))),
     );
     if (surviving.length !== state.spaces.length) {
-      // Losing its last tab is how a space ends when the user closes tabs by
-      // hand, so an opt-in isolated context has to go the same way
-      // closeTaskSpace disposes one. Dropping the record alone would strand a
-      // live context holding a full cookie copy until the browser restarts.
-      for (const space of state.spaces) {
-        if (
-          space.targetIds.length === 0 &&
-          space.pendingFirstTab !== true &&
-          space.browserContextId
-        ) {
-          await disposeContext(space.browserContextId);
-        }
-      }
       state.spaces = surviving;
       changed = true;
     }

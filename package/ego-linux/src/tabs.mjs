@@ -12,6 +12,18 @@
  * also tracks tabs the user switches to by hand.
  */
 
+export async function targetIsGone(cdp, targetId) {
+  try {
+    await cdp.call("Target.getTargetInfo", { targetId }, undefined, {
+      timeoutMs: 750,
+      retries: 0,
+    });
+  } catch (error) {
+    return error?.message === "No target with given id found";
+  }
+  return false;
+}
+
 export function createTabsApi(
   cdp,
   {
@@ -74,15 +86,18 @@ export function createTabsApi(
         // create the first visible tab directly at the requested URL. Existing
         // spaces retain the old fallback while a tracked target is momentarily
         // absent during navigation.
-        if (scoped.length > 0 || scope.targetIds.size === 0) {
+        const visibleIds = new Set(scoped.map((target) => target.targetId));
+        const missingIds = [...scope.targetIds].filter(
+          (id) => !visibleIds.has(id),
+        );
+        // A tab closed externally may still be tracked until reconciliation.
+        // Only a definitive individual lookup can distinguish that from an
+        // incomplete bulk list.
+        verifiedScope = (
+          await Promise.all(missingIds.map((id) => targetIsGone(cdp, id)))
+        ).every(Boolean);
+        if (scoped.length > 0 || verifiedScope) {
           pages = scoped;
-          // A shared-profile space owns exactly its tracked IDs. Other
-          // browser tabs are unrelated, but an omitted tracked tab means
-          // this list cannot verify the whole space.
-          const visibleIds = new Set(scoped.map((target) => target.targetId));
-          verifiedScope = [...scope.targetIds].every((id) =>
-            visibleIds.has(id),
-          );
         } else {
           scopeFallback = true;
         }

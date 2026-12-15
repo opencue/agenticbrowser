@@ -208,6 +208,38 @@ const baseSpace = {
 };
 
 describe("the space's blank anchor tab is used, not stranded", () => {
+  it("rechecks every guarded anchor before closing other tabs", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: undefined,
+      targetIds: ["work", "anchor"],
+    });
+    const live = ["work", "anchor"].map((targetId) => ({
+      type: "page", targetId,
+      url: targetId === "anchor" ? "about:blank" : "https://example.test/work",
+    }));
+    const closed = [];
+    const api = createTaskSpacesApi({
+      async call(method, params) {
+        if (method === "Target.getTargets") return { targetInfos: live };
+        if (method === "Target.getTargetInfo") {
+          if (params.targetId === "anchor") return { targetInfo: { url: "https://example.test/user" } };
+          if (closed.includes(params.targetId)) throw new Error("No target with given id found");
+          return { targetInfo: live[0] };
+        }
+        if (method === "Target.closeTarget") closed.push(params.targetId);
+        return {};
+      },
+    });
+    const result = await api.closeTaskSpaceIfUnchanged({
+      spaceId: 1,
+      targetIds: ["work", "anchor"],
+      blankTargetIds: ["anchor"],
+    });
+    assert.deepEqual(result, { closed: false });
+    assert.deepEqual(closed, []);
+  });
+
   for (const change of [
     "navigate anchor",
     "close pending",
@@ -291,10 +323,12 @@ describe("the space's blank anchor tab is used, not stranded", () => {
       browserContextId: "ctx",
     });
     const live = [page("anchor", "about:blank")];
+    let omitNewTab = false;
     const api = createTaskSpacesApi({
       async call(method, params) {
         calls.push(method);
-        if (method === "Target.getTargets") return { targetInfos: live };
+        if (method === "Target.getTargets")
+          return { targetInfos: omitNewTab ? [] : live };
         if (method === "Target.getTargetInfo") {
           const targetInfo = live.find(
             (tab) => tab.targetId === params.targetId,
@@ -323,6 +357,10 @@ describe("the space's blank anchor tab is used, not stranded", () => {
 
     await api.completeTaskSpace();
     live.splice(0, 1, page("late-user", "https://example.com/unsaved"));
+    omitNewTab = true;
+    assert.deepEqual((await api.listTaskSpaces()).taskSpaces[0]?.targetIds, []);
+    assert.ok(!calls.includes("Target.disposeBrowserContext"));
+    omitNewTab = false;
     const { taskSpaces } = await api.listTaskSpaces();
     assert.deepEqual(taskSpaces[0].targetIds, ["late-user"]);
     assert.equal(taskSpaces[0].ownership, "user");

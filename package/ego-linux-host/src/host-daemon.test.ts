@@ -210,6 +210,8 @@ test("dashboard sweep and explicit close retain a live tab after close is acknow
     const config = { ...testConfig(dir), spaceAbandonedSeconds: 0.001 };
     const tab = { targetId: "pending", type: "page", title: "", url: "about:blank" };
     let alive = false;
+    let hidden = true;
+    let closeCalls = 0;
     let pending = true;
     const daemon = await startDaemon({
       config,
@@ -219,6 +221,7 @@ test("dashboard sweep and explicit close retain a live tab after close is acknow
       connectCdp: async () => ({
         async send(method: string) {
           if (method === "Target.closeTarget") {
+            closeCalls++;
             if (!pending) alive = false;
             return { success: true };
           }
@@ -232,7 +235,7 @@ test("dashboard sweep and explicit close retain a live tab after close is acknow
           alive = true;
           return tab.targetId;
         },
-        async listPageTargets() { return alive ? [tab] : []; },
+        async listPageTargets() { return alive && !hidden ? [tab] : []; },
         sendRaw() {},
         onEvent() { return () => {}; },
         async attach() { return "session"; },
@@ -248,6 +251,8 @@ test("dashboard sweep and explicit close retain a live tab after close is acknow
       const control = new URL(url);
       const state = () => fetch(new URL("/api/state" + control.search, url)).then((r) => r.json());
       assert.equal((await state()).spaces.find((space: any) => space.id === old.id)?.tabCount, 1);
+      assert.equal(closeCalls, 0, "a partial inventory cannot authorize pruning");
+      hidden = false;
       const close = () => fetch(new URL(`/api/spaces/${old.id}/close${control.search}`, url), { method: "POST" });
       assert.equal((await close()).status, 500);
       assert.ok(alive);

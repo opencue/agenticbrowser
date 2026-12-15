@@ -142,7 +142,8 @@ it("distinguishes a verified isolated inventory from a browser-wide fallback", a
   assert.equal(fallback.retainLastTab, true);
 });
 
-it("verifies shared-profile inventory only when every tracked tab is visible", async () => {
+it("verifies shared-profile inventory when every tracked tab is visible or confirmed closed", async () => {
+  let confirmedClosed = false;
   const targets = [
     { type: "page", targetId: "first", url: "about:blank" },
     { type: "page", targetId: "second", url: "about:blank" },
@@ -150,7 +151,10 @@ it("verifies shared-profile inventory only when every tracked tab is visible", a
   ];
   const tabs = createTabsApi(
     {
-      async call() {
+      async call(method) {
+        if (method === "Target.getTargetInfo" && confirmedClosed) {
+          throw new Error("No target with given id found");
+        }
         return { targetInfos: targets };
       },
     },
@@ -172,4 +176,6 @@ it("verifies shared-profile inventory only when every tracked tab is visible", a
     partial.tabs.map((tab) => tab.targetId),
     ["second"],
   );
+  confirmedClosed = true;
+  assert.equal((await tabs.listTabs()).verifiedScope, true);
 });
