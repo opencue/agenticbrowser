@@ -1711,7 +1711,7 @@ function finishFixtureTask(fixture, lifecycleCalls) {
         lifecycleCalls.push("close");
       },
     },
-    "verified",
+    { verifiedAt: taskSpaceLookupVersion() },
   );
   return { ledger, task };
 }
@@ -1882,6 +1882,49 @@ test("the round status does not read a space handed off to the user", async () =
   });
 });
 
+test("the round status revokes Page handles when the browser starts a handoff", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    let ownership = "agent";
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async taskSpaceOwnership() {
+        return ownership;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    ownership = "agentDelegatedToUser";
+    assert.equal(await roundStatusLine(), '[7 "research" user_control]');
+    await assert.rejects(() => page.url(), /under user control/);
+    assert.equal((await ledger.read(7)).userControlPending, true);
+  });
+});
+
+test("an empty inventory cannot erase a persisted handback boundary", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const task = taskForRound(fixture, "round-a", { ledger });
+    const page = await task.newPage();
+    await ledger.beginUserControl(7);
+    const resumed = taskForRound(fixture, "round-b", {
+      ledger,
+      async closeTaskSpace() {
+        assert.fail("finish must not close a space with unverified tabs");
+      },
+      async listTabs() {
+        return [];
+      },
+    });
+    await assert.rejects(
+      () => resumed.finish({ keep: [] }),
+      /did not expose tabs after handback/,
+    );
+    assert.equal((await ledger.read(7)).userControlPending, true);
+    assert.equal((await ledger.getPage(7, page.label)).targetId, page.targetId);
+  });
+});
+
 test("regaining control after handOff in the same round reports ready again", async () => {
   await withFixture(async (fixture) => {
     resetSink();
@@ -2035,10 +2078,29 @@ test("looking up a stale agent descriptor cannot renew a finished space", async 
       taskForRound(fixture, "unverified").tabs(),
       /already finished/,
     );
-    const claimed = taskForRound(fixture, "explicit-claim", {}, "verified");
+    const claimed = taskForRound(
+      fixture,
+      "explicit-claim",
+      {},
+      {
+        verifiedAt: taskSpaceLookupVersion(),
+      },
+    );
     assert.equal((await claimed.pages()).length, 1);
     assert.throws(
       () => taskForRound(fixture, "stale", {}, lookupVersion),
+      /changed control during lookup/,
+    );
+    assert.throws(
+      () =>
+        taskForRound(
+          fixture,
+          "stale-native-claim",
+          {},
+          {
+            verifiedAt: lookupVersion,
+          },
+        ),
       /changed control during lookup/,
     );
   });
@@ -2219,7 +2281,8 @@ test("the round status checks ownership before reading tabs", async () => {
     ownership = "agentDelegatedToUser";
     assert.equal(await roundStatusLine(), '[7 "research" user_control]');
 
-    await task.tabs();
+    await assert.rejects(() => task.tabs(), /under user control/);
+    touchTaskSpaceForRound(task);
     ownership = null;
     assert.equal(await roundStatusLine(), '[7 "research" closed]');
   });
@@ -2851,7 +2914,14 @@ test("a finished task handle cannot operate on its former space", async () => {
     const sibling = taskForRound(fixture, "round-a");
     const page = await openTestPage(task, "https://example.test/one");
     await task.finish({ keep: [page.label] });
-    const reopened = taskForRound(fixture, "round-b", {}, "verified");
+    const reopened = taskForRound(
+      fixture,
+      "round-b",
+      {},
+      {
+        verifiedAt: taskSpaceLookupVersion(),
+      },
+    );
     assert.equal((await reopened.pages()).length, 1);
     fixture.calls.length = 0;
     for (const use of [
@@ -2927,7 +2997,12 @@ test("claim repairs a retained ledger after terminal persistence fails", async (
     );
     await assert.rejects(task.newPage(), /already finished/);
 
-    const reclaimed = taskForRound(fixture, "round-b", { ledger }, "verified");
+    const reclaimed = taskForRound(
+      fixture,
+      "round-b",
+      { ledger },
+      { verifiedAt: taskSpaceLookupVersion() },
+    );
     await captureTaskSpaceUserBoundary(reclaimed);
     assert.equal(attempts, 2);
     assert.equal(
@@ -3043,40 +3118,42 @@ test("takeover turns user-created tabs into unknown-origin Pages and captures th
   });
 });
 
-test("an anchor the user navigated during handoff becomes a Page that finish keeps", async () => {
-  await withFixture(async (fixture) => {
-    const lifecycleCalls = [];
-    const services = {
-      async handOffTaskSpace() {},
-      async completeTaskSpace() {
-        lifecycleCalls.push("finish");
-      },
-      async closeTaskSpace() {
-        lifecycleCalls.push("close");
-      },
-    };
-    const firstRound = taskForRound(fixture, "round-a", services);
-    const page = await openTestPage(firstRound, "https://example.test/agent");
-    await page.close();
-    const [anchor] = await firstRound.tabs();
-    assert.equal(anchor.label, undefined, "the anchor starts as an SDK tab");
-    await firstRound.handOff();
-    fixture.tabs.get(anchor.targetId).url = "https://example.test/user-site";
+for (const url of ["https://example.test/user-site", undefined]) {
+  test(`finish protects a handoff anchor with ${url ? "a navigated" : "an unavailable"} URL`, async () => {
+    await withFixture(async (fixture) => {
+      const lifecycleCalls = [];
+      const services = {
+        async handOffTaskSpace() {},
+        async completeTaskSpace() {
+          lifecycleCalls.push("finish");
+        },
+        async closeTaskSpace() {
+          lifecycleCalls.push("close");
+        },
+      };
+      const firstRound = taskForRound(fixture, "round-a", services);
+      const page = await openTestPage(firstRound, "https://example.test/agent");
+      await page.close();
+      const [anchor] = await firstRound.tabs();
+      assert.equal(anchor.label, undefined, "the anchor starts as an SDK tab");
+      await firstRound.handOff();
+      fixture.tabs.get(anchor.targetId).url = url;
 
-    const afterTakeover = taskForRound(fixture, "round-b", services);
-    await captureTaskSpaceUserBoundary(afterTakeover);
-    const pages = await afterTakeover.pages();
-    assert.equal(pages.length, 1);
-    assert.equal(pages[0].targetId, anchor.targetId);
-    assert.equal(pages[0].openedBy, "unknown");
+      const afterTakeover = taskForRound(fixture, "round-b", services);
+      await captureTaskSpaceUserBoundary(afterTakeover);
+      const pages = await afterTakeover.pages();
+      assert.equal(pages.length, 1);
+      assert.equal(pages[0].targetId, anchor.targetId);
+      assert.equal(pages[0].openedBy, "unknown");
 
-    const receipt = await afterTakeover.finish({ keep: "all" });
-    assert.equal(receipt.closedSpace, false);
-    assert.deepEqual(receipt.keptManagedLabels, [pages[0].label]);
-    assert.deepEqual(lifecycleCalls, ["finish"]);
-    assert.equal(fixture.tabs.has(anchor.targetId), true);
+      const receipt = await afterTakeover.finish({ keep: [] });
+      assert.equal(receipt.closedSpace, false);
+      assert.deepEqual(receipt.keptManagedLabels, [pages[0].label]);
+      assert.deepEqual(lifecycleCalls, ["finish"]);
+      assert.equal(fixture.tabs.has(anchor.targetId), true);
+    });
   });
-});
+}
 
 test("takeover on the blank SDK anchor returns it as an operable userPage", async () => {
   await withFixture(async (fixture) => {

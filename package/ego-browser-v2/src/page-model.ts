@@ -938,7 +938,11 @@ type TaskLifetime = {
   operations: AbortController;
   control: AbortController;
   interceptions: Set<ReleaseInterception>;
-  userBoundary?: { captured: boolean; page?: Page | UnmanagedPage };
+  userBoundary?: {
+    captured: boolean;
+    page?: Page | UnmanagedPage;
+    persist?: Promise<void>;
+  };
 };
 type ReleaseInterception = (reason?: Error) => Promise<void>;
 type TaskAuthority = {
@@ -1110,16 +1114,29 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
  * routes every browser operation through the native operation gate.
  */
 let controlVersion = 0;
+type LookupBoundary = number | { verifiedAt: number };
 
 /** Snapshot before native lookup so its result cannot cross a control boundary. */
 export function taskSpaceLookupVersion(): number {
   return controlVersion;
 }
 
+export function assertTaskSpaceLookupVersion(
+  spaceId: number,
+  observed: number,
+  gate = baseDefaultServices.gate,
+): void {
+  if ((taskAuthorities.get(gate)?.get(spaceId)?.version ?? 0) > observed) {
+    throw new Error(
+      `task space ${spaceId} changed control during lookup; resolve it again`,
+    );
+  }
+}
+
 export function createTaskSpaceHandle(
   descriptor: TaskSpaceDescriptor,
   overrides: Partial<PageModelServices> = {},
-  boundary: number | "verified" = controlVersion,
+  boundary: LookupBoundary = controlVersion,
 ): TaskSpace {
   if (!descriptor || !Number.isInteger(descriptor.id)) {
     throw new TypeError("TaskSpace requires a numeric id");
@@ -1201,7 +1218,7 @@ class TaskSpace {
   constructor(
     descriptor: TaskSpaceDescriptor,
     services: PageModelServices,
-    boundary: number | "verified",
+    boundary: LookupBoundary,
   ) {
     this.taskId = descriptor.taskId;
     this.id = descriptor.id;
@@ -1215,6 +1232,12 @@ class TaskSpace {
     });
     this.recentTabTitles = descriptor.recentTabTitles;
     this.#services = services;
+    const verified = typeof boundary !== "number";
+    assertTaskSpaceLookupVersion(
+      this.id,
+      verified ? boundary.verifiedAt : boundary,
+      services.gate,
+    );
     let authorities = taskAuthorities.get(services.gate);
     if (!authorities)
       taskAuthorities.set(services.gate, (authorities = new Map()));
@@ -1222,14 +1245,7 @@ class TaskSpace {
     if (!authority) {
       authority = { lifetime: newTaskLifetime(), version: 0 };
       authorities.set(this.id, authority);
-    } else if (boundary !== "verified" && authority.version > boundary) {
-      throw new Error(
-        `task space ${this.id} changed control during lookup; resolve it again`,
-      );
-    } else if (
-      boundary === "verified" &&
-      authority.lifetime.operations.signal.aborted
-    ) {
+    } else if (verified && authority.lifetime.operations.signal.aborted) {
       authority.lifetime = newTaskLifetime();
       authority.version = ++controlVersion;
     }
@@ -1318,12 +1334,19 @@ class TaskSpace {
     return this.#userPage;
   }
 
-  async #statusWithoutTabs(): Promise<RoundSpaceStatus | undefined> {
+  async #statusWithoutTabs(
+    deadline?: AbortSignal,
+  ): Promise<RoundSpaceStatus | undefined> {
+    const observed = this.#authority.version;
     const ownership = this.#services.taskSpaceOwnership
       ? await this.#services.taskSpaceOwnership(this.id)
       : this.ownership;
+    deadline?.throwIfAborted();
     if (ownership === null) return { state: "closed", pages: [] };
     if (ownership === "agentDelegatedToUser") {
+      if (observed === this.#authority.version && !this[finishedTaskToken]) {
+        await this.#observeUserControl();
+      }
       return { state: "user_control", pages: null };
     }
     if (ownership === "user") return { state: "finished", pages: null };
@@ -1336,7 +1359,7 @@ class TaskSpace {
    * select a space the user already controls) and again after acquiring it.
    */
   async #roundStatus(deadline: AbortSignal): Promise<RoundSpaceStatus> {
-    const status = await this.#statusWithoutTabs();
+    const status = await this.#statusWithoutTabs(deadline);
     if (status) return status;
     const signal = AbortSignal.any([deadline, this[taskControlSignalToken]]);
     signal.throwIfAborted();
@@ -1346,12 +1369,12 @@ class TaskSpace {
         signal.throwIfAborted();
         const before = await this.#readPageInventory();
         signal.throwIfAborted();
-        const beforeTabs = await this.#statusWithoutTabs();
+        const beforeTabs = await this.#statusWithoutTabs(deadline);
         if (beforeTabs) return beforeTabs;
         signal.throwIfAborted();
         const tabs = await this.#services.listTabs();
         signal.throwIfAborted();
-        const afterTabs = await this.#statusWithoutTabs();
+        const afterTabs = await this.#statusWithoutTabs(deadline);
         if (afterTabs) return afterTabs;
         signal.throwIfAborted();
         if (before && !before.initialized) {
@@ -1503,6 +1526,21 @@ class TaskSpace {
     return true;
   }
 
+  async #observeUserControl(): Promise<void> {
+    this.#markUserBoundary(
+      new Error("task space is under user control; wait for control"),
+    );
+    this.#ownership = "agentDelegatedToUser";
+    const boundary = this.#lifetime.userBoundary!;
+    boundary.persist ??= this.#services.ledger.beginUserControl(this.spaceId);
+    try {
+      await boundary.persist;
+    } catch (error) {
+      boundary.persist = undefined;
+      throw error;
+    }
+  }
+
   #acceptUserBoundary(): void {
     this.#ownership = "agent";
     this.#control = this.#lifetime.control.signal;
@@ -1516,6 +1554,7 @@ class TaskSpace {
       this.#userPage = boundary.page;
       return true;
     }
+    await boundary.persist;
     await this.#repairTerminalLedger();
     const tabs = await this.#services.listTabs();
     if (tabs.length === 0) {
@@ -1534,7 +1573,7 @@ class TaskSpace {
     // The user left the SDK's blank anchor in front: make it an agent Page
     // so userPage() can be navigated like any other Page.
     if (
-      active &&
+      active?.url === "about:blank" &&
       ledger.unmanagedTargets[active.targetId] === "agent" &&
       !labelForTarget(ledger, active.targetId)
     ) {
@@ -1601,14 +1640,7 @@ class TaskSpace {
         async () => {
           this.#assertUnfinished();
           if (!(await this.#services.probeAgentControl())) {
-            if (
-              this.#markUserBoundary(
-                new Error("task space is under user control; wait for control"),
-              )
-            ) {
-              await this.#services.ledger.beginUserControl(this.spaceId);
-            }
-            this.#ownership = "agentDelegatedToUser";
+            await this.#observeUserControl();
             return false;
           }
           this.#assertUnfinished();
@@ -2093,6 +2125,11 @@ class TaskSpace {
     tabs: RuntimeTab[],
     signal?: AbortSignal,
   ): Promise<PageLedger> {
+    if (!tabs.length && before?.userControlPending) {
+      throw new Error(
+        `task space ${this.id} did not expose tabs after handback; wait for control and retry`,
+      );
+    }
     const ledger = await this.#services.ledger.reconcile(
       this.id,
       tabs.map((tab) => tab.targetId),
@@ -2196,6 +2233,7 @@ class TaskSpace {
           const before = await this.#services.ledger.read(this.id);
           if (await this.#statusWithoutTabs()) return;
           signal.throwIfAborted();
+          if (before.userControlPending) return;
           const tabs = await this.#services.listTabs();
           if (await this.#statusWithoutTabs()) return;
           signal.throwIfAborted();
@@ -2218,6 +2256,7 @@ class TaskSpace {
 
   async #recoverExistingChildPages(): Promise<void> {
     const ledger = await this.#services.ledger.read(this.id);
+    if (ledger.userControlPending) return;
     const tabs = await this.#services.listTabs();
     for (const tab of tabs) {
       await this.#adoptDiscoveredChildPage(ledger, tab);
@@ -5357,7 +5396,7 @@ function taskSpaceLocatorText(space: { id: number; name: string }): string {
 /** Tabs still showing a blank document, such as an untouched SDK anchor. */
 function blankTabIds(tabs: RuntimeTab[]): string[] {
   return tabs
-    .filter((tab) => !tab.url || tab.url === "about:blank")
+    .filter((tab) => tab.url === "about:blank")
     .map((tab) => tab.targetId);
 }
 

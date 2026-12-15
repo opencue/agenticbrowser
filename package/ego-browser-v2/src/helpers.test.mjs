@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { withSpace } from "../dist/src/native-gate.js";
 import * as helperExports from "../dist/src/helpers.js";
 import {
   claimTaskSpace,
@@ -1032,6 +1033,42 @@ test("takeOverTaskSpace does not invent a user boundary when Agent already contr
     ["useTaskSpace", 7],
     ["takeOverTaskSpace"],
   ]);
+});
+
+test("takeover owns native selection until the control transfer finishes", async () => {
+  const selectionStarted = Promise.withResolvers();
+  const selectionMayFinish = Promise.withResolvers();
+  let selected;
+  const calls = [];
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: [{ id: 18, name: "recovery", ownership: "agent" }],
+        };
+      },
+      async useTaskSpace(id) {
+        selected = id;
+        calls.push(id);
+        if (id === 18) {
+          selectionStarted.resolve();
+          await selectionMayFinish.promise;
+        }
+      },
+      async takeOverTaskSpace() {
+        calls.push(`takeover:${selected}`);
+      },
+    },
+    async () => {
+      const takeover = takeOverTaskSpace(18);
+      await selectionStarted.promise;
+      const otherSpace = withSpace(19, () => undefined);
+      await new Promise((resolve) => setImmediate(resolve));
+      selectionMayFinish.resolve();
+      await Promise.all([takeover, otherSpace]);
+      assert.deepEqual(calls, [18, "takeover:18", 19]);
+    },
+  );
 });
 
 test("claimTaskSpace throws on an unknown task space", async () => {

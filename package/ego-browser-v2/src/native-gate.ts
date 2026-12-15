@@ -42,14 +42,15 @@ type PageTarget = {
   targetId: string;
 };
 
-type GateOwnership = SpaceScope & {
+type GateOwnership = {
+  spaceId: number | undefined;
   active: boolean;
   mode: GateMode;
   targetId: string | undefined;
 };
 
 type Lease = {
-  spaceId: number;
+  spaceId: number | undefined;
   mode: GateMode;
   holders: number;
   /** Pages with an operation in progress under this lease. */
@@ -59,7 +60,7 @@ type Lease = {
 };
 
 type Waiter = {
-  spaceId: number;
+  spaceId: number | undefined;
   mode: GateMode;
   targetId?: string;
   signal?: AbortSignal;
@@ -155,6 +156,13 @@ export class NativeOperationGate {
     return this.#runInSpace(page.spaceId, page.targetId, options, inPage);
   }
 
+  /** Serialize native calls that themselves select, create or claim a space. */
+  withSelection<T>(operation: () => T | Promise<T>): Promise<T> {
+    const nested = this.#nested(undefined, "exclusive", undefined);
+    if (nested) return nested.then(operation);
+    return this.#runInSpace(undefined, undefined, {}, operation);
+  }
+
   /**
    * Re-entry deliberately bypasses the queue because the outer operation owns
    * the lease. Nested callers must await same-space work in order; Promise.all
@@ -163,7 +171,7 @@ export class NativeOperationGate {
    * A shared holder cannot upgrade its mode or borrow another Page's turn.
    */
   #nested(
-    spaceId: number,
+    spaceId: number | undefined,
     mode: GateMode,
     targetId: string | undefined,
     signal?: AbortSignal,
@@ -201,7 +209,7 @@ export class NativeOperationGate {
   }
 
   async #runInSpace<T>(
-    spaceId: number,
+    spaceId: number | undefined,
     targetId: string | undefined,
     options: WithSpaceOptions,
     operation: () => T | Promise<T>,
@@ -227,7 +235,7 @@ export class NativeOperationGate {
   }
 
   #acquire(
-    spaceId: number,
+    spaceId: number | undefined,
     mode: GateMode,
     targetId: string | undefined,
     signal: AbortSignal | undefined,
@@ -261,7 +269,7 @@ export class NativeOperationGate {
 
   /** Whether a request can hold the current lease (or start a new one). */
   #admits(
-    spaceId: number,
+    spaceId: number | undefined,
     mode: GateMode,
     targetId: string | undefined,
   ): boolean {
@@ -275,11 +283,15 @@ export class NativeOperationGate {
     );
   }
 
-  #join(spaceId: number, mode: GateMode, targetId: string | undefined): Lease {
+  #join(
+    spaceId: number | undefined,
+    mode: GateMode,
+    targetId: string | undefined,
+  ): Lease {
     if (!this.#lease) {
-      const ready = Promise.resolve().then(() =>
-        this.#services.selectSpace(spaceId),
-      ) as Promise<void>;
+      const ready = Promise.resolve().then(async () => {
+        if (spaceId !== undefined) await this.#services.selectSpace(spaceId);
+      });
       // Each holder awaits `ready` itself; this only keeps a failed selection
       // from also surfacing as an unhandled rejection.
       ready.catch(() => {});
@@ -341,6 +353,10 @@ export function withSpace<T>(
   options: WithSpaceOptions = {},
 ): Promise<T> {
   return defaultGate.withSpace(spaceId, operation, options);
+}
+
+export function withSelection<T>(operation: () => T | Promise<T>): Promise<T> {
+  return defaultGate.withSelection(operation);
 }
 
 export function withPage<T>(
