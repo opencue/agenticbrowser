@@ -18,7 +18,7 @@ function fakeConnection(handler = async () => ({})) {
     handlers: new Set(),
     async request(method, params = {}, sessionId = undefined) {
       connection.requests.push({ method, params, sessionId });
-      return handler(method, params, sessionId);
+      return handler(method, params, sessionId, connection.emit);
     },
     sendRaw(payload) {
       connection.sentRaw.push(payload);
@@ -40,7 +40,7 @@ function fakeConnection(handler = async () => ({})) {
 let targetCounter = 0;
 function hostHandler(targets = []) {
   const sessions = new Map();
-  return async (method, params, sessionId) => {
+  return async (method, params, sessionId, emit) => {
     if (method === "Target.getTargets") {
       return { targetInfos: targets };
     }
@@ -89,7 +89,39 @@ function hostHandler(targets = []) {
         root: { children: [{ nodeName: "HTML", children: [head, body] }] },
       };
     }
-    if (method === "Runtime.evaluate") {
+    if (
+      method === "Runtime.evaluate" &&
+      params.expression?.startsWith("debugger;")
+    ) {
+      emit(
+        JSON.stringify({
+          sessionId,
+          method: "Debugger.scriptParsed",
+          params: {
+            executionContextId: 1,
+            scriptId: "guard-script",
+            url: params.expression.split("sourceURL=")[1],
+          },
+        }),
+      );
+      emit(
+        JSON.stringify({
+          sessionId,
+          method: "Debugger.paused",
+          params: {
+            callFrames: [
+              {
+                location: { scriptId: "guard-script" },
+                callFrameId: "guard-frame",
+              },
+            ],
+          },
+        }),
+      );
+      return {};
+    }
+    if (method === "Debugger.evaluateOnCallFrame") {
+      assert.equal(params.callFrameId, "guard-frame");
       assert.match(
         params.expression,
         /location.href === "about:blank"[\s\S]*window.close\(\), window.closed/,
@@ -427,13 +459,38 @@ test("guarded finish cannot close an anchor after a stale direct URL reply", asy
   });
 });
 
-for (const content of ["light DOM", "closed shadow DOM"]) {
+for (const content of [
+  "light DOM",
+  "closed shadow DOM",
+  "late closed shadow DOM",
+]) {
   test(`guarded finish preserves about:blank with ${content}`, async () => {
-    await withBridge(async ({ ego, registry, targets }) => {
+    await withBridge(async ({ ego, registry, targets, hostConnection }) => {
       const { id } = await selectFreshSpace(ego);
       const [anchor] = registry.get(id).targetIds;
       if (content === "light DOM") targets[0].title = "unsaved draft";
-      else targets[0].closedShadow = true;
+      else if (content === "closed shadow DOM") targets[0].closedShadow = true;
+      else {
+        const { request } = hostConnection;
+        hostConnection.request = async (method, params, sessionId) => {
+          if (
+            method === "Runtime.evaluate" &&
+            params?.expression?.startsWith("debugger;")
+          ) {
+            targets[0].closedShadow = true;
+          }
+          const result = await request(method, params, sessionId);
+          if (
+            method === "DOM.getDocument" &&
+            !hostConnection.requests.some(
+              ({ method }) => method === "Debugger.enable",
+            )
+          ) {
+            targets[0].closedShadow = true;
+          }
+          return result;
+        };
+      }
       assert.deepEqual(
         await ego.closeTaskSpaceIfUnchanged({
           spaceId: id,

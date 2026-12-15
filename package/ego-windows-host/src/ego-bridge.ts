@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   CdpCommandError,
   CdpConnection,
@@ -145,6 +146,46 @@ export function createEgoBridge(options: BridgeOptions) {
       .catch(() => undefined);
     if (!attached?.sessionId) return false;
     const { sessionId } = attached;
+    const pauseTimeoutMs = 500;
+    const source = `ego-finish-guard://${randomUUID()}`;
+    let context: number | undefined;
+    let scriptId: string | undefined;
+    let ownedFrame: string | undefined;
+    let seenPause = false;
+    let signalPause: (result?: string) => void = () => {};
+    const paused = new Promise<string | undefined>((resolve) => {
+      signalPause = resolve;
+    });
+    const stop = hostConnection.onMessage((raw) => {
+      let event;
+      try {
+        event = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (event.sessionId !== sessionId) return;
+      const params = event.params;
+      if (
+        event.method === "Debugger.scriptParsed" &&
+        context !== undefined &&
+        params?.executionContextId === context &&
+        params?.url === source
+      ) {
+        scriptId = params.scriptId;
+      } else if (event.method === "Debugger.paused") {
+        seenPause = true;
+        const top = params?.callFrames?.[0];
+        ownedFrame =
+          scriptId && top?.location?.scriptId === scriptId
+            ? top.callFrameId
+            : undefined;
+        signalPause(ownedFrame);
+      } else if (event.method === "Debugger.resumed") {
+        ownedFrame = undefined;
+      }
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closeRequested = false;
     try {
       const { frameTree } = await hostConnection.request(
         "Page.getFrameTree",
@@ -156,11 +197,40 @@ export function createEgoBridge(options: BridgeOptions) {
         { frameId: frameTree.frame.id, worldName: "ego.finish.guard" },
         sessionId,
       );
-      // The DOM domain can see closed shadow roots that page JS cannot.
+      if (!Number.isSafeInteger(executionContextId) || !scopeMatches())
+        return false;
+      context = executionContextId;
+      await hostConnection.request(
+        "Debugger.enable",
+        {},
+        sessionId,
+        pauseTimeoutMs,
+      );
+      if (seenPause || !scopeMatches()) return false;
+      // Inspect closed shadow roots while page scripts are paused. A probe
+      // in an isolated world identifies our own pause by script and frame.
+      const probe = hostConnection
+        .request(
+          "Runtime.evaluate",
+          {
+            contextId: context,
+            expression: `debugger;\n//# sourceURL=${source}`,
+          },
+          sessionId,
+          pauseTimeoutMs,
+        )
+        .then(
+          () => undefined,
+          () => undefined,
+        );
+      timer = setTimeout(signalPause, pauseTimeoutMs);
+      const callFrameId = await Promise.race([paused, probe]);
+      if (!callFrameId || ownedFrame !== callFrameId) return false;
       const { root } = await hostConnection.request(
         "DOM.getDocument",
         { depth: 2, pierce: true },
         sessionId,
+        pauseTimeoutMs,
       );
       const html = root?.children?.[0];
       const [head, body] = html?.children ?? [];
@@ -171,20 +241,17 @@ export function createEgoBridge(options: BridgeOptions) {
         [html, head, body].some((node) => node.shadowRoots?.length)
       )
         return false;
-      if (!Number.isSafeInteger(executionContextId) || !scopeMatches()) {
-        return false;
-      }
-      // Check and close in one renderer task. A separate URL probe can race
-      // navigation, and the isolated world uses the native window.close.
+      if (ownedFrame !== callFrameId || !scopeMatches()) return false;
+      // Evaluating on the paused frame also refuses a stale pause after resume.
       const reply = await hostConnection
         .request(
-          "Runtime.evaluate",
+          "Debugger.evaluateOnCallFrame",
           {
-            contextId: executionContextId,
+            callFrameId,
             expression: `location.href === "about:blank" &&
               document.childNodes.length === 1 &&
-              document.documentElement?.attributes.length === 0 &&
-              document.documentElement.childNodes.length === 2 &&
+              document.documentElement?.childNodes.length === 2 &&
+              document.documentElement.attributes.length === 0 &&
               document.head?.attributes.length === 0 && !document.head.hasChildNodes() &&
               document.body?.attributes.length === 0 && !document.body.hasChildNodes() &&
               !document.documentElement.shadowRoot && !document.head.shadowRoot && !document.body.shadowRoot &&
@@ -193,18 +260,30 @@ export function createEgoBridge(options: BridgeOptions) {
             returnByValue: true,
           },
           sessionId,
+          pauseTimeoutMs,
         )
         .catch(() => undefined);
-      if (reply?.result?.value === false) return false;
-      return await confirmTargetClosed(targetId);
+      closeRequested = reply?.result?.value !== false;
     } catch {
       return false;
     } finally {
-      // Closing the tab may already have detached this session.
+      clearTimeout(timer);
+      if (ownedFrame) {
+        await hostConnection
+          .request("Debugger.resume", {}, sessionId, pauseTimeoutMs)
+          .catch(() => {});
+      }
+      stop();
       await hostConnection
-        .request("Target.detachFromTarget", { sessionId })
+        .request(
+          "Target.detachFromTarget",
+          { sessionId },
+          undefined,
+          pauseTimeoutMs,
+        )
         .catch(() => {});
     }
+    return closeRequested && (await confirmTargetClosed(targetId));
   }
 
   async function createTrackedTab(
