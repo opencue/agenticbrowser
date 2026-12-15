@@ -86,6 +86,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   const eventHandlers = new Set<(ev: RpcEvent) => void>();
   const pendingTabCreates = new Map<number, number>();
   const closingOpeners = new Map<string, number>();
+  const popupAncestry = new Map<string, PopupAncestry>();
   let detachCdp: (() => void) | undefined;
 
   function emit(ev: RpcEvent): void {
@@ -154,16 +155,36 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     return false;
   }
 
-  function trackPopups(
-    targets: Pick<CdpPageTarget, "targetId" | "openerId" | "openerFrameId">[],
-  ): void {
-    const pending = targets.filter((tab) => tab.openerId || tab.openerFrameId);
+  type PopupAncestry = Pick<
+    CdpPageTarget,
+    "targetId" | "openerId" | "openerFrameId"
+  >;
+  function rememberPopup({ targetId, openerId, openerFrameId }: PopupAncestry) {
+    if (!openerId && !openerFrameId) return;
+    const previous = popupAncestry.get(targetId);
+    popupAncestry.set(targetId, {
+      targetId,
+      openerFrameId: openerFrameId ?? previous?.openerFrameId,
+      openerId: previous?.openerId ?? openerId,
+    });
+  }
+
+  function trackPopups(targets: PopupAncestry[] = []): void {
+    // Keep only unresolved ancestry, including evidence from previous RPCs.
+    for (const tab of targets) rememberPopup(tab);
     // CDP does not promise that an opener precedes its child in the list.
     let updated = true;
     while (updated) {
       updated = false;
-      for (const { targetId, openerId, openerFrameId } of pending) {
-        if (deps.spaceManager.spaceIdForTarget(targetId) !== null) continue;
+      for (const {
+        targetId,
+        openerId,
+        openerFrameId,
+      } of popupAncestry.values()) {
+        if (deps.spaceManager.spaceIdForTarget(targetId) !== null) {
+          popupAncestry.delete(targetId);
+          continue;
+        }
         const ownerFor = (id?: string) =>
           id
             ? (deps.spaceManager.spaceIdForTarget(id) ?? closingOpeners.get(id))
@@ -173,6 +194,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         const owner = ownerFor(openerFrameId) ?? ownerFor(openerId);
         if (owner !== undefined && deps.spaceManager.get(owner)) {
           deps.spaceManager.trackPopup(targetId, owner);
+          popupAncestry.delete(targetId);
           updated = true;
         }
       }
@@ -189,6 +211,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   function rememberClosedTarget(targetId: string): void {
     const owner = deps.spaceManager.spaceIdForTarget(targetId);
     if (owner !== null) closingOpeners.set(targetId, owner);
+    popupAncestry.delete(targetId);
     deps.spaceManager.untrackTarget(targetId);
   }
 
@@ -471,21 +494,14 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         : null;
     };
     const initialTargets = new Set(initial.targetIds);
-    const initialInventory = await listReconciledTabs();
+    await listReconciledTabs();
     const space = current();
     if (!space || !space.targetIds.every((id) => initialTargets.has(id)))
       return false;
     const expected = new Set(space.targetIds);
     const blanks =
       reason === "abandoned" ? new Set(expected) : new Set<string>();
-    return closeSpaceTargets(
-      id,
-      expected,
-      blanks,
-      current,
-      reason,
-      initialInventory,
-    );
+    return closeSpaceTargets(id, expected, blanks, current, reason);
   }
 
   async function closeSpaceTargets(
@@ -494,24 +510,11 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     blanks: Set<string>,
     current: () => Space | null,
     reason?: PrunedSpace["reason"],
-    initialInventory: CdpPageTarget[] = [],
   ): Promise<boolean> {
     const cdp = deps.getCdp();
-    const discovered = new Map<string, CdpPageTarget>();
-    const rememberPopup = (tab: CdpPageTarget) => {
-      if (!tab.openerId && !tab.openerFrameId) return;
-      const previous = discovered.get(tab.targetId);
-      discovered.set(tab.targetId, {
-        ...tab,
-        openerFrameId: tab.openerFrameId ?? previous?.openerFrameId,
-        openerId: previous?.openerId ?? tab.openerId,
-      });
-    };
-    for (const tab of initialInventory) rememberPopup(tab);
     const inventoryMatches = async () => {
       const all = await cdp.listPageTargets();
-      for (const tab of all) rememberPopup(tab);
-      trackPopups([...discovered.values()]);
+      trackPopups(all);
       const live = new Map(all.map((tab) => [tab.targetId, tab]));
       return [...expected].every(
         (id) =>
@@ -521,7 +524,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     };
     const scopeMatches = () => {
       // Reconcile together: replay can announce descendants before parents.
-      trackPopups([...discovered.values()]);
+      trackPopups();
       const space = current();
       return (
         space?.targetIds.length === expected.size &&
@@ -613,8 +616,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
           if (Date.now() >= deadline) return false;
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
-        discovered.delete(targetId);
-        deps.spaceManager.untrackTarget(targetId);
+        rememberClosedTarget(targetId);
         expected.delete(targetId);
       }
       if (!(await inventoryMatches()) || !scopeMatches()) return false;
@@ -639,7 +641,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       return true;
     } finally {
       stopWatching();
-      trackPopups([...discovered.values()]);
+      trackPopups();
       if (verificationSession) {
         await cdp
           .send("Target.detachFromTarget", { sessionId: verificationSession })

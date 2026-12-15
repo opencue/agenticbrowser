@@ -805,7 +805,11 @@ test("guarded finish cannot close a navigated anchor from a stale direct reply",
   assert.deepEqual(fakeCdp.closedTargets, []);
 });
 
-for (const source of ["replay", "earlier inventory"] as const) {
+for (const source of [
+  "replay",
+  "earlier inventory",
+  "earlier listTabs",
+] as const) {
   test(`final discovery attributes out-of-order popup descendants from ${source}`, async () => {
     const { sm, fakeCdp, runtime } = setup();
     const space = sm.createAgentSpace("late-popup-replay");
@@ -833,13 +837,14 @@ for (const source of ["replay", "earlier inventory"] as const) {
       }
       return result;
     };
-    fakeCdp.listPageTargets = async () =>
-      fakeCdp.closedTargets.length > 0
-        ? []
-        : [
-            ...(await listPageTargets()),
-            ...(source === "earlier inventory" ? [child] : []),
-          ];
+    let childListed = false;
+    fakeCdp.listPageTargets = async () => {
+      if (fakeCdp.closedTargets.length > 0) return [];
+      const includeChild = source !== "replay" && !childListed;
+      if (includeChild) childListed = true;
+      return [...(await listPageTargets()), ...(includeChild ? [child] : [])];
+    };
+    if (source === "earlier listTabs") await runtime.handle("listTabs");
     assert.deepEqual(
       await runtime.handle("closeTaskSpaceIfUnchanged", {
         spaceId: space.id,
