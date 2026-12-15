@@ -9694,7 +9694,7 @@ test("legacy finish closes only the known agent target when a user tab is hidden
   });
 });
 
-test("legacy finish defers closure when a previously seen user tab is hidden", async () => {
+test("legacy finish replaces the last visible tab when a known user tab is hidden", async () => {
   await withFixture(async (fixture) => {
     const calls = [];
     let hide = false;
@@ -9709,15 +9709,12 @@ test("legacy finish defers closure when a previously seen user tab is hidden", a
     fixture.addExternalTab("protected-user", "https://example.test/user");
     await task.pages();
     hide = true;
-    await assert.rejects(
-      () => task.finish({ keep: [] }),
-      /incomplete tab inventory/,
-    );
-    assert.deepEqual(
-      [...fixture.tabs.keys()],
-      [agent.targetId, "protected-user"],
-    );
-    assert.deepEqual(calls, []);
+    const result = await task.finish({ keep: [] });
+    assert.equal(result.closedSpace, false);
+    assert.deepEqual(result.closedManagedLabels, [agent.label]);
+    assert.ok(fixture.tabs.has("protected-user"));
+    assert.equal(fixture.tabs.size, 2, "one replacement protects the space");
+    assert.deepEqual(calls, ["finish"]);
   });
 });
 

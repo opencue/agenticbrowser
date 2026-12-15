@@ -1914,13 +1914,10 @@ class TaskSpace {
       if (
         tabs.verifiedScope === false ||
         (!completeInventory &&
-          (tabs.verifiedScope === undefined
-            ? [...ledgerTargetIds(ledger)].some((id) => !visibleTargets.has(id))
-            : Object.values(ledger.pages).some(
-                (page) =>
-                  page.openedBy === "agent" &&
-                  !visibleTargets.has(page.targetId),
-              )))
+          Object.values(ledger.pages).some(
+            (page) =>
+              page.openedBy === "agent" && !visibleTargets.has(page.targetId),
+          ))
       ) {
         throw new Error(
           `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
@@ -1965,8 +1962,7 @@ class TaskSpace {
           !managedByTarget.has(tab.targetId) &&
           !agentUnmanagedSet.has(tab.targetId),
       ).length;
-      const hasProtectedTabs =
-        !completeInventory ||
+      const hasKnownProtectedTabs =
         ledger.userControlPending ||
         Object.values(ledger.pages).some((page) => page.openedBy !== "agent") ||
         preservedUnmanagedCount > 0 ||
@@ -1975,7 +1971,8 @@ class TaskSpace {
         keepsNothing || Object.keys(ledger.pages).length === 0;
       if (
         nothingLeft &&
-        !hasProtectedTabs &&
+        completeInventory &&
+        !hasKnownProtectedTabs &&
         !tabs.retainLastTab &&
         tabs.verifiedScope === true &&
         (await this.#services.closeTaskSpaceIfUnchanged({
@@ -1987,11 +1984,14 @@ class TaskSpace {
         return this.#closedReceipt(labelsToClose);
       }
 
-      // Old native apps can end a space by closing its last tab. Close only
-      // exact agent targets, without creating an anchor or bulk-closing
-      // unlisted tabs. An isolated context, in contrast, must stay registered
-      // with its last existing tab until the user explicitly closes it.
-      const allowLastClose = nothingLeft && tabs.verifiedScope === undefined;
+      // Old hosts can end a space when its last tab closes. Only let them do
+      // so when the ledger has no protected or unlisted tabs. Isolated spaces
+      // must always stay registered with their last existing tab.
+      const allowLastClose =
+        nothingLeft &&
+        tabs.verifiedScope === undefined &&
+        !hasKnownProtectedTabs &&
+        [...ledgerTargetIds(ledger)].every((id) => visibleTargets.has(id));
       const closePolicy = tabs.retainLastTab
         ? "keep-last"
         : allowLastClose
@@ -2085,13 +2085,19 @@ class TaskSpace {
   ): Promise<string[]> {
     if (targetIds.length === 0) return [];
     const leftOpen: string[] = [];
-    for (const targetId of targetIds) {
-      const current = await this.#services.listTabs();
-      if (current.verifiedScope === false) {
+    const readForClose = async () => {
+      const inventory = await this.#services.listTabs();
+      if (inventory.verifiedScope === false) {
         throw new Error(
           `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
         );
       }
+      return inventory;
+    };
+    const observed = new Set((await readForClose()).map((tab) => tab.targetId));
+    for (const targetId of targetIds) {
+      if (!observed.has(targetId)) continue;
+      const current = await readForClose();
       if (!current.some((tab) => tab.targetId === targetId)) continue;
       if (!blankTabIds(current).includes(targetId)) {
         leftOpen.push(targetId);
