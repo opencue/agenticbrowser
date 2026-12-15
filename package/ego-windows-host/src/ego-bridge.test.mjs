@@ -76,12 +76,15 @@ function hostHandler(targets = []) {
     if (method === "Runtime.evaluate") {
       assert.match(
         params.expression,
-        /location.href === "about:blank" && \(window.close\(\), window.closed\)/,
+        /location.href === "about:blank"[\s\S]*window.close\(\), window.closed/,
       );
       const index = targets.findIndex(
         (t) => t.targetId === sessions.get(sessionId),
       );
-      const closed = index !== -1 && targets[index].url === "about:blank";
+      const closed =
+        index !== -1 &&
+        targets[index].url === "about:blank" &&
+        !(targets[index].title && params.expression.includes("hasChildNodes"));
       if (closed) targets.splice(index, 1);
       return { result: { value: closed } };
     }
@@ -405,6 +408,24 @@ test("guarded finish cannot close an anchor after a stale direct URL reply", asy
     );
     assert.equal(targets[0].url, "https://example.test/unsaved");
     assert.deepEqual(registry.get(id).targetIds, [anchor]);
+  });
+});
+
+test("guarded finish preserves a populated about:blank document", async () => {
+  await withBridge(async ({ ego, registry, targets }) => {
+    const { id } = await selectFreshSpace(ego);
+    const [anchor] = registry.get(id).targetIds;
+    targets[0].title = "unsaved draft";
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: id,
+        targetIds: [anchor],
+        blankTargetIds: [anchor],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(registry.get(id).targetIds, [anchor]);
+    assert.equal(targets[0].title, "unsaved draft");
   });
 });
 

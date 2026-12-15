@@ -166,8 +166,14 @@ export function createEgoBridge(options: BridgeOptions) {
           "Runtime.evaluate",
           {
             contextId: executionContextId,
-            expression:
-              'location.href === "about:blank" && (window.close(), window.closed)',
+            expression: `location.href === "about:blank" &&
+              document.childNodes.length === 1 &&
+              document.documentElement?.attributes.length === 0 &&
+              document.documentElement.childNodes.length === 2 &&
+              document.head?.attributes.length === 0 && !document.head.hasChildNodes() &&
+              document.body?.attributes.length === 0 && !document.body.hasChildNodes() &&
+              document.adoptedStyleSheets.length === 0 &&
+              (window.close(), window.closed)`,
             returnByValue: true,
           },
           sessionId,
