@@ -2312,7 +2312,9 @@ test("a delayed takeover cannot capture a later handback", async () => {
       /task control changed again/,
     );
     await retrying.promise;
-    await taskForRound(fixture, "round-b", services).handOff();
+    const active = taskForRound(fixture, "round-b", services);
+    await captureTaskSpaceUserBoundary(active);
+    await active.handOff();
     retry.resolve();
     await observed;
   });
