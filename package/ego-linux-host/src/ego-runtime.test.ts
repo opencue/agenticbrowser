@@ -805,7 +805,7 @@ test("guarded finish cannot close a navigated anchor from a stale direct reply",
   assert.deepEqual(fakeCdp.closedTargets, []);
 });
 
-test("final discovery replays a popup after its opener has closed", async () => {
+test("final discovery attributes out-of-order popup descendants of a closed opener", async () => {
   const { sm, fakeCdp, runtime } = setup();
   const space = sm.createAgentSpace("late-popup-replay");
   sm.use(space.id);
@@ -815,13 +815,22 @@ test("final discovery replays a popup after its opener has closed", async () => 
     const result = await send(method, ...args);
     if (method === "Target.closeTarget") {
       // Replaying the event later no longer has the live openerId.
-      fakeCdp.targets.push({
-        targetId: "late-popup",
-        title: "",
-        url: "https://example.test/work",
-        type: "page",
-        openerFrameId: targetId,
-      });
+      fakeCdp.targets.push(
+        {
+          targetId: "popup-child",
+          title: "",
+          url: "https://example.test/child",
+          type: "page",
+          openerFrameId: "late-popup",
+        },
+        {
+          targetId: "late-popup",
+          title: "",
+          url: "https://example.test/work",
+          type: "page",
+          openerFrameId: targetId,
+        },
+      );
     }
     return result;
   };
@@ -835,7 +844,7 @@ test("final discovery replays a popup after its opener has closed", async () => 
     }),
     { closed: false },
   );
-  assert.deepEqual(sm.get(space.id)?.targetIds, ["late-popup"]);
+  assert.deepEqual(sm.get(space.id)?.targetIds, ["late-popup", "popup-child"]);
   assert.ok(
     fakeCdp.calls.some(
       ({ method, params }) =>

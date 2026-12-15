@@ -489,9 +489,10 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     reason?: PrunedSpace["reason"],
   ): Promise<boolean> {
     const cdp = deps.getCdp();
+    const discovered = new Map<string, CdpPageTarget>();
     const inventoryMatches = async () => {
       const all = await cdp.listPageTargets();
-      trackPopups(all);
+      trackPopups([...all, ...discovered.values()]);
       const live = new Map(all.map((tab) => [tab.targetId, tab]));
       return [...expected].every(
         (id) =>
@@ -500,6 +501,8 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       );
     };
     const scopeMatches = () => {
+      // Reconcile together: replay can announce descendants before parents.
+      trackPopups([...discovered.values()]);
       const space = current();
       return (
         space?.targetIds.length === expected.size &&
@@ -558,8 +561,18 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       )
         return;
       const tab = msg.params?.targetInfo;
-      if (tab?.type === "page" && typeof tab.targetId === "string")
-        trackPopups([tab]);
+      if (
+        tab?.type === "page" &&
+        typeof tab.targetId === "string" &&
+        (tab.openerId || tab.openerFrameId)
+      ) {
+        const previous = discovered.get(tab.targetId);
+        discovered.set(tab.targetId, {
+          ...tab,
+          openerFrameId: tab.openerFrameId ?? previous?.openerFrameId,
+          openerId: previous?.openerId ?? tab.openerId,
+        });
+      }
     });
     let verificationSession: string | undefined;
     try {
@@ -591,6 +604,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
           if (Date.now() >= deadline) return false;
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
+        discovered.delete(targetId);
         deps.spaceManager.untrackTarget(targetId);
         expected.delete(targetId);
       }
@@ -616,6 +630,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       return true;
     } finally {
       stopWatching();
+      trackPopups([...discovered.values()]);
       if (verificationSession) {
         await cdp
           .send("Target.detachFromTarget", { sessionId: verificationSession })
