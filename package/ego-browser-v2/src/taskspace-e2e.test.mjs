@@ -145,6 +145,7 @@ test("taskspace e2e creates and selects a missing task space", async () => {
   });
   assert.deepEqual(ego.calls, [
     ["listTaskSpaces"],
+    ["listTaskSpaces"],
     ["createTaskSpace", "checkout-flow"],
     ["useTaskSpace", 1],
   ]);
