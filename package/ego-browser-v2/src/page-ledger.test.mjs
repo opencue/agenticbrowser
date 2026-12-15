@@ -751,6 +751,31 @@ test("reconciliation removes missing targets but permanently retires their label
   });
 });
 
+test("reconciliation preserves a Page added after its inventory was captured", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    const writer = new PageLedgerStore({ rootDir });
+    await store.addPage(4, "target-live");
+    const closed = await store.addPage(4, "target-closed");
+    const before = await store.read(4);
+    const newer = await writer.addPage(4, "target-late", {
+      openedBy: "unknown",
+    });
+
+    await store.reconcile(4, ["target-live"], { before, assignLabels: true });
+
+    await assert.rejects(() => store.getPage(4, closed.label), /was closed/);
+    assert.equal((await store.getPage(4, newer.label)).openedBy, "unknown");
+    await store.reconcile(4, ["target-live", "target-late"], {
+      assignLabels: true,
+    });
+    assert.equal(
+      (await store.getPage(4, newer.label)).targetId,
+      newer.targetId,
+    );
+  });
+});
+
 test("reconciliation leaves the ledger unchanged when every target is live", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });

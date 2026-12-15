@@ -1901,29 +1901,68 @@ test("the round status revokes Page handles when the browser starts a handoff", 
   });
 });
 
-test("an empty inventory cannot erase a persisted handback boundary", async () => {
+test("externally completing a space permanently revokes its previous handles", async () => {
   await withFixture(async (fixture) => {
+    resetSink();
     const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
-    const task = taskForRound(fixture, "round-a", { ledger });
-    const page = await task.newPage();
-    await ledger.beginUserControl(7);
-    const resumed = taskForRound(fixture, "round-b", {
+    let ownership = "agent";
+    const services = {
       ledger,
-      async closeTaskSpace() {
-        assert.fail("finish must not close a space with unverified tabs");
+      async taskSpaceOwnership() {
+        return ownership;
       },
-      async listTabs() {
-        return [];
-      },
+    };
+    const task = taskForRound(fixture, "round-a", services);
+    const sibling = taskForRound(fixture, "round-a", services);
+    const page = await openTestPage(task, "https://example.test/one");
+    ownership = "user";
+    assert.equal(await roundStatusLine(), '[7 "research" finished]');
+    ownership = "agent";
+    const claimed = taskForRound(fixture, "round-b", services, {
+      verifiedAt: taskSpaceLookupVersion(),
     });
-    await assert.rejects(
-      () => resumed.finish({ keep: [] }),
-      /did not expose tabs after handback/,
+    await captureTaskSpaceUserBoundary(claimed);
+    assert.equal(
+      await claimed.page(page.label).url(),
+      "https://example.test/one",
     );
-    assert.equal((await ledger.read(7)).userControlPending, true);
-    assert.equal((await ledger.getPage(7, page.label)).targetId, page.targetId);
+    await assert.rejects(() => page.url(), /already finished/);
+    await assert.rejects(() => sibling.tabs(), /already finished/);
+    await assert.rejects(() => task.waitForControl(), /already finished/);
   });
 });
+
+for (const pending of [true, false]) {
+  test(`an empty inventory does not erase protected Pages with handback pending=${pending}`, async () => {
+    await withFixture(async (fixture) => {
+      resetSink();
+      const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+      const protectedPage = await ledger.addPage(7, "protected", {
+        openedBy: "unknown",
+      });
+      if (pending) await ledger.beginUserControl(7);
+      const resumed = taskForRound(fixture, "round-b", {
+        ledger,
+        async closeTaskSpace() {
+          assert.fail("finish must not close a space with unverified tabs");
+        },
+        async listTabs() {
+          return [];
+        },
+      });
+      await assert.rejects(
+        () => resumed.finish({ keep: [] }),
+        /did not expose tabs/,
+      );
+      assert.match(await roundStatusLine(), /unknown \(status check failed/);
+      assert.equal((await ledger.read(7)).userControlPending, pending);
+      assert.equal(
+        (await ledger.getPage(7, protectedPage.label)).openedBy,
+        "unknown",
+      );
+    });
+  });
+}
 
 test("regaining control after handOff in the same round reports ready again", async () => {
   await withFixture(async (fixture) => {
@@ -7394,43 +7433,62 @@ test("TaskSpace stops an armed download waiter before handing off or finishing",
   }
 });
 
-test("handoff can retry stopping an interception whose cleanup failed", async () => {
-  await withFixture(async (fixture) => {
-    const event = Promise.withResolvers();
-    const armed = Promise.withResolvers();
-    let attempts = 0;
-    let handoffs = 0;
-    const task = taskForRound(fixture, "round-a", {
-      async handOffTaskSpace() {
-        handoffs += 1;
-      },
-      prepareDownload() {
-        return {
-          async ready() {
-            armed.resolve();
-          },
-          event: event.promise,
-          async dispose(error) {
-            if (++attempts === 1) throw new Error("temporary cleanup failure");
-            event.reject(error);
-          },
-        };
-      },
+for (const nativeTakeover of [false, true]) {
+  test(`handoff can retry an interception cleanup failure (browser-initiated=${nativeTakeover})`, async () => {
+    await withFixture(async (fixture) => {
+      resetSink();
+      const event = Promise.withResolvers();
+      const armed = Promise.withResolvers();
+      let attempts = 0;
+      let handoffs = 0;
+      let ownership = "agent";
+      const task = taskForRound(fixture, "round-a", {
+        async taskSpaceOwnership() {
+          return ownership;
+        },
+        async probeAgentControl() {
+          return ownership === "agent";
+        },
+        async handOffTaskSpace() {
+          handoffs += 1;
+        },
+        prepareDownload() {
+          return {
+            async ready() {
+              armed.resolve();
+            },
+            event: event.promise,
+            async dispose(error) {
+              if (++attempts === 1)
+                throw new Error("temporary cleanup failure");
+              event.reject(error);
+            },
+          };
+        },
+      });
+      const page = await openTestPage(task, "https://example.test/download");
+      const waiting = assert.rejects(
+        page.waitForEvent("download"),
+        /task control ended/,
+      );
+      await armed.promise;
+      if (nativeTakeover) {
+        ownership = "agentDelegatedToUser";
+        assert.match(await roundStatusLine(), /unknown \(status check failed/);
+        assert.equal(attempts, 1);
+        ownership = "agent";
+        await task.waitForControl();
+      } else {
+        await assert.rejects(task.handOff(), /temporary cleanup failure/);
+        assert.equal(handoffs, 0);
+        await task.handOff();
+      }
+      await waiting;
+      assert.equal(attempts, 2);
+      assert.equal(handoffs, nativeTakeover ? 0 : 1);
     });
-    const page = await openTestPage(task, "https://example.test/download");
-    const waiting = assert.rejects(
-      page.waitForEvent("download"),
-      /task control ended/,
-    );
-    await armed.promise;
-    await assert.rejects(task.handOff(), /temporary cleanup failure/);
-    assert.equal(handoffs, 0);
-    await task.handOff();
-    await waiting;
-    assert.equal(attempts, 2);
-    assert.equal(handoffs, 1);
   });
-});
+}
 
 test("Page reapplies download behavior after its CDP session reconnects", async () => {
   await withFixture(async (fixture) => {

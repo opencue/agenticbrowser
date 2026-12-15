@@ -122,6 +122,8 @@ type ReconcileOptions = {
    */
   assignLabels?: boolean;
   afterUserControl?: boolean;
+  /** Ledger read before obtaining the tab inventory, when available. */
+  before?: PageLedger;
   /**
    * Live tabs still showing a blank document. At a user-control boundary an
    * SDK anchor outside this set was navigated by the user and becomes an
@@ -356,8 +358,26 @@ export class PageLedgerStore {
     options: ReconcileOptions = {},
   ): Promise<PageLedger> {
     const live = new Set(liveTargetIds);
-    const current = await this.read(spaceId);
+    const current = options.before ?? (await this.read(spaceId));
     options.signal?.throwIfAborted();
+    const assertUsableInventory = (ledger: PageLedger) => {
+      if (
+        live.size === 0 &&
+        (ledger.userControlPending ||
+          ledger.retainedTargets.length > 0 ||
+          Object.keys(ledger.pages).length > 0 ||
+          Object.keys(ledger.unmanagedTargets).length > 0)
+      ) {
+        throw new Error(
+          `task space ${spaceId} did not expose tabs; retry before changing Pages`,
+        );
+      }
+    };
+    assertUsableInventory(current);
+    if (options.before && live.size === 0) {
+      assertUsableInventory(await this.read(spaceId));
+      options.signal?.throwIfAborted();
+    }
     const hasMissingPage = Object.values(current.pages).some(
       (page) => !live.has(page.targetId),
     );
@@ -387,14 +407,41 @@ export class PageLedgerStore {
     return this.#update(
       spaceId,
       (ledger) => {
+        assertUsableInventory(ledger);
+        if (
+          options.assignLabels &&
+          (ledger.userControlPending !== current.userControlPending ||
+            ledger.initialized !== current.initialized)
+        ) {
+          throw new Error(
+            `task space ${spaceId} changed control during tab reconciliation; retry`,
+          );
+        }
+        // A later writer may have registered a live tab after the inventory
+        // was taken. Absence from that inventory is evidence only for entries
+        // that already existed and still describe the same target.
         for (const [label, page] of Object.entries(ledger.pages)) {
-          if (!live.has(page.targetId)) delete ledger.pages[label];
+          const known = current.pages[label];
+          if (
+            known?.targetId === page.targetId &&
+            known.openedBy === page.openedBy &&
+            !live.has(page.targetId)
+          ) {
+            delete ledger.pages[label];
+          }
         }
         for (const targetId of Object.keys(ledger.unmanagedTargets)) {
-          if (!live.has(targetId)) delete ledger.unmanagedTargets[targetId];
+          if (
+            current.unmanagedTargets[targetId] ===
+              ledger.unmanagedTargets[targetId] &&
+            !live.has(targetId)
+          ) {
+            delete ledger.unmanagedTargets[targetId];
+          }
         }
-        ledger.retainedTargets = ledger.retainedTargets.filter((targetId) =>
-          live.has(targetId),
+        const knownRetained = new Set(current.retainedTargets);
+        ledger.retainedTargets = ledger.retainedTargets.filter(
+          (targetId) => !knownRetained.has(targetId) || live.has(targetId),
         );
         if (!options.assignLabels) return;
 
@@ -404,11 +451,16 @@ export class PageLedgerStore {
         const fromUser = atUserBoundary(ledger);
         const retained = new Set(ledger.retainedTargets);
         const used = new Set(ledger.usedLabels);
+        const previouslyManaged = new Set(
+          Object.values(current.pages).map((page) => page.targetId),
+        );
         for (const targetId of unlabeledTargets(
           ledger,
           live,
           usedAnchors(ledger),
         )) {
+          // Don't resurrect a Page another writer already removed.
+          if (previouslyManaged.has(targetId)) continue;
           const legacyOrigin = ledger.unmanagedTargets[targetId];
           const openedBy: PageOrigin = retained.has(targetId)
             ? "agent"
@@ -427,7 +479,9 @@ export class PageLedgerStore {
           };
           delete ledger.unmanagedTargets[targetId];
         }
-        ledger.retainedTargets = [];
+        ledger.retainedTargets = ledger.retainedTargets.filter(
+          (targetId) => !knownRetained.has(targetId),
+        );
         ledger.initialized = true;
         ledger.userControlPending = false;
       },

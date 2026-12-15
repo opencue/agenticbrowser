@@ -502,6 +502,7 @@ type LedgerPort = {
       afterUserControl?: boolean;
       blankTargetIds?: Iterable<string>;
       signal?: AbortSignal;
+      before?: PageLedger;
     },
   ): Promise<PageLedger>;
 };
@@ -1246,7 +1247,11 @@ class TaskSpace {
       authority = { lifetime: newTaskLifetime(), version: 0 };
       authorities.set(this.id, authority);
     } else if (verified && authority.lifetime.operations.signal.aborted) {
-      authority.lifetime = newTaskLifetime();
+      authority.lifetime = {
+        ...newTaskLifetime(),
+        // A failed cleanup stays owed even if native control was reclaimed.
+        interceptions: authority.lifetime.interceptions,
+      };
       authority.version = ++controlVersion;
     }
     this.#authority = authority;
@@ -1342,14 +1347,21 @@ class TaskSpace {
       ? await this.#services.taskSpaceOwnership(this.id)
       : this.ownership;
     deadline?.throwIfAborted();
-    if (ownership === null) return { state: "closed", pages: [] };
+    if (ownership === null || ownership === "user") {
+      if (observed === this.#authority.version && !this[finishedTaskToken]) {
+        this.#revokeLifetime(ownership === "user");
+        await this.#disposeInterceptions();
+      }
+      return ownership === null
+        ? { state: "closed", pages: [] }
+        : { state: "finished", pages: null };
+    }
     if (ownership === "agentDelegatedToUser") {
       if (observed === this.#authority.version && !this[finishedTaskToken]) {
         await this.#observeUserControl();
       }
       return { state: "user_control", pages: null };
     }
-    if (ownership === "user") return { state: "finished", pages: null };
     if (ownership !== "agent")
       throw new Error("could not verify space ownership");
   }
@@ -1532,13 +1544,13 @@ class TaskSpace {
     );
     this.#ownership = "agentDelegatedToUser";
     const boundary = this.#lifetime.userBoundary!;
-    boundary.persist ??= this.#services.ledger.beginUserControl(this.spaceId);
-    try {
-      await boundary.persist;
-    } catch (error) {
-      boundary.persist = undefined;
-      throw error;
-    }
+    boundary.persist ??= this.#services.ledger
+      .beginUserControl(this.spaceId)
+      .catch((error) => {
+        boundary.persist = undefined;
+        throw error;
+      });
+    await Promise.all([boundary.persist, this.#disposeInterceptions()]);
   }
 
   #acceptUserBoundary(): void {
@@ -1555,7 +1567,9 @@ class TaskSpace {
       return true;
     }
     await boundary.persist;
+    await this.#disposeInterceptions();
     await this.#repairTerminalLedger();
+    const before = await this.#readPageInventory();
     const tabs = await this.#services.listTabs();
     if (tabs.length === 0) {
       return false;
@@ -1567,6 +1581,7 @@ class TaskSpace {
         assignLabels: true,
         afterUserControl: true,
         blankTargetIds: blankTabIds(tabs),
+        before,
       },
     );
     const active = tabs.find((tab) => tab.active);
@@ -1850,11 +1865,7 @@ class TaskSpace {
   async #discardTerminalState(
     options: { retain?: boolean } = {},
   ): Promise<void> {
-    this.#authority.repair = options.retain ? "retain" : "discard";
-    this.#authority.version = ++controlVersion;
-    this.#lifetime.operations.abort(
-      new Error(`task space ${taskSpaceLocatorText(this)} already finished`),
-    );
+    this.#revokeLifetime(options.retain ?? false);
     try {
       await this.#repairTerminalLedger();
     } catch (error) {
@@ -1862,17 +1873,27 @@ class TaskSpace {
         "Task finished, but its Page ledger could not be updated. Claim the retained space again to retry ledger cleanup.",
         { cause: error },
       );
-    } finally {
-      this.#lifetime.control.abort();
-      clearSpacePageNotices(this.spaceId);
-      clearSpaceHostNavigationTimeouts(
-        this.#services.hostNavigationTimeouts,
-        this.spaceId,
-      );
     }
   }
 
+  #revokeLifetime(retain: boolean): void {
+    if (this[finishedTaskToken]) return;
+    this.#authority.repair = retain ? "retain" : "discard";
+    this.#authority.version = ++controlVersion;
+    const reason = new Error(
+      `task space ${taskSpaceLocatorText(this)} already finished`,
+    );
+    this.#lifetime.operations.abort(reason);
+    this.#lifetime.control.abort(reason);
+    clearSpacePageNotices(this.spaceId);
+    clearSpaceHostNavigationTimeouts(
+      this.#services.hostNavigationTimeouts,
+      this.spaceId,
+    );
+  }
+
   async #repairTerminalLedger(): Promise<void> {
+    if (this.#authority.repair) await this.#disposeInterceptions();
     if (this.#authority.repair === "retain") {
       await this.#services.ledger.retainForUser(this.spaceId);
     } else if (this.#authority.repair === "discard") {
@@ -2125,11 +2146,6 @@ class TaskSpace {
     tabs: RuntimeTab[],
     signal?: AbortSignal,
   ): Promise<PageLedger> {
-    if (!tabs.length && before?.userControlPending) {
-      throw new Error(
-        `task space ${this.id} did not expose tabs after handback; wait for control and retry`,
-      );
-    }
     const ledger = await this.#services.ledger.reconcile(
       this.id,
       tabs.map((tab) => tab.targetId),
@@ -2137,6 +2153,7 @@ class TaskSpace {
         assignLabels: this.ownership === "agent",
         blankTargetIds: blankTabIds(tabs),
         signal,
+        before,
       },
     );
     if (before) {
@@ -2258,6 +2275,8 @@ class TaskSpace {
     const ledger = await this.#services.ledger.read(this.id);
     if (ledger.userControlPending) return;
     const tabs = await this.#services.listTabs();
+    if (await this.#statusWithoutTabs()) return;
+    this[taskControlSignalToken].throwIfAborted();
     for (const tab of tabs) {
       await this.#adoptDiscoveredChildPage(ledger, tab);
     }
