@@ -4288,6 +4288,8 @@ test("Page.goto reports a navigation that commits while it is being stopped", as
         assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
         assert.equal(error.committed, true);
         assert.equal(error.stopped, true);
+        assert.equal(error.url, "https://example.test/held");
+        assert.equal(error.timings.loadMs, undefined);
         assert.match(
           error.message,
           /navigation committed at "https:\/\/example\.test\/held".*but its loading was stopped at the deadline\. Call page\.reload\(\{ timeout \}\)/,
@@ -4296,6 +4298,7 @@ test("Page.goto reports a navigation that commits while it is being stopped", as
         return true;
       },
     );
+    assert.equal(await page.url(), "https://example.test/held");
   });
 });
 
@@ -6358,6 +6361,28 @@ test("Page fill retries a contenteditable that prepended instead of replacing", 
     assert.ok(
       cdpMethods.includes("Input.dispatchMouseEvent"),
       "a prepended fill must retry after a real pointer activation",
+    );
+  });
+});
+
+test("Page fill retries a contenteditable that inserted at a middle caret", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/editor");
+    fixture.configureFill({
+      kind: "contenteditable",
+      initialText: "old text",
+      transform: (text, current, attempt) =>
+        attempt === 1 ? current.slice(0, 3) + text + current.slice(3) : text,
+    });
+
+    await page.fill("[contenteditable]", "new");
+    assert.equal(fixture.fillText(), "new");
+    assert.equal(
+      fixture.calls.filter(
+        ([kind, method]) => kind === "cdp" && method === "Input.insertText",
+      ).length,
+      2,
     );
   });
 });

@@ -969,6 +969,34 @@ test("claimTaskSpace returns a TaskSpace after claiming and selecting", async ()
   ]);
 });
 
+test("claimTaskSpace rejects a native result that explicitly leaves the user in control", async () => {
+  for (const ownership of ["user", "agentDelegatedToUser"]) {
+    await withEgo(
+      {
+        async listTaskSpaces() {
+          return {
+            taskSpaces: [{ id: 21, name: "work", ownership: "user" }],
+          };
+        },
+        async claimTaskSpace() {
+          return { id: 21, name: "work", ownership };
+        },
+        async useTaskSpace() {
+          assert.fail("a rejected claim must not select the space");
+        },
+        async listTabs() {
+          assert.fail("a rejected claim must not capture the user boundary");
+        },
+      },
+      () =>
+        assert.rejects(
+          () => claimTaskSpace(21),
+          /did not transfer Agent control/,
+        ),
+    );
+  }
+});
+
 test("claimTaskSpace claims an unnamed user space without renaming it", async () => {
   const calls = [];
   await withEgo(
@@ -1483,6 +1511,37 @@ test("legacy close verifies ownership after a claim that only returns an ID", as
       },
     );
   }
+});
+
+test("completeTaskSpace keeps its original decision while queued", async () => {
+  const holding = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return { taskSpaces: [{ id: 21, name: "work", ownership: "user" }] };
+      },
+      async claimTaskSpace() {
+        assert.fail("a keep request must not claim a user-owned space");
+      },
+      async closeTaskSpace() {
+        assert.fail("a keep request must not close a user-owned space");
+      },
+    },
+    async () => {
+      const busy = withSelection(async () => {
+        holding.resolve();
+        await release.promise;
+      });
+      await holding.promise;
+      const options = { keep: true };
+      const queued = completeTaskSpace(21, options);
+      options.keep = false;
+      release.resolve();
+      await busy;
+      assert.deepEqual(await queued, { done: false, skipped: "user-owned" });
+    },
+  );
 });
 
 test("completeTaskSpace keep true skips user-owned spaces and reports it", async () => {

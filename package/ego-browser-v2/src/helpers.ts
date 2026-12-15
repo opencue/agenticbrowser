@@ -554,6 +554,9 @@ async function claimResolvedTaskSpace(space, op = "claimTaskSpace") {
   if (taskSpaceNumericId(claimed, op) !== id) {
     throw new Error(`${op} returned a different task space`);
   }
+  if (claimed.ownership !== undefined && claimed.ownership !== "agent") {
+    throw new Error(`${op} did not transfer Agent control of task space ${id}`);
+  }
   return selectTaskSpace(ego, claimed, op);
 }
 
@@ -589,7 +592,8 @@ export async function completeTaskSpace(
   ) {
     throw new Error("completeTaskSpace requires a task space name or id");
   }
-  if (!options || typeof options.keep !== "boolean") {
+  const keep = options?.keep;
+  if (typeof keep !== "boolean") {
     throw new Error("completeTaskSpace requires { keep: boolean }");
   }
   const ego = globalThis.ego;
@@ -599,7 +603,7 @@ export async function completeTaskSpace(
   return withSelection(async () => {
     const verifiedAt = taskSpaceLookupVersion();
     const match = await findTaskSpace(nameOrId, "completeTaskSpace");
-    if (options.keep) {
+    if (keep) {
       if (match.ownership === "user") {
         return { done: false, skipped: "user-owned" as const };
       }
