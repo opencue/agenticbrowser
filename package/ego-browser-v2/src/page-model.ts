@@ -1985,12 +1985,11 @@ class TaskSpace {
       }
 
       // Old hosts can end a space when its last tab closes. Only let them do
-      // so when the ledger has no protected or unlisted tabs. Isolated spaces
+      // so when the ledger has no known, unlisted tabs. Isolated spaces
       // must always stay registered with their last existing tab.
       const allowLastClose =
         nothingLeft &&
         tabs.verifiedScope === undefined &&
-        !hasKnownProtectedTabs &&
         [...ledgerTargetIds(ledger)].every((id) => visibleTargets.has(id));
       const closePolicy = tabs.retainLastTab
         ? "keep-last"
