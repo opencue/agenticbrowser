@@ -82,12 +82,52 @@ test("request attaches the sessionId when given", async () => {
   await promise;
 });
 
+test("synchronous send and serialization errors are definite pre-dispatch failures", async () => {
+  const { connection, socket } = await openWithFake();
+  const params = {};
+  params.self = params;
+  await assert.rejects(
+    async () => connection.request("Target.createTarget", params),
+    {
+      name: "CdpDispatchError",
+    },
+  );
+  assert.equal(socket.sent.length, 0);
+  socket.send = () => {
+    throw new Error("not sent");
+  };
+  await assert.rejects(connection.request("Target.createTarget"), {
+    name: "CdpDispatchError",
+  });
+  assert.equal(connection.pending.size, 0);
+});
+
 test("request times out when no response arrives", async () => {
   const { connection } = await openWithFake();
   await assert.rejects(
     connection.request("Slow.method", {}, undefined, 20),
     /timed out: Slow\.method/,
   );
+});
+
+test("a live socket delivers the exact result of a late creation", async () => {
+  const { connection, socket } = await openWithFake();
+  const outcomes = [];
+  await assert.rejects(
+    connection.request("Target.createTarget", {}, undefined, 5, (outcome) =>
+      outcomes.push(outcome),
+    ),
+    /timed out/,
+  );
+  const { id } = socket.sent[0];
+  for (const reply of [
+    { id: id + 1, result: { targetId: "unrelated" } },
+    { id, result: { targetId: "late-target" } },
+    { id, result: { targetId: "duplicate" } },
+  ]) {
+    socket.emit("message", { data: JSON.stringify(reply) });
+  }
+  assert.deepEqual(outcomes, [{ result: { targetId: "late-target" } }]);
 });
 
 test("pending requests reject when the socket closes", async () => {

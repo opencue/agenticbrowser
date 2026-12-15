@@ -5,6 +5,19 @@ const REQUEST_TIMEOUT_MS = 15000;
 // and the runtime never share a websocket, so ids cannot actually collide.
 const FIRST_HOST_ID = 1_000_000;
 
+/** A rejection by Chromium, not an indeterminate transport failure. */
+export class CdpCommandError extends Error {}
+
+/** A request that could not be serialized or queued locally. */
+export class CdpDispatchError extends Error {
+  constructor(method: string, cause: unknown) {
+    super(`CDP request could not be sent: ${method}`, { cause });
+    this.name = "CdpDispatchError";
+  }
+}
+
+export type CdpSettlement = { result: any } | { error: CdpCommandError };
+
 type SocketLike = {
   send(payload: string): void;
   close(): void;
@@ -71,27 +84,40 @@ export class CdpConnection {
     params: any = {},
     sessionId: string | undefined = undefined,
     timeoutMs = REQUEST_TIMEOUT_MS,
+    // Keep an opt-in request correlated until the still-live socket replies.
+    onLateSettlement?: (outcome: CdpSettlement) => void,
   ) {
     const id = this.nextId++;
-    const payload = JSON.stringify({
-      id,
-      method,
-      params,
-      ...(sessionId ? { sessionId } : {}),
-    });
     return new Promise<any>((resolve, reject) => {
+      let payload: string;
+      try {
+        payload = JSON.stringify({
+          id,
+          method,
+          params,
+          ...(sessionId ? { sessionId } : {}),
+        });
+      } catch (error) {
+        reject(new CdpDispatchError(method, error));
+        return;
+      }
+      let timedOut = false;
       const timer = setTimeout(() => {
-        this.pending.delete(id);
+        timedOut = true;
+        if (!onLateSettlement) this.pending.delete(id);
         reject(new Error(`CDP request timed out: ${method}`));
       }, timeoutMs);
       this.pending.set(id, {
         resolve: (value) => {
           clearTimeout(timer);
-          resolve(value);
+          if (timedOut) onLateSettlement?.({ result: value });
+          else resolve(value);
         },
         reject: (error) => {
           clearTimeout(timer);
-          reject(error);
+          if (!timedOut) reject(error);
+          else if (error instanceof CdpCommandError)
+            onLateSettlement?.({ error });
         },
       });
       try {
@@ -99,7 +125,7 @@ export class CdpConnection {
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
-        reject(error);
+        reject(new CdpDispatchError(method, error));
       }
     });
   }
@@ -132,7 +158,9 @@ export class CdpConnection {
     const entry = this.pending.get(data.id);
     this.pending.delete(data.id);
     if (data.error) {
-      entry.reject(new Error(data.error.message || JSON.stringify(data.error)));
+      entry.reject(
+        new CdpCommandError(data.error.message || JSON.stringify(data.error)),
+      );
       return;
     }
     entry.resolve(data.result ?? {});

@@ -99,7 +99,7 @@ type PersistShape = {
   events?: SpaceEvent[];
 };
 
-const USER_SPACE_ID = 1;
+export const USER_SPACE_ID = 1;
 
 function bootstrapUserSpace(now = Date.now()): Space {
   return {
@@ -264,7 +264,9 @@ export class SpaceManager {
     };
     await mkdir(dirname(this.persistPath), { recursive: true });
 
-    const op = this.saveQueue.then(() => writePersistAtomically(this.persistPath!, payload));
+    const op = this.saveQueue.then(() =>
+      writePersistAtomically(this.persistPath!, payload),
+    );
     this.saveQueue = op.catch(() => {
       // keep the queue alive; callers keep own failure handling
     });
@@ -277,7 +279,9 @@ export class SpaceManager {
   }
 
   /** Public records without targetIds (ego listTaskSpaces shape). */
-  listPublic(): Array<Omit<Space, "targetIds"> & { recentTabTitles?: string[] }> {
+  listPublic(): Array<
+    Omit<Space, "targetIds"> & { recentTabTitles?: string[] }
+  > {
     return this.spaces.map((s) => {
       const { targetIds: _t, ...rest } = s;
       return {
@@ -479,6 +483,14 @@ export class SpaceManager {
     this.record("tab.assigned", dest.id, targetId);
   }
 
+  trackPopup(targetId: string, spaceId: number): void {
+    const space = this.findSpace(spaceId);
+    if (!space || this.spaceIdForTarget(targetId) !== null) return;
+    space.targetIds.push(targetId);
+    this.touch(space);
+    this.record("tab.assigned", spaceId, targetId);
+  }
+
   targetsForSelected(): string[] {
     const space = this.selectedSpace();
     return space ? [...space.targetIds] : [];
@@ -496,7 +508,8 @@ export class SpaceManager {
 
   private activeTargetForSpace(space: Space): string | null {
     if (!space) return null;
-    return space.activeTargetId && space.targetIds.includes(space.activeTargetId)
+    return space.activeTargetId &&
+      space.targetIds.includes(space.activeTargetId)
       ? space.activeTargetId
       : (space.targetIds.at(-1) ?? null);
   }
@@ -504,9 +517,12 @@ export class SpaceManager {
   setActiveTarget(targetId: string, spaceId?: number): void {
     const space = this.findSpace(spaceId ?? this.selectedId ?? -1);
     if (!space || !space.targetIds.includes(targetId)) {
-      throw Object.assign(new Error(`target not in selected task space: ${targetId}`), {
-        error_code: "EGO_TAB_NOT_IN_TASK_SPACE",
-      });
+      throw Object.assign(
+        new Error(`target not in selected task space: ${targetId}`),
+        {
+          error_code: "EGO_TAB_NOT_IN_TASK_SPACE",
+        },
+      );
     }
     space.activeTargetId = targetId;
     this.touch(space);

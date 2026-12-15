@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +27,123 @@ test("create assigns increasing numeric ids and agent ownership", async () => {
     assert.equal(second.id, 2);
     assert.equal(first.ownership, "agent");
     assert.equal(registry.list().length, 2);
+  });
+});
+
+test("a fresh shared registry allows a read before creating its first space", async () => {
+  await withRegistry(async (dir) => {
+    const registry = new TaskSpaceRegistry(dir, undefined, true);
+    assert.deepEqual(await registry.withFreshState(() => registry.list()), []);
+    assert.equal(
+      (await registry.withFreshState(() => registry.create("new"))).id,
+      1,
+    );
+    await rm(registry.statePath);
+    await assert.rejects(
+      () => registry.withFreshState(() => registry.create("unsafe")),
+      /registry disappeared/,
+    );
+  });
+});
+
+for (const type of ["counter", "target in two spaces", "duplicate target"]) {
+  test(`shared registry rejects invalid persisted membership: ${type}`, async () => {
+    await withRegistry(async (dir) => {
+      const registry = new TaskSpaceRegistry(dir, undefined, true);
+      const spaces = ["first", "second"].map((name, i) => ({
+        id: i + 1,
+        name,
+        targetIds: [`tab-${i}`],
+        ownership: i === 0 ? "agent" : "user",
+        activeTargetId: null,
+      }));
+      if (type === "target in two spaces") spaces[1].targetIds = ["tab-0"];
+      if (type === "duplicate target") spaces[0].targetIds.push("tab-0");
+      await writeFile(
+        registry.statePath,
+        JSON.stringify({
+          spaces,
+          currentId: 1,
+          nextId: type === "counter" ? 2 : 3,
+        }),
+      );
+      await assert.rejects(
+        () => registry.withFreshState(() => registry.list()),
+        /Unverified task space registry/,
+      );
+    });
+  });
+}
+
+test("unsettled browser creations survive a CLI restart until they are proven settled", async () => {
+  await withRegistry((dir) => {
+    const registry = new TaskSpaceRegistry(dir, "/devtools/browser/one");
+    const space = registry.create("research");
+    const settleFirst = registry.beginCreation(space.id);
+    const settleSecond = registry.beginCreation(space.id);
+    const reopened = new TaskSpaceRegistry(dir, "/devtools/browser/one");
+    assert.equal(reopened.hasPendingCreations(space.id), true);
+    assert.equal(reopened.hasPendingCreations(space.id + 1), false);
+    const restartedBrowser = new TaskSpaceRegistry(
+      dir,
+      "/devtools/browser/two",
+    );
+    assert.equal(restartedBrowser.hasPendingCreations(space.id), false);
+    settleFirst();
+    assert.equal(reopened.hasPendingCreations(space.id), true);
+    settleSecond();
+    assert.equal(reopened.hasPendingCreations(space.id), false);
+  });
+});
+
+test("a replacement CLI reconciles a recorded receipt but keeps an unknown creation pending", async () => {
+  await withRegistry(async (dir) => {
+    const registry = new TaskSpaceRegistry(dir, undefined, true);
+    const { id } = await registry.withFreshState(() =>
+      registry.create("research"),
+    );
+    const mod = new URL("../dist/src/task-spaces.js", import.meta.url).href;
+    await promisify(execFile)(process.execPath, [
+      "--input-type=module",
+      "-e",
+      `
+      import { TaskSpaceRegistry } from ${JSON.stringify(mod)};
+      const owner = new TaskSpaceRegistry(process.argv[1], undefined, true);
+      await owner.withFreshState(() => {
+        owner.beginCreation(${id}).record("settled-target");
+        owner.beginCreation(${id});
+      });
+    `,
+      dir,
+    ]);
+    const replacement = new TaskSpaceRegistry(dir, undefined, true);
+    await replacement.withFreshState(() => {
+      assert.deepEqual(replacement.get(id).targetIds, ["settled-target"]);
+      assert.equal(replacement.get(id).activeTargetId, "settled-target");
+      assert.equal(replacement.hasPendingCreations(id), true);
+    });
+    assert.deepEqual(new TaskSpaceRegistry(dir).get(id).targetIds, [
+      "settled-target",
+    ]);
+  });
+});
+
+test("a replacement CLI does not reuse an old space ID when receipts outlive spaces.json", async () => {
+  await withRegistry(async (dir) => {
+    const first = new TaskSpaceRegistry(dir, undefined, true);
+    await first.withFreshState(() => {
+      first.beginCreation(first.create("old workspace").id).record("old-tab");
+    });
+    await rm(first.statePath);
+    const replacement = new TaskSpaceRegistry(dir, undefined, true);
+    await assert.rejects(
+      () =>
+        replacement.withFreshState(() =>
+          replacement.create("unrelated workspace"),
+        ),
+      /registry disappeared/,
+    );
+    assert.equal(existsSync(first.statePath), false);
   });
 });
 
@@ -133,9 +252,7 @@ test("save leaves no orphan temp file on success", async () => {
     assert.ok(Array.isArray(parsed.spaces), "spaces array present");
     assert.equal(parsed.spaces.length, 1);
     // No leftover scratch files.
-    const allFiles = await (
-      await import("node:fs/promises")
-    ).readdir(dir);
+    const allFiles = await (await import("node:fs/promises")).readdir(dir);
     const temps = allFiles.filter((f) => f.endsWith(".tmp"));
     assert.deepEqual(temps, [], "no .tmp files remain after save");
   });

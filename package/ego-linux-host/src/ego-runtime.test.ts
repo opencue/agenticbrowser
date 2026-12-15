@@ -16,6 +16,7 @@ type FakeCdp = CdpBridge & {
 
 function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
   let nextTarget = 1;
+  let nextDiscoverySession = 1;
   const fake: FakeCdp = {
     targets: [...initial],
     rawSent: [],
@@ -31,6 +32,90 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
     },
     async send(method: string, params?: object, sessionId?: string) {
       fake.calls.push({ method, params, sessionId });
+      if (method === "Target.attachToBrowserTarget") {
+        return { sessionId: `close-check-${nextDiscoverySession++}` };
+      }
+      if (
+        method === "Target.setDiscoverTargets" &&
+        sessionId?.startsWith("close-check-")
+      ) {
+        for (const targetInfo of fake.targets) {
+          fake.deliverMessage({
+            method: "Target.targetCreated",
+            params: { targetInfo },
+            sessionId,
+          });
+        }
+      }
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: { frame: { id: sessionId?.slice("session-".length) } },
+        };
+      }
+      if (method === "Page.createIsolatedWorld")
+        return { executionContextId: 1 };
+      const expression = (params as { expression?: string })?.expression ?? "";
+      if (method === "Runtime.evaluate" && expression.startsWith("debugger;")) {
+        fake.deliverMessage({
+          sessionId,
+          method: "Debugger.scriptParsed",
+          params: {
+            executionContextId: 1,
+            scriptId: "guard-script",
+            url: expression.split("sourceURL=")[1],
+          },
+        });
+        fake.deliverMessage({
+          sessionId,
+          method: "Debugger.paused",
+          params: {
+            callFrames: [
+              {
+                location: { scriptId: "guard-script" },
+                callFrameId: "guard-frame",
+              },
+            ],
+          },
+        });
+        return {};
+      }
+      if (method === "DOM.getDocument") {
+        assert.deepEqual(params, { depth: 2, pierce: true });
+        const target = fake.targets.find(
+          (tab) => `session-${tab.targetId}` === sessionId,
+        ) as (CdpPageTarget & { closedShadow?: boolean }) | undefined;
+        const head = { nodeName: "HEAD" };
+        const body = {
+          nodeName: "BODY",
+          ...(target?.closedShadow
+            ? { shadowRoots: [{ shadowRootType: "closed" }] }
+            : {}),
+        };
+        return {
+          root: { children: [{ nodeName: "HTML", children: [head, body] }] },
+        };
+      }
+      if (
+        method === "Debugger.evaluateOnCallFrame" &&
+        sessionId?.startsWith("session-")
+      ) {
+        assert.equal(
+          (params as { callFrameId: string }).callFrameId,
+          "guard-frame",
+        );
+        const targetId = sessionId.slice("session-".length);
+        const target = fake.targets.find((tab) => tab.targetId === targetId);
+        const closed =
+          target?.url === "about:blank" &&
+          !(target.title && expression.includes("hasChildNodes"));
+        if (closed) {
+          fake.closedTargets.push(targetId);
+          fake.targets = fake.targets.filter(
+            (tab) => tab.targetId !== targetId,
+          );
+        }
+        return { result: { value: closed } };
+      }
       if (method === "Target.closeTarget") {
         const tid = (params as { targetId?: string })?.targetId;
         if (tid) fake.closedTargets.push(tid);
@@ -39,7 +124,9 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
       }
       if (method === "Target.getTargetInfo") {
         const { targetId } = params as { targetId: string };
-        const targetInfo = fake.targets.find((tab) => tab.targetId === targetId);
+        const targetInfo = fake.targets.find(
+          (tab) => tab.targetId === targetId,
+        );
         if (!targetInfo) {
           throw new Error(
             "CDP error for Target.getTargetInfo: No target with given id found",
@@ -148,8 +235,14 @@ test("snapshot detaches the CDP session after snapshotPage completes", async () 
   const detachCall = fakeCdp.calls.find(
     ({ method }) => method === "Target.detachFromTarget",
   );
-  assert.ok(detachCall, "Target.detachFromTarget must be called after snapshot");
-  assert.equal((detachCall?.params as { sessionId?: string })?.sessionId, "sess-1");
+  assert.ok(
+    detachCall,
+    "Target.detachFromTarget must be called after snapshot",
+  );
+  assert.equal(
+    (detachCall?.params as { sessionId?: string })?.sessionId,
+    "sess-1",
+  );
 });
 
 test("snapshot detaches the CDP session even when snapshotPage throws", async () => {
@@ -157,7 +250,11 @@ test("snapshot detaches the CDP session even when snapshotPage throws", async ()
   const fakeCdp = makeFakeCdp();
   // Override Accessibility.enable to throw so snapshotPage fails early
   const origSend = fakeCdp.send.bind(fakeCdp);
-  fakeCdp.send = async (method: string, params?: object, sessionId?: string) => {
+  fakeCdp.send = async (
+    method: string,
+    params?: object,
+    sessionId?: string,
+  ) => {
     if (method === "Accessibility.enable") throw new Error("AX enable failed");
     return origSend(method, params, sessionId);
   };
@@ -172,15 +269,31 @@ test("snapshot detaches the CDP session even when snapshotPage throws", async ()
   const detachCall = fakeCdp.calls.find(
     ({ method }) => method === "Target.detachFromTarget",
   );
-  assert.ok(detachCall, "Target.detachFromTarget must be called even on failure");
-  assert.equal((detachCall?.params as { sessionId?: string })?.sessionId, "sess-throw");
+  assert.ok(
+    detachCall,
+    "Target.detachFromTarget must be called even on failure",
+  );
+  assert.equal(
+    (detachCall?.params as { sessionId?: string })?.sessionId,
+    "sess-throw",
+  );
 });
 
 test("listTabs filters to selected space only", async () => {
   const { sm, fakeCdp, runtime } = setup({
     targets: [
-      { targetId: "user-tab", title: "User", url: "https://u.example", type: "page" },
-      { targetId: "agent-tab", title: "Agent", url: "https://a.example", type: "page" },
+      {
+        targetId: "user-tab",
+        title: "User",
+        url: "https://u.example",
+        type: "page",
+      },
+      {
+        targetId: "agent-tab",
+        title: "Agent",
+        url: "https://a.example",
+        type: "page",
+      },
     ],
   });
   sm.adoptOrphanTargets(["user-tab"]);
@@ -198,8 +311,18 @@ test("listTabs filters to selected space only", async () => {
 test("listTabs reports the space's tracked active target instead of array order", async () => {
   const { sm, runtime } = setup({
     targets: [
-      { targetId: "first", title: "First", url: "https://first.example", type: "page" },
-      { targetId: "second", title: "Second", url: "https://second.example", type: "page" },
+      {
+        targetId: "first",
+        title: "First",
+        url: "https://first.example",
+        type: "page",
+      },
+      {
+        targetId: "second",
+        title: "Second",
+        url: "https://second.example",
+        type: "page",
+      },
     ],
   });
   const space = sm.createAgentSpace("active-tab");
@@ -444,13 +567,30 @@ test("closeTaskSpace removes agent space and closes targets", async () => {
   const { sm, fakeCdp, runtime } = setup();
   const a = sm.createAgentSpace("close-me");
   sm.use(a.id);
-  sm.assignTarget("t-close");
+  const { targetId } = await runtime.handle("createTab");
   await runtime.handle("closeTaskSpace", {});
   assert.equal(
     sm.list().find((s) => s.id === a.id),
     undefined,
   );
-  assert.deepEqual(fakeCdp.closedTargets, ["t-close"]);
+  assert.deepEqual(fakeCdp.closedTargets, [targetId]);
+});
+
+test("agent close and dashboard close preserve the personal browser space", async () => {
+  const { sm, fakeCdp, runtime } = setup({
+    targets: [
+      { targetId: "personal", title: "", type: "page", url: "about:blank" },
+    ],
+  });
+  sm.use(1);
+  sm.assignTarget("personal");
+  await assert.rejects(
+    () => runtime.handle("closeTaskSpace"),
+    /under user control/,
+  );
+  assert.equal(await runtime.closeSpace(1), false);
+  assert.deepEqual(fakeCdp.closedTargets, []);
+  assert.deepEqual(sm.get(1)?.targetIds, ["personal"]);
 });
 
 for (const guarded of [true, false]) {
@@ -459,7 +599,11 @@ for (const guarded of [true, false]) {
     const space = sm.createAgentSpace("pending-close");
     sm.use(space.id);
     const { targetId } = await runtime.handle("createTab");
-    const guard = { spaceId: space.id, targetIds: [targetId], blankTargetIds: [] };
+    const guard = {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [],
+    };
     const close = () =>
       guarded
         ? runtime.handle("closeTaskSpaceIfUnchanged", guard)
@@ -483,27 +627,39 @@ for (const guarded of [true, false]) {
     hidden = false;
     if (guarded) {
       const empty = { ...guard, targetIds: [] };
-      assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", empty), {
-        closed: false,
-      });
+      assert.deepEqual(
+        await runtime.handle("closeTaskSpaceIfUnchanged", empty),
+        {
+          closed: false,
+        },
+      );
       fakeCdp.targets.length = 0; // Chromium finishes the original request late.
       assert.deepEqual(await runtime.handle("listTabs"), {
         tabs: [],
         verifiedScope: true,
       });
       await runtime.handle("handOffTaskSpace");
-      assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", empty), {
-        closed: false,
-      });
+      assert.deepEqual(
+        await runtime.handle("closeTaskSpaceIfUnchanged", empty),
+        {
+          closed: false,
+        },
+      );
       await runtime.handle("takeOverTaskSpace");
-      assert.deepEqual(await runtime.handle("closeTaskSpaceIfUnchanged", empty), {
-        closed: true,
-      });
+      assert.deepEqual(
+        await runtime.handle("closeTaskSpaceIfUnchanged", empty),
+        {
+          closed: true,
+        },
+      );
       assert.deepEqual(fakeCdp.closedTargets, []);
     } else {
       assert.deepEqual(await close(), { done: true });
     }
-    assert.equal(sm.list().some(({ id }) => id === space.id), false);
+    assert.equal(
+      sm.list().some(({ id }) => id === space.id),
+      false,
+    );
   });
 }
 
@@ -577,6 +733,317 @@ test("guarded finish refuses an unlisted target and never closes another space",
   );
 });
 
+test("guarded finish does not act on a later partial inventory", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("partial");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  const { listPageTargets } = fakeCdp;
+  let lists = 0;
+  fakeCdp.listPageTargets = () =>
+    ++lists === 1 ? listPageTargets() : Promise.resolve([]);
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(fakeCdp.closedTargets, []);
+  assert.deepEqual(sm.get(space.id)?.targetIds, [targetId]);
+});
+
+test("reconciliation remembers the space of an opener closed outside of finish", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("external-close");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  fakeCdp.targets.length = 0;
+  assert.deepEqual((await runtime.handle("listTabs")).tabs, []);
+  fakeCdp.targets.push({
+    targetId: "popup",
+    url: "https://example.test/work",
+    title: "",
+    type: "page",
+    openerId: targetId,
+  });
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [],
+      blankTargetIds: [],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(sm.get(space.id)?.targetIds, ["popup"]);
+});
+
+for (const outcome of ["partial", "failed"] as const) {
+  test(`close protects a popup when its final inventory is ${outcome}`, async () => {
+    const { sm, fakeCdp, runtime } = setup();
+    const space = sm.createAgentSpace("late-popup-inventory");
+    sm.use(space.id);
+    const { targetId } = await runtime.handle("createTab");
+    const finish = (targetIds: string[]) =>
+      runtime.handle("closeTaskSpaceIfUnchanged", {
+        spaceId: space.id,
+        targetIds,
+        blankTargetIds: [],
+      });
+    const { listPageTargets, send } = fakeCdp;
+    let closing = false;
+    fakeCdp.send = async (method, ...args) => {
+      const result = await send(method, ...args);
+      if (method === "Target.closeTarget") {
+        closing = true;
+        const targetInfo = {
+          targetId: "late-popup",
+          title: "",
+          url: "https://example.test/work",
+          type: "page",
+          openerId: targetId,
+        };
+        fakeCdp.targets.push(targetInfo);
+        if (outcome === "partial") {
+          fakeCdp.deliverMessage({
+            method: "Target.targetCreated",
+            params: { targetInfo },
+          });
+        }
+      }
+      return result;
+    };
+    fakeCdp.listPageTargets = async () => {
+      if (!closing) return listPageTargets();
+      if (outcome === "failed") throw new Error("inventory disconnected");
+      return [];
+    };
+    if (outcome === "failed")
+      await assert.rejects(() => finish([targetId]), /inventory disconnected/);
+    else assert.deepEqual(await finish([targetId]), { closed: false });
+    fakeCdp.listPageTargets = listPageTargets;
+    assert.deepEqual(await finish([]), { closed: false });
+    assert.deepEqual(sm.get(space.id)?.targetIds, ["late-popup"]);
+  });
+}
+
+test("guarded finish cannot close a navigated anchor from a stale direct reply", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("navigated-anchor");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  const { send } = fakeCdp;
+  let probes = 0;
+  fakeCdp.send = async (method, ...args) => {
+    const result = await send(method, ...args);
+    if (method === "Target.getTargetInfo" && ++probes === 2) {
+      const stale = { ...result.targetInfo };
+      fakeCdp.targets[0].url = "https://example.test/unsaved";
+      return { targetInfo: stale };
+    }
+    return result;
+  };
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [targetId],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(sm.get(space.id)?.targetIds, [targetId]);
+  assert.deepEqual(fakeCdp.closedTargets, []);
+});
+
+for (const content of [
+  "light DOM",
+  "closed shadow DOM",
+  "late closed shadow DOM",
+]) {
+  test(`guarded finish preserves about:blank with ${content}`, async () => {
+    const { sm, fakeCdp, runtime } = setup();
+    const space = sm.createAgentSpace("unsaved-anchor");
+    sm.use(space.id);
+    const { targetId } = await runtime.handle("createTab");
+    if (content === "light DOM") fakeCdp.targets[0].title = "unsaved draft";
+    else if (content === "closed shadow DOM") {
+      Object.assign(fakeCdp.targets[0], { closedShadow: true });
+    } else {
+      const { send } = fakeCdp;
+      fakeCdp.send = async (method, ...args) => {
+        const probe =
+          method === "Runtime.evaluate" &&
+          (args[0] as { expression?: string })?.expression?.startsWith(
+            "debugger;",
+          );
+        if (probe) {
+          // The last opener task before the renderer pauses writes its draft.
+          Object.assign(fakeCdp.targets[0], { closedShadow: true });
+        }
+        const result = await send(method, ...args);
+        if (method === "DOM.getDocument") {
+          // A separate opener can write to this blank page between CDP calls.
+          if (
+            !fakeCdp.calls.some(({ method }) => method === "Debugger.enable")
+          ) {
+            Object.assign(fakeCdp.targets[0], { closedShadow: true });
+          }
+        }
+        return result;
+      };
+    }
+    assert.deepEqual(
+      await runtime.handle("closeTaskSpaceIfUnchanged", {
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [targetId],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(sm.get(space.id)?.targetIds, [targetId]);
+    assert.deepEqual(fakeCdp.closedTargets, []);
+  });
+}
+
+test("guarded finish does not close after its renderer pause has ended", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("resumed");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  const { send } = fakeCdp;
+  fakeCdp.send = async (method, params, sessionId) => {
+    const result = await send(method, params, sessionId);
+    if (method === "DOM.getDocument") {
+      fakeCdp.deliverMessage({ method: "Debugger.resumed", sessionId });
+    }
+    return result;
+  };
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [targetId],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(fakeCdp.closedTargets, []);
+});
+
+for (const source of [
+  "replay",
+  "earlier inventory",
+  "earlier listTabs",
+] as const) {
+  test(`final discovery attributes out-of-order popup descendants from ${source}`, async () => {
+    const { sm, fakeCdp, runtime } = setup();
+    const space = sm.createAgentSpace("late-popup-replay");
+    sm.use(space.id);
+    const { targetId } = await runtime.handle("createTab");
+    const { send, listPageTargets } = fakeCdp;
+    const child = {
+      targetId: "popup-child",
+      title: "",
+      url: "https://example.test/child",
+      type: "page" as const,
+      openerFrameId: "late-popup",
+    };
+    fakeCdp.send = async (method, ...args) => {
+      const result = await send(method, ...args);
+      if (method === "Target.closeTarget") {
+        // Replaying the event later no longer has the live openerId.
+        fakeCdp.targets.push(...(source === "replay" ? [child] : []), {
+          targetId: "late-popup",
+          title: "",
+          url: "https://example.test/work",
+          type: "page",
+          openerFrameId: targetId,
+        });
+      }
+      return result;
+    };
+    let childListed = false;
+    fakeCdp.listPageTargets = async () => {
+      if (fakeCdp.closedTargets.length > 0) return [];
+      const includeChild = source !== "replay" && !childListed;
+      if (includeChild) childListed = true;
+      return [...(await listPageTargets()), ...(includeChild ? [child] : [])];
+    };
+    if (source === "earlier listTabs") await runtime.handle("listTabs");
+    assert.deepEqual(
+      await runtime.handle("closeTaskSpaceIfUnchanged", {
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(sm.get(space.id)?.targetIds, [
+      "late-popup",
+      "popup-child",
+    ]);
+    assert.deepEqual(
+      fakeCdp.calls
+        .filter(({ method }) => method === "Target.setDiscoverTargets")
+        .map(({ sessionId }) => sessionId),
+      ["close-check-1", "close-check-2"],
+    );
+    assert.deepEqual(
+      fakeCdp.calls
+        .filter(({ method }) => method === "Target.detachFromTarget")
+        .map(({ params }) => (params as { sessionId?: string })?.sessionId),
+      ["close-check-1", "close-check-2"],
+    );
+  });
+}
+
+for (const mode of ["guarded", "explicit", "prune"] as const) {
+  test(`${mode} close keeps a late popup registered across retries`, async () => {
+    const { sm, fakeCdp, runtime } = setup();
+    const space = sm.createAgentSpace("late-popup");
+    sm.use(space.id);
+    const { targetId } = await runtime.handle("createTab");
+    const { send } = fakeCdp;
+    fakeCdp.send = async (method, ...args) => {
+      const result = await send(method, ...args);
+      if (method === "Target.closeTarget") {
+        fakeCdp.targets.push({
+          targetId: "late-popup",
+          title: "",
+          url: "https://example.test/work",
+          type: "page",
+          openerId: targetId,
+        });
+      }
+      return result;
+    };
+    const guarded = (targetIds: string[]) =>
+      runtime.handle("closeTaskSpaceIfUnchanged", {
+        spaceId: space.id,
+        targetIds,
+        blankTargetIds: [],
+      });
+    if (mode === "guarded") {
+      assert.deepEqual(await guarded([targetId]), { closed: false });
+    } else if (mode === "explicit") {
+      await assert.rejects(
+        () => runtime.handle("closeTaskSpace"),
+        /could not be closed/,
+      );
+    } else {
+      sm.use(1);
+      assert.equal(
+        await runtime.closeSpace(space.id, () => true, "idle"),
+        false,
+      );
+      sm.use(space.id);
+    }
+    assert.deepEqual(await guarded([]), { closed: false });
+    assert.deepEqual(fakeCdp.closedTargets, [targetId]);
+    assert.deepEqual(sm.get(space.id)?.targetIds, ["late-popup"]);
+  });
+}
+
 test("sendCDPMessage forwards when agent controls space", async () => {
   const { sm, fakeCdp, runtime } = setup();
   const a = sm.createAgentSpace("cdp");
@@ -641,10 +1108,7 @@ test("attachCdpForwarding pushes cdp.message events", async () => {
   fakeCdp.deliverMessage({ id: 9, result: { value: 1 } });
   assert.equal(events.length, 1);
   assert.equal(events[0].event, "cdp.message");
-  assert.equal(
-    JSON.parse(events[0].params.payload).result.value,
-    1,
-  );
+  assert.equal(JSON.parse(events[0].params.payload).result.value, 1);
 });
 
 test("handle accepts ego. prefix methods", async () => {

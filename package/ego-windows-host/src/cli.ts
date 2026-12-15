@@ -88,7 +88,11 @@ export async function main(argv = process.argv.slice(2)) {
   const agentConnection = await CdpConnection.open(
     endpoint.webSocketDebuggerUrl,
   );
-  const registry = new TaskSpaceRegistry(config.stateDir);
+  const registry = new TaskSpaceRegistry(
+    config.stateDir,
+    new URL(endpoint.webSocketDebuggerUrl).pathname,
+    true,
+  );
   (globalThis as any).ego = createEgoBridge({
     hostConnection,
     agentConnection,
