@@ -349,16 +349,32 @@ test("guarded finish refuses an anchor that is no longer blank", async () => {
   await withBridge(async ({ ego, registry, targets, hostConnection }) => {
     const space = await selectFreshSpace(ego);
     const [targetId] = registry.get(space.id).targetIds;
-    targets.find((tab) => tab.targetId === targetId).url = "https://example.com/user";
-    assert.deepEqual(await ego.closeTaskSpaceIfUnchanged({
-      spaceId: space.id, targetIds: [targetId], blankTargetIds: [targetId],
-    }), { closed: false });
-    assert.equal(hostConnection.requests.some(({ method }) => method === "Target.closeTarget"), false);
+    targets.find((tab) => tab.targetId === targetId).url =
+      "https://example.com/user";
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [targetId],
+      }),
+      { closed: false },
+    );
+    assert.equal(
+      hostConnection.requests.some(
+        ({ method }) => method === "Target.closeTarget",
+      ),
+      false,
+    );
     assert.ok(registry.get(space.id));
     targets.find((tab) => tab.targetId === targetId).url = "about:blank";
-    assert.deepEqual(await ego.closeTaskSpaceIfUnchanged({
-      spaceId: space.id, targetIds: [targetId], blankTargetIds: [targetId],
-    }), { closed: true });
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [targetId],
+      }),
+      { closed: true },
+    );
     assert.equal(registry.get(space.id), undefined);
   });
 });
@@ -506,10 +522,8 @@ test("snapshot() wraps a Target.attachToTarget failure in EGO_SNAPSHOT_FAILED", 
   const dir = await mkdtemp(join(tmpdir(), "ego-host-bridge-snap-err-"));
   try {
     const hostConnection = fakeConnection(async (method) => {
-      if (method === "Target.createTarget")
-        return { targetId: "t-snap-err" };
-      if (method === "Target.attachToTarget")
-        throw new Error("CDP timeout");
+      if (method === "Target.createTarget") return { targetId: "t-snap-err" };
+      if (method === "Target.attachToTarget") throw new Error("CDP timeout");
       return {};
     });
     const agentConnection = fakeConnection();
@@ -537,12 +551,10 @@ test("snapshot() throws EGO_SNAPSHOT_FAILED when getFullAXTree returns no nodes"
   const dir = await mkdtemp(join(tmpdir(), "ego-host-bridge-snap-nodes-"));
   try {
     const hostConnection = fakeConnection(async (method) => {
-      if (method === "Target.createTarget")
-        return { targetId: "t-snap-nodes" };
+      if (method === "Target.createTarget") return { targetId: "t-snap-nodes" };
       if (method === "Target.attachToTarget")
         return { sessionId: "sess-nodes" };
-      if (method === "Accessibility.getFullAXTree")
-        return {}; // missing nodes key
+      if (method === "Accessibility.getFullAXTree") return {}; // missing nodes key
       return {};
     });
     const agentConnection = fakeConnection();

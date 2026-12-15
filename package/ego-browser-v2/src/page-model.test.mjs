@@ -2008,7 +2008,9 @@ test("matching unverified inventories cannot authorize whole-space closure", asy
         );
       },
       async browserTabIds() {
-        return new Set([...fixture.tabs.keys()].filter((id) => id !== "unseen-user"));
+        return new Set(
+          [...fixture.tabs.keys()].filter((id) => id !== "unseen-user"),
+        );
       },
     });
     await openTestPage(task, "https://example.test/agent");
@@ -7736,7 +7738,10 @@ test("finish preserves a user tab added while interception cleanup awaits", asyn
       },
     });
     const page = await openTestPage(task, "https://example.test/download");
-    const waiting = assert.rejects(page.waitForEvent("download"), /task control ended/);
+    const waiting = assert.rejects(
+      page.waitForEvent("download"),
+      /task control ended/,
+    );
     await armed.promise;
     assert.equal((await task.finish({ keep: [] })).closedSpace, false);
     await waiting;
@@ -9418,11 +9423,15 @@ test("newPage rollback preserves a reused tab omitted from the scoped inventory"
         return [];
       },
       async createTab() {
-        return { targetId: "hidden-user", created: false };
+        return "hidden-user";
       },
       ledger: {
-        async reconcile() { return { pages: {} }; },
-        async addPage() { throw new Error("ledger unavailable"); },
+        async reconcile() {
+          return { pages: {} };
+        },
+        async addPage() {
+          throw new Error("ledger unavailable");
+        },
       },
     });
     await assert.rejects(() => task.newPage(), /ledger unavailable/);
@@ -9430,19 +9439,49 @@ test("newPage rollback preserves a reused tab omitted from the scoped inventory"
   });
 });
 
+test("finish preserves a reused legacy newPage target absent from its baseline", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let created = false;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return created ? fixture.services.listTabs() : [];
+      },
+      async createTab() {
+        created = true;
+        return "hidden-user";
+      },
+    });
+    fixture.addExternalTab("hidden-user", "about:blank");
+    const page = await task.newPage();
+    assert.equal(page.openedBy, "unknown");
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    assert.equal(fixture.tabs.has("hidden-user"), true);
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
 test("closing the last Page refuses to reuse it as its own anchor", async () => {
   await withFixture(async (fixture) => {
     const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
-    const original = await taskForRound(fixture, "round-a", { ledger }).newPage();
+    const original = await taskForRound(fixture, "round-a", {
+      ledger,
+    }).newPage();
     const next = taskForRound(fixture, "round-b", {
       ledger,
       async createTab() {
         return { targetId: original.targetId, created: false };
       },
     });
-    await assert.rejects(() => next.page(original.label).close(), /distinct replacement/);
+    await assert.rejects(
+      () => next.page(original.label).close(),
+      /distinct replacement/,
+    );
     assert.equal(fixture.tabs.has(original.targetId), true);
-    assert.equal((await ledger.getPage(7, original.label)).targetId, original.targetId);
+    assert.equal(
+      (await ledger.getPage(7, original.label)).targetId,
+      original.targetId,
+    );
   });
 });
 
@@ -9915,6 +9954,44 @@ test("without target discovery the action boundary falls back to tab polling", a
 });
 
 for (const discovery of [true, false]) {
+  test(`finish preserves a same-opener user popup during a watched action (discovery=${discovery})`, async () => {
+    await withFixture(async (fixture) => {
+      fixture.setTargetDiscovery(discovery);
+      let source;
+      const url = "https://example.test/user-popup";
+      const cdp = fixture.services.cdp;
+      fixture.services.cdp = async (method, ...args) => {
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          !fixture.tabs.has("user-popup")
+        ) {
+          fixture.addExternalTab("user-popup", url, {
+            openerId: source.targetId,
+          });
+          fixture.emitBrowserEvent("Target.targetCreated", {
+            targetInfo: {
+              targetId: "user-popup",
+              type: "page",
+              openerId: source.targetId,
+              url,
+            },
+          });
+        }
+        return cdp(method, ...args);
+      };
+      const { task } = finishFixtureTask(fixture, []);
+      source = await openTestPage(task, "https://example.test/source");
+      const receipt = await source.click("#plain-button");
+      assert.equal(receipt.popups[0].targetId, "user-popup");
+      const popup = (await task.pages()).find(
+        (page) => page.targetId === "user-popup",
+      );
+      assert.equal(popup.openedBy, "unknown");
+      assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+      assert.equal(fixture.tabs.has("user-popup"), true);
+    });
+  });
+
   for (const hideBrowser of [true, false]) {
     test(`popup detection preserves an existing tab (discovery=${discovery}, browser omission=${hideBrowser})`, async () => {
       await withFixture(async (fixture) => {

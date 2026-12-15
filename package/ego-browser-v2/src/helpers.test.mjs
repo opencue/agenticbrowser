@@ -960,8 +960,12 @@ test("takeOverTaskSpace cannot select or renew a finished space", async () => {
       async listTaskSpaces() {
         return { taskSpaces: [{ id: 7, name: "finished", ownership: "user" }] };
       },
-      async useTaskSpace() { assert.fail("finished space must not be selected"); },
-      async takeOverTaskSpace() { assert.fail("finished space must be claimed"); },
+      async useTaskSpace() {
+        assert.fail("finished space must not be selected");
+      },
+      async takeOverTaskSpace() {
+        assert.fail("finished space must be claimed");
+      },
     },
     async () => {
       await assert.rejects(() => takeOverTaskSpace(7), {

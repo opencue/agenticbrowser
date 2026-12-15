@@ -2234,7 +2234,8 @@ class TaskSpace {
       const createdTab = await this.#services.createTab("about:blank");
       const targetId =
         typeof createdTab === "string" ? createdTab : createdTab.targetId;
-      const fresh = typeof createdTab !== "string" && createdTab.created === true;
+      const fresh =
+        typeof createdTab !== "string" && createdTab.created === true;
       this.#services.setPreferredTarget(targetId);
       const existingManaged = Object.entries(ledger.pages).find(
         ([, page]) => page.targetId === targetId,
@@ -2245,15 +2246,14 @@ class TaskSpace {
         );
       }
       const existedBeforeCreate = tabs.some((tab) => tab.targetId === targetId);
-      const reused = typeof createdTab !== "string" && createdTab.created === false;
       let entry: ManagedPage;
       try {
         entry = await this.#services.ledger.addPage(this.id, targetId, {
           openedBy:
-            (existedBeforeCreate || reused) &&
-            ledger.unmanagedTargets?.[targetId] !== "agent"
-              ? "unknown"
-              : "agent",
+            (!existedBeforeCreate && fresh) ||
+            ledger.unmanagedTargets?.[targetId] === "agent"
+              ? "agent"
+              : "unknown",
           initialize: ledger.initialized,
         });
       } catch (error) {
@@ -2320,10 +2320,7 @@ class TaskSpace {
     const missing = [...known].filter((targetId) => !live.has(targetId));
     const verifiedScope = tabs.verifiedScope;
     const browserIds =
-      verifiedScope !== false &&
-      live.size > 0 &&
-      boundary &&
-      !verifiedScope
+      verifiedScope !== false && live.size > 0 && boundary && !verifiedScope
         ? await this.#services.browserTabIds()
         : undefined;
     const confirmedClosed = new Set<string>();
@@ -4279,8 +4276,8 @@ class Page {
 
   /**
    * Capture a pre-action baseline, then observe discovery events or diff the
-   * scoped tab list. Without native scope verification the resulting Pages
-   * remain usable, but are not attributed to the agent for automatic cleanup.
+   * scoped tab list. Both discovery mechanisms observe the user's events too,
+   * so the resulting Pages are usable but never attributed to the agent.
    */
   async #watchPopups(
     inputAction: boolean,
@@ -4298,9 +4295,7 @@ class Page {
     }
     const before = new Set(baseline);
     for (const tab of tabs) before.add(tab.targetId);
-    const openedBy = proof === true ? "agent" : "unknown";
-    if (!discovering)
-      return this.#pollingPopupWatch(openerTargetId, before, openedBy);
+    if (!discovering) return this.#pollingPopupWatch(openerTargetId, before);
     const created = new Map<string, string>();
     const stop = this.#services.subscribeBrowserEvents((event) => {
       const info = event?.params?.targetInfo;
@@ -4325,7 +4320,7 @@ class Page {
           await this.#syncWithPage(sessionId);
         }
         if (created.size === 0) return [];
-        return this.#adoptCreatedPopups(created, openerTargetId, openedBy);
+        return this.#adoptCreatedPopups(created, openerTargetId);
       },
     };
   }
@@ -4333,7 +4328,6 @@ class Page {
   #pollingPopupWatch(
     openerTargetId: string,
     before: ReadonlySet<string>,
-    openedBy: PageOrigin,
   ): PopupWatch {
     return {
       dispose: () => {},
@@ -4349,7 +4343,7 @@ class Page {
           }
         }
         if (created.size === 0) return [];
-        return this.#adoptCreatedPopups(created, openerTargetId, openedBy);
+        return this.#adoptCreatedPopups(created, openerTargetId);
       },
     };
   }
@@ -4402,7 +4396,6 @@ class Page {
   async #adoptCreatedPopups(
     created: Map<string, string>,
     openerTargetId: string,
-    openedBy: PageOrigin,
   ): Promise<PopupReceiptEntry[]> {
     // Target discovery is browser-wide; the tab list scopes it to this space.
     let tabs = await this.#services.listTabs();
@@ -4421,7 +4414,7 @@ class Page {
         const managed = await this.#services.ledger.addPage(
           this.spaceId,
           targetId,
-          { openedBy, discovered: true },
+          { openedBy: "unknown", discovered: true },
         );
         recordDiscoveredPage(this.spaceId, managed, this.label, url);
         popups.push({ label: managed.label, targetId: managed.targetId });
@@ -4441,8 +4434,6 @@ class Page {
             continue;
           throw error;
         }
-        if (openedBy === "agent" && ledger.pages[label].openedBy !== "agent")
-          continue;
         popups.push({ label, targetId });
       }
     }

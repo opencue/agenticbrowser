@@ -351,15 +351,19 @@ export function createTaskSpacesApi(
     const expected = new Set(guard.targetIds);
     const scoped = space.browserContextId
       ? [...live.values()]
-          .filter((target) => target.browserContextId === space.browserContextId)
+          .filter(
+            (target) => target.browserContextId === space.browserContextId,
+          )
           .map((target) => target.targetId)
-      : (space.targetIds || []);
-    return expected.size > 0 &&
+      : space.targetIds || [];
+    return (
+      expected.size > 0 &&
       expected.size === scoped.length &&
       scoped.every((id) => expected.has(id) && live.has(id)) &&
-      guard.blankTargetIds.every((id) =>
-        expected.has(id) && live.get(id)?.url === "about:blank",
-      );
+      guard.blankTargetIds.every(
+        (id) => expected.has(id) && live.get(id)?.url === "about:blank",
+      )
+    );
   }
 
   async function removeSpace(state, space, guard) {
@@ -367,18 +371,26 @@ export function createTaskSpacesApi(
     const ids = guard?.targetIds ?? space.targetIds;
     const blankIds = new Set(guard?.blankTargetIds);
     const changed = new Error("Task space tabs changed");
-    const failed = await closeTargets(state, ids, async () => {
-      // Keep target ownership durable until closure succeeds. If the final
-      // write fails, reconciliation will discard closed targets, not live ones.
-      delete space.pendingFirstTab;
-      await writeState(state);
-      if (guard && !(await guardedTargetsMatch(space, guard))) throw changed;
-    }, guard ? async (id) => {
-      if (!blankIds.has(id)) return true;
-      const { targetInfo } = await cdp
-        .call("Target.getTargetInfo", { targetId: id }).catch(() => ({}));
-      return targetInfo?.url === "about:blank";
-    } : undefined).catch((error) => {
+    const failed = await closeTargets(
+      state,
+      ids,
+      async () => {
+        // Keep target ownership durable until closure succeeds. If the final
+        // write fails, reconciliation will discard closed targets, not live ones.
+        delete space.pendingFirstTab;
+        await writeState(state);
+        if (guard && !(await guardedTargetsMatch(space, guard))) throw changed;
+      },
+      guard
+        ? async (id) => {
+            if (!blankIds.has(id)) return true;
+            const { targetInfo } = await cdp
+              .call("Target.getTargetInfo", { targetId: id })
+              .catch(() => ({}));
+            return targetInfo?.url === "about:blank";
+          }
+        : undefined,
+    ).catch((error) => {
       if (error === changed) return null;
       throw error;
     });
@@ -408,7 +420,12 @@ export function createTaskSpacesApi(
         return false;
       }
     }
-    if (space.browserContextId) await disposeContext(space.browserContextId);
+    // CDP cannot dispose a context conditional on its target set. A protected
+    // finish closes only the verified targets; Chrome reclaims the now-unused
+    // context at shutdown. Explicit legacy whole-space closure still disposes.
+    if (!guard && space.browserContextId) {
+      await disposeContext(space.browserContextId);
+    }
     state.spaces = state.spaces.filter((candidate) => candidate !== space);
     if (state.selectedId === space.id) state.selectedId = null;
     await writeState(state);
@@ -1547,8 +1564,15 @@ export function createTaskSpacesApi(
 
     async closeTaskSpaceIfUnchanged(guard) {
       return withStateLock(async (state) => {
-        const space = await requireSpace(state, guard.spaceId, "closeTaskSpaceIfUnchanged");
-        if (space.ownership !== "agent" || effectiveSelectedId(state) !== space.id) {
+        const space = await requireSpace(
+          state,
+          guard.spaceId,
+          "closeTaskSpaceIfUnchanged",
+        );
+        if (
+          space.ownership !== "agent" ||
+          effectiveSelectedId(state) !== space.id
+        ) {
           return { closed: false };
         }
         return { closed: await removeSpace(state, space, guard) };

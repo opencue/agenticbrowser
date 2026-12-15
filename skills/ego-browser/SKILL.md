@@ -411,7 +411,8 @@ await popupPage.waitForLoadState();
 High-level actions also report immediately observed popups in `receipt.popups`
 as `{ label, targetId }`. Resolve the Page with
 `task.page(receipt.popups[0].label)` and continue there; wait for its URL when
-the destination matters.
+the destination matters. The browser does not identify who triggered a popup,
+so `finish()` preserves it unless you explicitly close its Page first.
 
 Page sessions hide page console messages from CDP so sites cannot detect the
 automation. To read `Runtime.consoleAPICalled` while debugging, first call

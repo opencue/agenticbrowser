@@ -303,10 +303,13 @@ export function createEgoBridge(options: BridgeOptions) {
         !before.targetIds.every((id) => expected.has(id)) ||
         inventory.verifiedScope !== true ||
         inventory.tabs.length !== expected.size ||
-        !inventory.tabs.every(({ targetId, url }: { targetId: string; url: string }) =>
-          expected.has(targetId) && (!blanks.has(targetId) || url === "about:blank"),
+        !inventory.tabs.every(
+          ({ targetId, url }: { targetId: string; url: string }) =>
+            expected.has(targetId) &&
+            (!blanks.has(targetId) || url === "about:blank"),
         )
-      ) return { closed: false };
+      )
+        return { closed: false };
 
       for (const targetId of expected) {
         if (blanks.has(targetId)) {
