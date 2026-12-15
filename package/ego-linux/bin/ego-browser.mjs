@@ -613,16 +613,12 @@ async function openPages(urls) {
     for (const url of urls) {
       ({ targetId } = await shim.cdp.call("Target.createTarget", { url }));
     }
-    const { tabs } = await shim.ego.listTabs();
-    // A browser with no page target shows no window; give it one.
-    targetId ??= tabs.find((tab) => tab.active)?.targetId ?? tabs[0]?.targetId;
     if (!targetId) {
-      ({ targetId } = await shim.cdp.call("Target.createTarget", {
-        url: "about:blank",
-      }));
-      // Retired after the first real agent tab. In visible-on-demand mode the
-      // space layer re-creates one before the window's last tab closes.
-      await shim.rememberWindowAnchor(targetId);
+      const { tabs } = await shim.ego.listTabs();
+      targetId =
+        tabs.find((tab) => tab.active)?.targetId ??
+        tabs[0]?.targetId ??
+        (await shim.ensureWindowTarget());
     }
 
     // The window usually already exists — it is just behind everything else.
