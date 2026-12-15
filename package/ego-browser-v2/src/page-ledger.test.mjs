@@ -898,12 +898,15 @@ test("an anchor the user navigated becomes an unknown-origin Page at the control
     const ownRound = await store.reconcile(
       10,
       ["target-anchor", "target-blank-anchor"],
-      { assignLabels: true, blankTargetIds: [] },
+      {
+        assignLabels: true,
+        blankTargetIds: ["target-anchor", "target-blank-anchor"],
+      },
     );
     assert.deepEqual(
       ownRound.pages,
       {},
-      "outside a boundary anchors stay anchors",
+      "anchors confirmed blank stay anchors",
     );
 
     await store.beginUserControl(10);

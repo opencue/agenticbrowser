@@ -506,6 +506,7 @@ type LedgerPort = {
       afterUserControl?: boolean;
       completeInventory?: boolean;
       browserLiveTargetIds?: ReadonlySet<string>;
+      confirmedClosedTargetIds?: ReadonlySet<string>;
       blankTargetIds?: Iterable<string>;
       signal?: AbortSignal;
       before?: PageLedger;
@@ -530,6 +531,7 @@ type PageModelServices = {
   createTab(url: string): Promise<string>;
   listTabs(): Promise<RuntimeTabInventory>;
   browserTabIds(): Promise<ReadonlySet<string> | undefined>;
+  browserTargetClosed(targetId: string): Promise<boolean>;
   probeAgentControl(): Promise<boolean>;
   /**
    * Native ownership of a space for the round-end status: `null` when the
@@ -1057,6 +1059,17 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     } catch {
       // A detached or unsupported browser connection cannot prove closure.
       return undefined;
+    }
+  },
+  async browserTargetClosed(targetId) {
+    try {
+      await browserCdp("Target.getTargetInfo", { targetId }, undefined, 750);
+      return false;
+    } catch (error) {
+      return (
+        error instanceof Error &&
+        error.message === "No target with given id found"
+      );
     }
   },
   async probeAgentControl() {
@@ -1921,6 +1934,11 @@ class TaskSpace {
     );
     for (const targetId of targetIds) {
       if (!live.has(targetId)) continue;
+      const current = await this.#services.listTabs();
+      if (!blankTabIds(current).includes(targetId)) {
+        leftOpen.push(targetId);
+        continue;
+      }
       if (live.size <= 1) {
         leftOpen.push(targetId);
         continue;
@@ -2256,32 +2274,43 @@ class TaskSpace {
     const live = new Set(tabs.map((tab) => tab.targetId));
     const boundary =
       afterUserControl || !before?.initialized || before.userControlPending;
-    const missing =
-      before &&
-      (Object.values(before.pages).some((page) => !live.has(page.targetId)) ||
-        Object.keys(before.unmanagedTargets).some(
-          (targetId) => !live.has(targetId),
-        ) ||
-        before.retainedTargets?.some((targetId) => !live.has(targetId)));
+    const known = before
+      ? new Set([
+          ...Object.values(before.pages).map((page) => page.targetId),
+          ...Object.keys(before.unmanagedTargets),
+          ...(before.retainedTargets ?? []),
+        ])
+      : new Set<string>();
+    const missing = [...known].filter((targetId) => !live.has(targetId));
     const verifiedScope = tabs.verifiedScope;
     const browserIds =
       verifiedScope !== false &&
       live.size > 0 &&
-      (((boundary || verifyWholeSpace) && !verifiedScope) || missing)
+      (boundary || verifyWholeSpace) &&
+      !verifiedScope
         ? await this.#services.browserTabIds()
         : undefined;
+    const confirmedClosed = new Set<string>();
+    if (verifiedScope !== false && live.size > 0) {
+      await Promise.all(
+        missing.map(async (targetId) => {
+          if (await this.#services.browserTargetClosed(targetId)) {
+            confirmedClosed.add(targetId);
+          }
+        }),
+      );
+    }
     signal?.throwIfAborted();
-    const verified =
-      browserIds && [...live].every((id) => browserIds.has(id))
-        ? browserIds
-        : undefined;
     const completeInventory =
-      verifiedScope ?? (verified !== undefined && verified.size === live.size);
+      missing.length === confirmedClosed.size &&
+      (verifiedScope ??
+        (browserIds?.size === live.size &&
+          [...live].every((id) => browserIds.has(id))));
     const ledger = await this.#services.ledger.reconcile(this.id, live, {
       assignLabels: afterUserControl || this.ownership === "agent",
       afterUserControl,
       completeInventory,
-      browserLiveTargetIds: verified,
+      confirmedClosedTargetIds: confirmedClosed,
       blankTargetIds: blankTabIds(tabs),
       signal,
       before,
@@ -3689,11 +3718,10 @@ class Page {
         const tabs = await this.#services.listTabs();
         const live = tabs.some((tab) => tab.targetId === page.targetId);
         if (!live) {
-          const browserIds =
-            tabs.verifiedScope === false
-              ? undefined
-              : await this.#services.browserTabIds();
-          if (browserIds?.has(page.targetId) !== false) {
+          if (
+            tabs.verifiedScope === false ||
+            !(await this.#services.browserTargetClosed(page.targetId))
+          ) {
             throw new Error(
               `page ${this.label} was not visible; retry before closing`,
             );
@@ -4131,8 +4159,9 @@ class Page {
                 cancel: true,
               })
             : undefined;
-        const popupWatch = await this.#watchPopups(inputAction, page.targetId);
+        let popupWatch: PopupWatch | undefined;
         try {
+          popupWatch = await this.#watchPopups(inputAction, page.targetId);
           await fileChooserGuard?.ready;
           const fileInputProbe = fileChooserGuard
             ? await this.#installFileInputProbe(sessionId)
@@ -4191,8 +4220,11 @@ class Page {
             receipt: popups.length > 0 ? { popups } : {},
           };
         } finally {
-          popupWatch.dispose();
-          await fileChooserGuard?.dispose();
+          try {
+            popupWatch?.dispose();
+          } finally {
+            await fileChooserGuard?.dispose();
+          }
         }
       },
       // Navigation only waits on the page: other Pages of the space may load
@@ -4202,10 +4234,9 @@ class Page {
   }
 
   /**
-   * Start observing popups for one action. With target discovery the watch
-   * records Target.targetCreated events and costs nothing when no popup
-   * opens; without it the watch falls back to diffing the tab list. Only
-   * positively attributed popups belong to this Page's receipt.
+   * Capture a pre-action baseline, then observe discovery events or diff the
+   * scoped tab list. Without native scope verification the resulting Pages
+   * remain usable, but are not attributed to the agent for automatic cleanup.
    */
   async #watchPopups(
     inputAction: boolean,
@@ -4223,7 +4254,9 @@ class Page {
     }
     const before = new Set(baseline);
     for (const tab of tabs) before.add(tab.targetId);
-    if (!discovering) return this.#pollingPopupWatch(openerTargetId, before);
+    const openedBy = proof === true ? "agent" : "unknown";
+    if (!discovering)
+      return this.#pollingPopupWatch(openerTargetId, before, openedBy);
     const created = new Map<string, string>();
     const stop = this.#services.subscribeBrowserEvents((event) => {
       const info = event?.params?.targetInfo;
@@ -4248,7 +4281,7 @@ class Page {
           await this.#syncWithPage(sessionId);
         }
         if (created.size === 0) return [];
-        return this.#adoptCreatedPopups(created, openerTargetId);
+        return this.#adoptCreatedPopups(created, openerTargetId, openedBy);
       },
     };
   }
@@ -4256,6 +4289,7 @@ class Page {
   #pollingPopupWatch(
     openerTargetId: string,
     before: ReadonlySet<string>,
+    openedBy: PageOrigin,
   ): PopupWatch {
     return {
       dispose: () => {},
@@ -4271,7 +4305,7 @@ class Page {
           }
         }
         if (created.size === 0) return [];
-        return this.#adoptCreatedPopups(created, openerTargetId);
+        return this.#adoptCreatedPopups(created, openerTargetId, openedBy);
       },
     };
   }
@@ -4324,6 +4358,7 @@ class Page {
   async #adoptCreatedPopups(
     created: Map<string, string>,
     openerTargetId: string,
+    openedBy: PageOrigin,
   ): Promise<PopupReceiptEntry[]> {
     // Target discovery is browser-wide; the tab list scopes it to this space.
     let tabs = await this.#services.listTabs();
@@ -4342,7 +4377,7 @@ class Page {
         const managed = await this.#services.ledger.addPage(
           this.spaceId,
           targetId,
-          { openedBy: "agent", discovered: true },
+          { openedBy, discovered: true },
         );
         recordDiscoveredPage(this.spaceId, managed, this.label, url);
         popups.push({ label: managed.label, targetId: managed.targetId });
@@ -4362,7 +4397,8 @@ class Page {
             continue;
           throw error;
         }
-        if (ledger.pages[label].openedBy !== "agent") continue;
+        if (openedBy === "agent" && ledger.pages[label].openedBy !== "agent")
+          continue;
         popups.push({ label, targetId });
       }
     }

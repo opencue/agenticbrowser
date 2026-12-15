@@ -130,12 +130,13 @@ type ReconcileOptions = {
   completeInventory?: boolean;
   /** Independent browser-level target list, used to confirm tab closure. */
   browserLiveTargetIds?: ReadonlySet<string>;
+  /** Tracked targets individually confirmed closed after a list omitted them. */
+  confirmedClosedTargetIds?: ReadonlySet<string>;
   /** Ledger read before obtaining the tab inventory, when available. */
   before?: PageLedger;
   /**
-   * Live tabs still showing a blank document. At a user-control boundary an
-   * SDK anchor outside this set was navigated by the user and becomes an
-   * unknown-origin Page; without the set, anchors stay anchors.
+   * Live tabs still showing a blank document. An SDK anchor outside this set
+   * is treated as an unknown-origin Page; without the set, anchors stay anchors.
    */
   blankTargetIds?: Iterable<string>;
   /**
@@ -405,11 +406,12 @@ export class PageLedgerStore {
       ledger.userControlPending;
     const confirmedMissing = (targetId: string, origin: PageOrigin) =>
       !live.has(targetId) &&
-      (options.browserLiveTargetIds
-        ? !options.browserLiveTargetIds.has(targetId)
-        : origin === "agent" &&
-          options.completeInventory !== false &&
-          !atUserBoundary(current));
+      (options.confirmedClosedTargetIds?.has(targetId) ??
+        (options.browserLiveTargetIds
+          ? !options.browserLiveTargetIds.has(targetId)
+          : origin === "agent" &&
+            options.completeInventory !== false &&
+            !atUserBoundary(current)));
     const hasMissingPage = Object.values(current.pages).some((page) =>
       confirmedMissing(page.targetId, page.openedBy),
     );
@@ -420,14 +422,13 @@ export class PageLedgerStore {
       current.retainedTargets.filter(
         (id) =>
           !live.has(id) &&
-          (options.browserLiveTargetIds
-            ? !options.browserLiveTargetIds.has(id)
-            : options.completeInventory === true),
+          (options.confirmedClosedTargetIds?.has(id) ??
+            (options.browserLiveTargetIds
+              ? !options.browserLiveTargetIds.has(id)
+              : options.completeInventory === true)),
       ),
     );
-    const usedAnchors = (ledger: PageLedger) =>
-      blank && atUserBoundary(ledger) ? blank : undefined;
-    const unlabeled = unlabeledTargets(current, live, usedAnchors(current));
+    const unlabeled = unlabeledTargets(current, live, blank);
     const needsLabels =
       options.assignLabels === true &&
       (unlabeled.length > 0 ||
@@ -491,11 +492,7 @@ export class PageLedgerStore {
         const previouslyManaged = new Set(
           Object.values(current.pages).map((page) => page.targetId),
         );
-        for (const targetId of unlabeledTargets(
-          ledger,
-          live,
-          usedAnchors(ledger),
-        )) {
+        for (const targetId of unlabeledTargets(ledger, live, blank)) {
           // Don't resurrect a Page another writer already removed.
           if (previouslyManaged.has(targetId)) continue;
           // A tab's appearance in a list—even after agent control began—is
@@ -860,8 +857,7 @@ function ledgerBrowserInstanceId(value: unknown): string | undefined {
 /**
  * Live tabs that are neither Pages nor SDK anchors. An agent-origin
  * unmanaged tab is an anchor unless an earlier runtime retained it for the
- * user, or (when `blankTargets` is given at a user-control boundary) the
- * user navigated it away from its blank document.
+ * user or a current URL no longer proves it is blank.
  */
 function unlabeledTargets(
   ledger: PageLedger,
