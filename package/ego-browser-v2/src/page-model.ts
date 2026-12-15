@@ -1986,16 +1986,17 @@ class TaskSpace {
           !agentUnmanagedSet.has(tab.targetId),
       ).length;
       const hasKnownProtectedTabs =
-        ledger.userControlPending ||
         Object.values(ledger.pages).some((page) => page.openedBy !== "agent") ||
         preservedUnmanagedCount > 0 ||
         Object.values(ledger.unmanagedTargets).includes("unknown");
+      const mayHaveProtectedTabs =
+        ledger.userControlPending || hasKnownProtectedTabs;
       const nothingLeft =
         keepsNothing || Object.keys(ledger.pages).length === 0;
       if (
         nothingLeft &&
         completeInventory &&
-        !hasKnownProtectedTabs &&
+        !mayHaveProtectedTabs &&
         !tabs.retainLastTab &&
         tabs.verifiedScope === true &&
         (await this.#services.closeTaskSpaceIfUnchanged({
@@ -2013,7 +2014,7 @@ class TaskSpace {
       const allowLastClose =
         nothingLeft &&
         completeInventory &&
-        !hasKnownProtectedTabs &&
+        !mayHaveProtectedTabs &&
         tabs.verifiedScope === undefined &&
         [...ledgerTargetIds(ledger)].every((id) => visibleTargets.has(id));
       // When an old host cannot account for all tabs, retain the last result
@@ -2023,11 +2024,12 @@ class TaskSpace {
         tabs.verifiedScope === undefined &&
         !completeInventory &&
         !hasKnownProtectedTabs;
-      const closePolicy = tabs.retainLastTab || retainLegacyResult
-        ? "keep-last"
-        : allowLastClose
-          ? "allow-last"
-          : "replace-last";
+      const closePolicy =
+        tabs.retainLastTab || retainLegacyResult
+          ? "keep-last"
+          : allowLastClose
+            ? "allow-last"
+            : "replace-last";
       if (closePolicy === "keep-last") {
         // Make an existing result the last candidate rather than retaining
         // an old blank anchor or a more recently opened blank Page.
@@ -2058,9 +2060,11 @@ class TaskSpace {
       if (
         closePolicy === "allow-last" &&
         (await this.#services.taskSpaceOwnership?.(this.spaceId)) === null &&
-        (await Promise.all(
-          tabs.map((tab) => this.#services.browserTargetClosed(tab.targetId)),
-        )).every(Boolean)
+        (
+          await Promise.all(
+            tabs.map((tab) => this.#services.browserTargetClosed(tab.targetId)),
+          )
+        ).every(Boolean)
       ) {
         return this.#closedReceipt(
           closedManagedLabels,
@@ -2140,7 +2144,12 @@ class TaskSpace {
       if (
         !current.some((tab) => tab.targetId !== targetId) &&
         (!allowLastClose ||
-          !(await mayCloseLegacyLastTab(this.#services, this.id, current, targetId)))
+          !(await mayCloseLegacyLastTab(
+            this.#services,
+            this.id,
+            current,
+            targetId,
+          )))
       ) {
         leftOpen.push(targetId);
         continue;
@@ -3953,13 +3962,18 @@ class Page {
           this.#services.pageRefs.clear(page.targetId);
           throw new Error(`page ${this.label} was closed`);
         }
-        const lastVisibleTab = !tabs.some((tab) => tab.targetId !== page.targetId);
+        const lastVisibleTab = !tabs.some(
+          (tab) => tab.targetId !== page.targetId,
+        );
         if (
           lastVisibleTab &&
           (policy === "keep-last" ||
             (policy === "allow-last" &&
               !(await mayCloseLegacyLastTab(
-                this.#services, this.spaceId, tabs, page.targetId,
+                this.#services,
+                this.spaceId,
+                tabs,
+                page.targetId,
               ))))
         ) {
           return false;

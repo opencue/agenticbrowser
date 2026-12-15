@@ -283,7 +283,10 @@ test("new handles use the restored state directory after an isolated round", asy
         await (await useTaskSpace(87)).tabs();
 
         const read = (rootDir) =>
-          new PageLedgerStore({ rootDir, browserInstanceId: runtimeInstanceId }).read(87);
+          new PageLedgerStore({
+            rootDir,
+            browserInstanceId: runtimeInstanceId,
+          }).read(87);
         assert.equal((await read(isolated)).pages.p1.targetId, "isolated-tab");
         assert.equal((await read(stateDir)).pages.p1.targetId, "regular-tab");
       },
@@ -1678,7 +1681,11 @@ test("implicit control mutations require a known selection", async () => {
 });
 
 test("a second takeover without a locally observed handoff captures the new user tab", async () => {
-  const space = { id: 86, name: "takeover-twice", ownership: "agentDelegatedToUser" };
+  const space = {
+    id: 86,
+    name: "takeover-twice",
+    ownership: "agentDelegatedToUser",
+  };
   let tabs = [{ targetId: "first-user-tab", active: true }];
   await withEgo(
     {

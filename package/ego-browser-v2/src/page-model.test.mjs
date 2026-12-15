@@ -2749,7 +2749,9 @@ test("an explicitly unverified tab listing cannot assign labels or report ready"
     assert.deepEqual(await store.read(7), before);
     assert.equal(fixture.tabs.size, 2);
     verified = true;
-    assert.ok((await task.pages()).some((page) => page.targetId === "unverified"));
+    assert.ok(
+      (await task.pages()).some((page) => page.targetId === "unverified"),
+    );
   });
 });
 
@@ -9753,7 +9755,10 @@ test("legacy finish retains its last tab when the final browser inventory change
       async browserTabIds() {
         const ids = await fixture.services.browserTabIds();
         if (recheck && ++checks === 2) {
-          fixture.addExternalTab("recently-opened", "https://example.test/user");
+          fixture.addExternalTab(
+            "recently-opened",
+            "https://example.test/user",
+          );
           ids.add("recently-opened");
         }
         return ids;
@@ -10302,7 +10307,10 @@ test("a popup with a matching creation event survives an unavailable baseline", 
     verified = false;
     const receipt = await page.click("#open-popup");
     assert.equal(receipt.popups.length, 1);
-    assert.equal(await task.page(receipt.popups[0].label).url(), "https://example.test/recovered");
+    assert.equal(
+      await task.page(receipt.popups[0].label).url(),
+      "https://example.test/recovered",
+    );
   });
 });
 
