@@ -79,7 +79,7 @@ class FakeEgo {
 
   async listTabs() {
     this.calls.push(["listTabs"]);
-    return { tabs: [] };
+    return { tabs: [{ targetId: `tab-${this.selectedId}`, active: true }] };
   }
 }
 

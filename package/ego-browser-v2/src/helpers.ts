@@ -492,7 +492,10 @@ export async function claimTaskSpace(nameOrId) {
       // The native claim response omits who created the space; the listing has it.
       createdBy: space.createdBy,
       ...claimed,
-      ownership: "agent",
+      ownership:
+        space.ownership === "user" || space.ownership === "agentDelegatedToUser"
+          ? "agentDelegatedToUser"
+          : "agent",
     },
     {},
     "verified",
@@ -637,17 +640,23 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
   await invokeEgo("takeOverTaskSpace", () => ego.takeOverTaskSpace());
   if (descriptor) {
     const task = createTaskSpaceHandle(
-      { ...descriptor, ownership: "agent" },
+      {
+        ...descriptor,
+        ownership:
+          descriptor.ownership === "agentDelegatedToUser"
+            ? "agentDelegatedToUser"
+            : "agent",
+      },
       {},
       "verified",
     );
     // Repeatedly ensuring control over an already agent-controlled space is a
     // no-op, not a user interaction boundary. Only delegated spaces can have
     // gained tabs through user activity since the Agent last controlled them.
+    await captureTaskSpaceUserBoundary(task, {
+      pendingOnly: descriptor.ownership !== "agentDelegatedToUser",
+    });
     touchTaskSpaceForRound(task);
-    if (descriptor.ownership === "agentDelegatedToUser") {
-      await captureTaskSpaceUserBoundary(task);
-    }
     await initializeTaskSpaceHandle(task);
     return task;
   }

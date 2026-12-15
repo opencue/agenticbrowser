@@ -452,7 +452,15 @@ export const HIT_TARGET_HELPERS = `
   function interceptingElementAtPoint(target, point) {
     const hitElement = hitElementAtPoint(target, point);
     if (!hitElement) return document.documentElement;
-    if (isSameOrDescendant(hitElement, target)) return null;
+    if (isSameOrDescendant(hitElement, target)) {
+      const isLabel = String(target.tagName || "").toUpperCase() === "LABEL";
+      if (isLabel &&
+          !(target.control && isSameOrDescendant(hitElement, target.control)) &&
+          associatedLabelFor(hitElement, target) !== target) {
+        return hitElement;
+      }
+      return null;
+    }
 
     if (isSameOrDescendant(target, hitElement) && isInteractiveElement(hitElement)) {
       return null;

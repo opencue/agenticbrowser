@@ -563,6 +563,9 @@ test("hit test allows clicks between a label and its associated control", () => 
   const linkSpan = makeNode({ tagName: "SPAN", parentElement: termsLink });
   assert.equal(runHitTest(checkbox, termsLink), termsLink);
   assert.equal(runHitTest(checkbox, linkSpan), linkSpan);
+  assert.equal(runHitTest(termsLabel, termsLink), termsLink);
+  assert.equal(runHitTest(termsLabel, linkSpan), linkSpan);
+  assert.equal(runHitTest(label, span), null);
 
   // Case 4: unrelated label or overlay still intercepts
   const otherRadio = makeNode({ tagName: "INPUT" });

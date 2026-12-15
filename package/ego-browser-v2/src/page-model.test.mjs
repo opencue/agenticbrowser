@@ -1296,8 +1296,12 @@ test("TaskSpace.waitForControl polls in milliseconds without taking control", as
         probes += 1;
         return probes >= 3;
       },
+      supportsBackgroundPageDiscovery: () => false,
     });
 
+    await openTestPage(task, "https://example.test/one");
+    elapsedMs = 0;
+    fixture.calls.length = 0;
     await task.waitForControl({ interval: 25, timeout: 100 });
 
     assert.equal(probes, 3);
@@ -1584,10 +1588,11 @@ test("TaskSpace uses spaceId and finishes while keeping every managed Page", asy
 
     assert.equal(task.spaceId, 7);
     assert.equal(task.id, 7, "id remains a compatibility alias");
+    const page = await task.newPage();
     await task.handOff();
 
     const finishTask = taskForRound(fixture, "round-b", services);
-    const page = await finishTask.newPage();
+    await captureTaskSpaceUserBoundary(finishTask);
     const receipt = await finishTask.finish({ keep: "all" });
     assert.deepEqual(receipt, {
       spaceId: 7,
@@ -1879,26 +1884,23 @@ test("the round status does not read a space handed off to the user", async () =
 
 test("regaining control after handOff in the same round reports ready again", async () => {
   await withFixture(async (fixture) => {
-    for (const regain of [
-      (task) => touchTaskSpaceForRound(task),
-      (task) => captureTaskSpaceUserBoundary(task),
-    ]) {
-      resetSink();
-      const task = taskForRound(fixture, "round-a", {
-        async handOffTaskSpace() {},
-      });
-      const page = await openTestPage(task, "https://example.test/one");
-      await task.handOff();
+    resetSink();
+    const task = taskForRound(fixture, "round-a", {
+      async handOffTaskSpace() {},
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    await task.handOff();
 
-      const resumed = taskForRound(fixture, "round-a");
-      await regain(resumed);
-      // A Page operation alone, with no task.pages() call in between.
-      await resumed.page(page.label).url();
+    const resumed = taskForRound(fixture, "round-a");
+    touchTaskSpaceForRound(resumed);
+    await assert.rejects(() => resumed.page(page.label).url(), /user control/);
+    await captureTaskSpaceUserBoundary(resumed);
+    // A Page operation alone, with no task.pages() call in between.
+    await resumed.page(page.label).url();
 
-      assert.match(await roundStatusLine(), /^\[7 "research" ready: /);
-      await assert.rejects(() => page.url(), /handed off/);
-      await resumed.page(page.label).close();
-    }
+    assert.match(await roundStatusLine(), /^\[7 "research" ready: /);
+    await assert.rejects(() => page.url(), /handed off/);
+    await resumed.page(page.label).close();
   });
 });
 
@@ -1980,6 +1982,44 @@ test("a delegated handle waits for a usable inventory before resuming control", 
     assert.equal(delegated.userPage().targetId, "user-popup");
     assert.equal(delegated.userPage().openedBy, "unknown");
     await assert.rejects(() => stale.url(), /under user control/);
+  });
+});
+
+test("observing user control revokes old Pages and captures the handback only once", async () => {
+  await withFixture(async (fixture) => {
+    let ownsControl = false;
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const services = {
+      ledger,
+      supportsBackgroundPageDiscovery: () => false,
+      async probeAgentControl() {
+        return ownsControl;
+      },
+      async sleep() {
+        if (ownsControl) return;
+        fixture.addExternalTab("user-tab", "https://example.test/user-tab", {
+          active: true,
+        });
+        ownsControl = true;
+      },
+    };
+    const task = taskForRound(fixture, "round-a", services);
+    const sibling = taskForRound(fixture, "round-a", services);
+    const page = await task.newPage();
+    const stale = sibling.page(page.label);
+    await task.waitForControl({ timeout: 1_000 });
+    await assert.rejects(() => stale.url(), /under user control/);
+    assert.equal(task.userPage().targetId, "user-tab");
+    assert.equal(task.userPage().openedBy, "unknown");
+
+    fixture.addExternalTab("later-tab", "https://example.test/later");
+    await sibling.waitForControl();
+    assert.equal(sibling.userPage().targetId, "user-tab");
+    const inventory = await task.tabs();
+    assert.equal(
+      inventory.find((item) => item.targetId === "later-tab").openedBy,
+      "agent",
+    );
   });
 });
 
@@ -2934,7 +2974,7 @@ test("finish cancels background popup discovery before the user takes over", asy
   });
 });
 
-test("Page reports user ownership for an unknown label in a space the user owns", async () => {
+test("a user-owned task rejects both known and unknown Page labels without a claim", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a", {
       async completeTaskSpace() {},
@@ -2956,10 +2996,12 @@ test("Page reports user ownership for an unknown label in a space the user owns"
         }),
       },
     );
-    await assert.rejects(
-      () => nextRound.page("p9").url(),
-      /^Error: page label not found: p9\. Task space "research" is owned by the user; claim it with claimTaskSpace\("research"\)/,
-    );
+    for (const label of ["p1", "p9"]) {
+      await assert.rejects(
+        () => nextRound.page(label).url(),
+        /task space "research" is owned by the user; claim it with claimTaskSpace\("research"\)/,
+      );
+    }
   });
 });
 

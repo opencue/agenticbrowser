@@ -867,6 +867,7 @@ test("useOrCreateTaskSpace selects a user-owned space targeted by id without cla
 
 test("claimTaskSpace returns a TaskSpace after claiming and selecting", async () => {
   const calls = [];
+  let tabLists = 0;
   await withEgo(
     {
       async listTaskSpaces() {
@@ -894,7 +895,8 @@ test("claimTaskSpace returns a TaskSpace after claiming and selecting", async ()
       },
       async listTabs() {
         calls.push(["listTabs"]);
-        return { tabs: [] };
+        if (++tabLists === 1) return { tabs: [] };
+        return { tabs: [{ targetId: "claimed-tab", active: true }] };
       },
     },
     async () => {
@@ -916,6 +918,8 @@ test("claimTaskSpace returns a TaskSpace after claiming and selecting", async ()
     ["useTaskSpace", 7],
     ["useTaskSpace", 7],
     ["listTabs"],
+    ["useTaskSpace", 7],
+    ["listTabs"],
   ]);
 });
 
@@ -934,7 +938,7 @@ test("claimTaskSpace claims an unnamed user space without renaming it", async ()
       },
       useTaskSpace() {},
       async listTabs() {
-        return { tabs: [] };
+        return { tabs: [{ targetId: "unnamed-tab", active: true }] };
       },
     },
     async () => {
@@ -971,7 +975,7 @@ test("takeOverTaskSpace returns a TaskSpace when a space is specified", async ()
       },
       async listTabs() {
         calls.push(["listTabs"]);
-        return { tabs: [] };
+        return { tabs: [{ targetId: "takeover-tab", active: true }] };
       },
     },
     async () => {
