@@ -613,20 +613,23 @@ export async function completeTaskSpace(
         () => invokeEgo("completeTaskSpace", () => ego.completeTaskSpace()),
       );
     } else {
-      if (match.ownership === "user") {
-        await claimResolvedTaskSpace(match, "completeTaskSpace");
-      } else {
+      const selected =
+        match.ownership === "user"
+          ? await claimResolvedTaskSpace(match, "completeTaskSpace")
+          : match;
+      if (selected.ownership !== "agent") {
+        throw new Error(
+          "completeTaskSpace cannot close this space without Agent control; use takeOverTaskSpace first for delegated spaces",
+        );
+      }
+      if (match.ownership !== "user") {
         await selectTaskSpace(ego, match, "completeTaskSpace");
       }
       if (typeof ego.closeTaskSpace !== "function") {
         throw new Error("completeTaskSpace requires ego.closeTaskSpace");
       }
       await legacyTaskSpaceFinish(
-        createTaskSpaceHandle(
-          { ...match, ownership: "agent" },
-          {},
-          { verifiedAt },
-        ),
+        createTaskSpaceHandle(selected, {}, { verifiedAt }),
         false,
         () => invokeEgo("completeTaskSpace", () => ego.closeTaskSpace()),
       );
@@ -775,16 +778,18 @@ export async function waitForAgentControl(
   const interval = typeof options.interval === "number" ? options.interval : 20;
   const timeout = typeof options.timeout === "number" ? options.timeout : 600;
   const deadline = Date.now() + timeout * 1000;
+  const noBoundSelection =
+    "waitForAgentControl cannot verify the selected task space; specify its name or id";
   while (true) {
     const available = await withSelection(async () => {
       if (match) await selectTaskSpace(ego, match, "waitForAgentControl");
+      else if (selectedNativeTaskSpace(ego) !== undefined)
+        throw new Error(noBoundSelection);
       return probeCurrentAgentControl();
     });
     if (available) return;
     if (!match) {
-      throw new Error(
-        "waitForAgentControl cannot verify the selected task space; specify its name or id",
-      );
+      throw new Error(noBoundSelection);
     }
     if (Date.now() >= deadline) {
       throw new Error(`waitForAgentControl timed out after ${timeout}s`);

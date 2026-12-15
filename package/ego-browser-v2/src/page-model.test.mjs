@@ -3155,6 +3155,35 @@ test("TaskSpace finish closes the SDK anchor tab when a Page is kept", async () 
   });
 });
 
+test("TaskSpace finish cannot close an anchor after its inventory loses verification", async () => {
+  await withFixture(async (fixture) => {
+    let remainingVerifiedReads = Infinity;
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        tabs.verifiedScope = remainingVerifiedReads-- > 0;
+        return tabs;
+      },
+    });
+    const p1 = await openTestPage(task, "https://example.test/one");
+    await p1.close();
+    const anchor = (await task.tabs())[0].targetId;
+    const p2 = await openTestPage(task, "https://example.test/two");
+    remainingVerifiedReads = 1;
+    await assert.rejects(
+      () => task.finish({ keep: [p2.label] }),
+      /incomplete tab inventory/,
+    );
+    assert.ok(
+      fixture.tabs.has(anchor),
+      "leave unchecked anchors open on retry",
+    );
+    assert.ok(fixture.tabs.has(p2.targetId));
+    assert.deepEqual(calls, []);
+  });
+});
+
 test("TaskSpace finish closes the SDK anchor tab but keeps user tabs", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];
@@ -9662,6 +9691,33 @@ test("legacy finish closes only the known agent target when a user tab is hidden
     assert.equal((await task.finish({ keep: [] })).closedSpace, false);
     assert.deepEqual([...fixture.tabs.keys()], ["hidden-user"]);
     assert.deepEqual(calls, ["finish"]);
+  });
+});
+
+test("legacy finish defers closure when a previously seen user tab is hidden", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let hide = false;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return (await fixture.services.listTabs()).filter(
+          (tab) => !hide || tab.targetId !== "protected-user",
+        );
+      },
+    });
+    const agent = await openTestPage(task, "https://example.test/temporary");
+    fixture.addExternalTab("protected-user", "https://example.test/user");
+    await task.pages();
+    hide = true;
+    await assert.rejects(
+      () => task.finish({ keep: [] }),
+      /incomplete tab inventory/,
+    );
+    assert.deepEqual(
+      [...fixture.tabs.keys()],
+      [agent.targetId, "protected-user"],
+    );
+    assert.deepEqual(calls, []);
   });
 });
 

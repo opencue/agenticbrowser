@@ -1386,6 +1386,31 @@ test("completeTaskSpace claims user-owned spaces before closing", async () => {
   ]);
 });
 
+test("legacy close requires explicitly taking control of a delegated space", async () => {
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: [
+            { id: 7, name: "delegated", ownership: "agentDelegatedToUser" },
+          ],
+        };
+      },
+      async useTaskSpace() {
+        return 7;
+      },
+      async closeTaskSpace() {
+        assert.fail("must not close a task under delegated control");
+      },
+    },
+    () =>
+      assert.rejects(
+        () => completeTaskSpace(7, { keep: false }),
+        /takeOverTaskSpace/,
+      ),
+  );
+});
+
 test("completeTaskSpace keep true skips user-owned spaces and reports it", async () => {
   const calls = [];
   await withEgo(
@@ -1645,6 +1670,35 @@ test("an unbound control wait cannot report success against a later selection", 
     },
   );
   assert.equal(probes, 1);
+});
+
+test("an unbound control wait rejects a selection made before its first probe", async () => {
+  let startSelection;
+  const started = new Promise((resolve) => (startSelection = resolve));
+  let finishSelection;
+  const canFinish = new Promise((resolve) => (finishSelection = resolve));
+  await withEgo(
+    {
+      async useTaskSpace() {
+        startSelection();
+        await canFinish;
+        return 7;
+      },
+      async snapshot() {
+        return { snapshot: "" };
+      },
+    },
+    async () => {
+      const switching = withSpace(7, () => {});
+      await started;
+      const wait = assert.rejects(
+        () => waitForAgentControl(undefined, { timeout: 0 }),
+        /specify its name or id/,
+      );
+      finishSelection();
+      await Promise.all([switching, wait]);
+    },
+  );
 });
 
 test("waitForAgentControl retries while snapshot reports user control", async () => {

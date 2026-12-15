@@ -1914,10 +1914,13 @@ class TaskSpace {
       if (
         tabs.verifiedScope === false ||
         (!completeInventory &&
-          Object.values(ledger.pages).some(
-            (page) =>
-              page.openedBy === "agent" && !visibleTargets.has(page.targetId),
-          ))
+          (tabs.verifiedScope === undefined
+            ? [...ledgerTargetIds(ledger)].some((id) => !visibleTargets.has(id))
+            : Object.values(ledger.pages).some(
+                (page) =>
+                  page.openedBy === "agent" &&
+                  !visibleTargets.has(page.targetId),
+              )))
       ) {
         throw new Error(
           `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
@@ -2082,12 +2085,13 @@ class TaskSpace {
   ): Promise<string[]> {
     if (targetIds.length === 0) return [];
     const leftOpen: string[] = [];
-    const observed = new Set(
-      (await this.#services.listTabs()).map((tab) => tab.targetId),
-    );
     for (const targetId of targetIds) {
-      if (!observed.has(targetId)) continue;
       const current = await this.#services.listTabs();
+      if (current.verifiedScope === false) {
+        throw new Error(
+          `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
+        );
+      }
       if (!current.some((tab) => tab.targetId === targetId)) continue;
       if (!blankTabIds(current).includes(targetId)) {
         leftOpen.push(targetId);
