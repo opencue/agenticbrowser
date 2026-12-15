@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createEgoBridge } from "../dist/src/ego-bridge.js";
-import { CdpCommandError } from "../dist/src/cdp-connection.js";
+import {
+  CdpCommandError,
+  CdpDispatchError,
+} from "../dist/src/cdp-connection.js";
 import { TaskSpaceRegistry } from "../dist/src/task-spaces.js";
 
 function fakeConnection(handler = async () => ({})) {
@@ -764,6 +767,21 @@ for (const rejected of [false, true]) {
   });
 }
 
+test("a local failure before dispatch does not block a verified retry", async () => {
+  await withBridge(async ({ ego, hostConnection }) => {
+    await selectFreshSpace(ego);
+    const request = hostConnection.request;
+    hostConnection.request = async (method, ...args) => {
+      if (method === "Target.createTarget") {
+        throw new CdpDispatchError(method, new Error("not sent"));
+      }
+      return request(method, ...args);
+    };
+    await assert.rejects(() => ego.createTab(), { name: "CdpDispatchError" });
+    assert.equal((await ego.listTabs()).verifiedScope, true);
+  });
+});
+
 test("listTabs is unverified when a create starts during inventory", async () => {
   await withBridge(async ({ ego, hostConnection, agentConnection }) => {
     await selectFreshSpace(ego);
@@ -1253,6 +1271,26 @@ test("createTaskSpace removes an empty space only after Chromium rejects its see
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a rejected seed cannot erase independent work added to the same space", async () => {
+  await withBridge(async ({ ego, hostConnection, registry }) => {
+    const request = hostConnection.request;
+    let rejectSeed;
+    hostConnection.request = (method, ...args) =>
+      method === "Target.createTarget" && args[0].url === "about:blank"
+        ? new Promise((_, reject) => {
+            rejectSeed = reject;
+          })
+        : request(method, ...args);
+    const pending = ego.createTaskSpace("slow seed");
+    const [space] = registry.list();
+    await ego.useTaskSpace(space.id);
+    const { targetId } = await ego.createTab("https://example.test/work");
+    rejectSeed(new CdpCommandError("seed rejected"));
+    await assert.rejects(pending, /seed rejected/);
+    assert.deepEqual(registry.get(space.id).targetIds, [targetId]);
+  });
 });
 
 test("a late seed remains attributable even when creating a space timed out", async () => {

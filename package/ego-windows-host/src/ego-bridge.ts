@@ -1,4 +1,8 @@
-import { CdpCommandError, CdpConnection } from "./cdp-connection.js";
+import {
+  CdpCommandError,
+  CdpConnection,
+  CdpDispatchError,
+} from "./cdp-connection.js";
 import { TaskSpaceRegistry, TaskSpace } from "./task-spaces.js";
 import { renderAxTree } from "./ax-snapshot.js";
 
@@ -70,6 +74,10 @@ function cdpRequestKey(message: { id?: unknown; sessionId?: unknown } | null) {
   return typeof message?.id === "number"
     ? JSON.stringify([message.sessionId ?? null, message.id])
     : undefined;
+}
+
+function creationDidNotRun(error: unknown): boolean {
+  return error instanceof CdpCommandError || error instanceof CdpDispatchError;
 }
 
 export function createEgoBridge(options: BridgeOptions) {
@@ -211,7 +219,7 @@ export function createEgoBridge(options: BridgeOptions) {
       return targetId;
     } catch (error) {
       // A timeout is not a rejection; only its own late reply can release it.
-      if (error instanceof CdpCommandError) release();
+      if (creationDidNotRun(error)) release();
       throw error;
     }
   }
@@ -368,7 +376,16 @@ export function createEgoBridge(options: BridgeOptions) {
         await createTrackedTab(space, "about:blank");
       } catch (error) {
         // A timed-out seed may still appear; retain its registry and marker.
-        if (error instanceof CdpCommandError) registry.remove(space.id);
+        const latest = registry.get(space.id);
+        if (
+          creationDidNotRun(error) &&
+          latest?.ownership === "agent" &&
+          latest.targetIds.length === 0 &&
+          registry.current()?.id !== space.id &&
+          !hasOutstandingCreate(space.id)
+        ) {
+          registry.remove(space.id);
+        }
         throw error;
       }
       return shapeSpace(space);

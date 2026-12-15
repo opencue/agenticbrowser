@@ -8,6 +8,14 @@ const FIRST_HOST_ID = 1_000_000;
 /** A rejection by Chromium, not an indeterminate transport failure. */
 export class CdpCommandError extends Error {}
 
+/** A request that could not be serialized or queued locally. */
+export class CdpDispatchError extends Error {
+  constructor(method: string, cause: unknown) {
+    super(`CDP request could not be sent: ${method}`, { cause });
+    this.name = "CdpDispatchError";
+  }
+}
+
 export type CdpSettlement = { result: any } | { error: CdpCommandError };
 
 type SocketLike = {
@@ -80,13 +88,19 @@ export class CdpConnection {
     onLateSettlement?: (outcome: CdpSettlement) => void,
   ) {
     const id = this.nextId++;
-    const payload = JSON.stringify({
-      id,
-      method,
-      params,
-      ...(sessionId ? { sessionId } : {}),
-    });
     return new Promise<any>((resolve, reject) => {
+      let payload: string;
+      try {
+        payload = JSON.stringify({
+          id,
+          method,
+          params,
+          ...(sessionId ? { sessionId } : {}),
+        });
+      } catch (error) {
+        reject(new CdpDispatchError(method, error));
+        return;
+      }
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
@@ -111,7 +125,7 @@ export class CdpConnection {
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
-        reject(error);
+        reject(new CdpDispatchError(method, error));
       }
     });
   }
