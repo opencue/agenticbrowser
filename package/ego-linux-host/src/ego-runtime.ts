@@ -9,7 +9,12 @@ import type { CdpBridge, CdpPageTarget } from "./cdp-bridge.js";
 import { makeEgoError } from "./errors.js";
 import type { RpcEvent } from "./rpc.js";
 import { snapshotPage, type SnapshotOptions } from "./snapshot-engine.js";
-import type { PrunedSpace, Space, SpaceManager } from "./space-manager.js";
+import {
+  USER_SPACE_ID,
+  type PrunedSpace,
+  type Space,
+  type SpaceManager,
+} from "./space-manager.js";
 
 /** Browser-level CDP domains that remain allowed under user control. */
 function isBrowserLevelMethod(method: string): boolean {
@@ -426,6 +431,12 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         "task space not selected",
       );
     }
+    if (selected.ownership !== "agent" || selected.id === USER_SPACE_ID) {
+      throw makeEgoError(
+        "EGO_TASK_SPACE_USER_IN_CONTROL",
+        "task space is under user control; claim or takeOver before closing",
+      );
+    }
     if (
       !(await closeSpace(
         selected.id,
@@ -446,7 +457,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     reason?: PrunedSpace["reason"],
   ): Promise<boolean> {
     const initial = deps.spaceManager.get(id);
-    if (!initial) return false;
+    if (!initial || id === USER_SPACE_ID) return false;
     const owner = initial.ownership;
     const current = () => {
       const space = deps.spaceManager.get(id);
@@ -545,7 +556,8 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     const notClosed = { closed: false };
     if (
       !Array.isArray(guard.targetIds) ||
-      !Array.isArray(guard.blankTargetIds)
+      !Array.isArray(guard.blankTargetIds) ||
+      guard.spaceId === USER_SPACE_ID
     ) {
       return notClosed;
     }

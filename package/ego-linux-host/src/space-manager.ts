@@ -99,7 +99,7 @@ type PersistShape = {
   events?: SpaceEvent[];
 };
 
-const USER_SPACE_ID = 1;
+export const USER_SPACE_ID = 1;
 
 function bootstrapUserSpace(now = Date.now()): Space {
   return {

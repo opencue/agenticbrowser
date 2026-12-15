@@ -491,6 +491,23 @@ test("closeTaskSpace removes agent space and closes targets", async () => {
   assert.deepEqual(fakeCdp.closedTargets, [targetId]);
 });
 
+test("agent close and dashboard close preserve the personal browser space", async () => {
+  const { sm, fakeCdp, runtime } = setup({
+    targets: [
+      { targetId: "personal", title: "", type: "page", url: "about:blank" },
+    ],
+  });
+  sm.use(1);
+  sm.assignTarget("personal");
+  await assert.rejects(
+    () => runtime.handle("closeTaskSpace"),
+    /under user control/,
+  );
+  assert.equal(await runtime.closeSpace(1), false);
+  assert.deepEqual(fakeCdp.closedTargets, []);
+  assert.deepEqual(sm.get(1)?.targetIds, ["personal"]);
+});
+
 for (const guarded of [true, false]) {
   test(`${guarded ? "guarded finish" : "explicit close"} keeps a pending hidden tab registered`, async () => {
     const { sm, fakeCdp, runtime } = setup();
