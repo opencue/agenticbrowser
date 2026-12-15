@@ -343,9 +343,11 @@ follow-up; if the user continues after the space is closed, create a new space.
 After `finish()`, do not work in this space again before reporting to the user,
 even if you find you finished too early.
 
-When the space still holds the user's Pages, `finish({ keep: [] })` closes only
-your Pages and gives the space to the user instead of closing it. This is
-expected; do not close the user's Pages to close the space.
+When the space holds the user's Pages or the browser cannot verify its full tab
+list, `finish({ keep: [] })` does not close the entire space. Tabs discovered
+without evidence of who opened them are treated as the user's, even if they
+first appear while the agent is in control. Do not close those tabs just to
+close the space.
 
 ## Popups and files
 

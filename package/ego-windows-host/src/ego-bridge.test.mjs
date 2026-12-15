@@ -39,6 +39,13 @@ function hostHandler(targets = []) {
     if (method === "Target.getTargets") {
       return { targetInfos: targets };
     }
+    if (method === "Target.getTargetInfo") {
+      const targetInfo = targets.find(
+        (target) => target.targetId === params.targetId,
+      );
+      if (!targetInfo) throw new Error("No target with given id found");
+      return { targetInfo };
+    }
     if (method === "Target.createTarget") {
       const targetId = `target-${++targetCounter}`;
       targets.push({ targetId, type: "page", url: params.url, title: "" });
@@ -163,6 +170,47 @@ test("listTabs without a selected space resolves EGO_TASK_SPACE_NOT_SELECTED", a
   await withBridge(async ({ ego }) => {
     const result = await ego.listTabs();
     assert.equal(result.error_code, "EGO_TASK_SPACE_NOT_SELECTED");
+  });
+});
+
+test("a partial inventory cannot erase a tracked tab that reappears", async () => {
+  await withBridge(async ({ ego, hostConnection, registry, targets }) => {
+    const space = await selectFreshSpace(ego);
+    const { targetId } = await ego.createTab(
+      "https://example.test/temporary-omission",
+    );
+    const request = hostConnection.request.bind(hostConnection);
+    let hide = true;
+    hostConnection.request = async (method, ...args) => {
+      const result = await request(method, ...args);
+      if (hide && method === "Target.getTargets") {
+        return {
+          targetInfos: result.targetInfos.filter(
+            (target) => target.targetId !== targetId,
+          ),
+        };
+      }
+      return result;
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const partial = await ego.listTabs();
+      assert.equal(partial.verifiedScope, undefined);
+      assert.equal(partial.tabs.length, 1);
+      assert.ok(registry.get(space.id).targetIds.includes(targetId));
+    }
+    hide = false;
+    const complete = await ego.listTabs();
+    assert.equal(complete.verifiedScope, true);
+    assert.ok(complete.tabs.some((tab) => tab.targetId === targetId));
+
+    targets.splice(
+      targets.findIndex((tab) => tab.targetId === targetId),
+      1,
+    );
+    const closed = await ego.listTabs();
+    assert.equal(closed.verifiedScope, true);
+    assert.ok(!registry.get(space.id).targetIds.includes(targetId));
   });
 });
 

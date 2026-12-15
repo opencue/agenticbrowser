@@ -788,7 +788,7 @@ test("reconciliation leaves the ledger unchanged when every target is live", asy
   });
 });
 
-test("reconciliation labels the first control baseline as unknown and later tabs as the agent's", async () => {
+test("reconciliation labels unattributed tabs as unknown before and after the baseline", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
 
@@ -809,8 +809,7 @@ test("reconciliation labels the first control baseline as unknown and later tabs
     );
     assert.deepEqual(reconciled.pages.p2, {
       targetId: "target-popup",
-      openedBy: "agent",
-      createdInTask: true,
+      openedBy: "unknown",
     });
   });
 });
@@ -878,14 +877,15 @@ test("tabs opened during handoff become unknown-origin Pages after takeover", as
       p2: { targetId: "target-user", openedBy: "unknown" },
     });
 
-    const laterAgentPopup = await secondRound.reconcile(
+    const laterUnattributedTab = await secondRound.reconcile(
       8,
       ["target-agent", "target-user", "target-popup"],
       { assignLabels: true },
     );
-    assert.equal(laterAgentPopup.pages.p3.targetId, "target-popup");
-    assert.equal(laterAgentPopup.pages.p3.openedBy, "agent");
-    assert.equal(laterAgentPopup.pages.p3.createdInTask, true);
+    assert.deepEqual(laterUnattributedTab.pages.p3, {
+      targetId: "target-popup",
+      openedBy: "unknown",
+    });
   });
 });
 

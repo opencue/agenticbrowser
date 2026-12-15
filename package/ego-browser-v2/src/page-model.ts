@@ -478,7 +478,11 @@ type LedgerPort = {
   addPage(
     spaceId: number,
     targetId: string,
-    options?: { openedBy?: PageOrigin; initialize?: boolean },
+    options?: {
+      openedBy?: PageOrigin;
+      initialize?: boolean;
+      discovered?: boolean;
+    },
   ): Promise<ManagedPage>;
   getPage(spaceId: number, label: string): Promise<ManagedPage>;
   setPageRefs(
@@ -1444,7 +1448,11 @@ class TaskSpace {
           // later into agent Pages. Report the labeled Pages read-only instead.
           return readyRoundStatus(before, tabs);
         }
-        const ledger = await this.#reconcilePageInventory(before, tabs, signal);
+        const { ledger } = await this.#reconcilePageInventory(
+          before,
+          tabs,
+          signal,
+        );
         return readyRoundStatus(ledger, tabs);
       },
       // Exclusive: reconciling with a tab list read before a parallel
@@ -1517,9 +1525,6 @@ class TaskSpace {
     this.#backgroundDiscoveryInitialized = true;
     const signal = this.#control;
     if (signal.aborted || this[finishedTaskToken]) return;
-    this.#stopBrowserEvents = this.#services.subscribeBrowserEvents((event) => {
-      this.#handleBrowserEvent(event, signal);
-    });
     signal.addEventListener(
       "abort",
       () => this.#stopBackgroundPageDiscovery(),
@@ -1528,16 +1533,22 @@ class TaskSpace {
       },
     );
 
-    // Subscribe before enabling discovery so a target created during setup
-    // cannot fall into the gap between the initial inventory and the callback.
     try {
       await this.#services.gate.withSpace(
         this.id,
         async () => {
           signal.throwIfAborted();
           if (await this.#statusWithoutTabs()) return;
-          await this.#services.ensureTargetDiscovery(this.id);
-          await this.#recoverExistingChildPages();
+          // Enabling discovery emits creation events for *existing* targets.
+          // Observe only after that enumeration; a tab seen on startup has
+          // unknown provenance even if it happens to show an SDK Page as opener.
+          if (!(await this.#services.ensureTargetDiscovery(this.id))) return;
+          signal.throwIfAborted();
+          this.#stopBrowserEvents = this.#services.subscribeBrowserEvents(
+            (event) => {
+              this.#handleBrowserEvent(event, signal);
+            },
+          );
         },
         { signal },
       );
@@ -1624,7 +1635,7 @@ class TaskSpace {
     if (tabs.length === 0) {
       return false;
     }
-    let ledger = await this.#reconcilePageInventory(
+    let { ledger } = await this.#reconcilePageInventory(
       before,
       tabs,
       undefined,
@@ -1788,7 +1799,8 @@ class TaskSpace {
       );
     }
     return this.#withOpenSpace(async () => {
-      const { ledger, tabs } = await this.#reconcilePages();
+      const { ledger, tabs, completeInventory } =
+        await this.#reconcilePages(true);
       if (tabs.length === 0) {
         throw new Error(
           `task space ${this.id} did not expose tabs; retry before finishing`,
@@ -1841,6 +1853,7 @@ class TaskSpace {
           !agentUnmanagedSet.has(tab.targetId),
       ).length;
       const hasProtectedTabs =
+        !completeInventory ||
         ledger.userControlPending ||
         userLabels.length > 0 ||
         preservedUnmanagedCount > 0 ||
@@ -2202,13 +2215,23 @@ class TaskSpace {
     });
   }
 
-  async #reconcilePages(): Promise<{
+  async #reconcilePages(verifyWholeSpace = false): Promise<{
     ledger: PageLedger;
     tabs: RuntimeTab[];
+    completeInventory: boolean;
   }> {
     const before = await this.#readPageInventory();
     const tabs = await this.#services.listTabs();
-    return { ledger: await this.#reconcilePageInventory(before, tabs), tabs };
+    return {
+      ...(await this.#reconcilePageInventory(
+        before,
+        tabs,
+        undefined,
+        false,
+        verifyWholeSpace,
+      )),
+      tabs,
+    };
   }
 
   #readPageInventory(): Promise<PageLedger | undefined> {
@@ -2224,7 +2247,8 @@ class TaskSpace {
     tabs: RuntimeTab[],
     signal?: AbortSignal,
     afterUserControl = false,
-  ): Promise<PageLedger> {
+    verifyWholeSpace = false,
+  ): Promise<{ ledger: PageLedger; completeInventory: boolean }> {
     const live = new Set(tabs.map((tab) => tab.targetId));
     const boundary =
       afterUserControl || !before?.initialized || before.userControlPending;
@@ -2237,7 +2261,8 @@ class TaskSpace {
         before.retainedTargets?.some((targetId) => !live.has(targetId)));
     const verifiedScope = nativeVerifiedInventories.has(tabs);
     const browserIds =
-      live.size > 0 && ((boundary && !verifiedScope) || missing)
+      live.size > 0 &&
+      (((boundary || verifyWholeSpace) && !verifiedScope) || missing)
         ? await this.#services.browserTabIds()
         : undefined;
     signal?.throwIfAborted();
@@ -2245,40 +2270,21 @@ class TaskSpace {
       browserIds && [...live].every((id) => browserIds.has(id))
         ? browserIds
         : undefined;
+    const completeInventory =
+      verifiedScope || (verified !== undefined && verified.size === live.size);
     const ledger = await this.#services.ledger.reconcile(this.id, live, {
       assignLabels: afterUserControl || this.ownership === "agent",
       afterUserControl,
-      completeInventory:
-        verifiedScope ||
-        (verified !== undefined && verified.size === live.size),
+      completeInventory,
       browserLiveTargetIds: verified,
       blankTargetIds: blankTabIds(tabs),
       signal,
       before,
     });
-    if (before) {
-      const knownTargets = new Set(
-        Object.values(before.pages).map((page) => page.targetId),
-      );
-      for (const [label, page] of Object.entries(ledger.pages)) {
-        // Tabs that became Pages at a control boundary were not opened by
-        // the agent's actions, so they are not reported as new popups.
-        if (knownTargets.has(page.targetId) || !page.createdInTask) continue;
-        const tab = tabs.find(
-          (candidate) => candidate.targetId === page.targetId,
-        );
-        recordDiscoveredPage(
-          this.id,
-          { label, ...page },
-          labelForTarget(ledger, tab?.openerId),
-          tab?.url,
-        );
-      }
-    }
     if (this.ownership === "agent") {
       recordRoundSpaceStatus(this.id, readyRoundStatus(ledger, tabs));
     }
-    return ledger;
+    return { ledger, completeInventory };
   }
 
   async #adoptDiscoveredChildPage(
@@ -2297,13 +2303,8 @@ class TaskSpace {
     try {
       const page = await this.#services.ledger.addPage(this.id, tab.targetId, {
         openedBy: "agent",
+        discovered: true,
       });
-      // Keep the current inventory usable while adopting a chain of child
-      // pages from one listTabs() result.
-      ledger.pages[page.label] = {
-        targetId: page.targetId,
-        openedBy: page.openedBy,
-      };
       recordDiscoveredPage(this.id, page, openerLabel, tab.url);
       return page;
     } catch {
@@ -2357,7 +2358,7 @@ class TaskSpace {
           const tab = tabs.find(
             (candidate) => candidate.targetId === info.targetId,
           );
-          if (!tab) return;
+          if (!tab || openedElsewhere(tab.openerId, info.openerId)) return;
           await this.#adoptDiscoveredChildPage(before, {
             ...tab,
             openerId: info.openerId,
@@ -2369,17 +2370,6 @@ class TaskSpace {
       .catch(() => {
         // The next task.tabs() reconciliation remains the fallback.
       });
-  }
-
-  async #recoverExistingChildPages(): Promise<void> {
-    const ledger = await this.#services.ledger.read(this.id);
-    if (ledger.userControlPending) return;
-    const tabs = await this.#services.listTabs();
-    if (await this.#statusWithoutTabs()) return;
-    this[taskControlSignalToken].throwIfAborted();
-    for (const tab of tabs) {
-      await this.#adoptDiscoveredChildPage(ledger, tab);
-    }
   }
 
   #stopBackgroundPageDiscovery(): void {
@@ -4338,20 +4328,27 @@ class Page {
         const managed = await this.#services.ledger.addPage(
           this.spaceId,
           targetId,
-          { openedBy: "agent" },
+          { openedBy: "agent", discovered: true },
         );
         recordDiscoveredPage(this.spaceId, managed, this.label, url);
         popups.push({ label: managed.label, targetId: managed.targetId });
       } catch (error) {
         // Background discovery may have adopted the same target first.
-        const label =
+        const ledger =
           typeof this.#services.ledger.read === "function"
-            ? labelForTarget(
-                await this.#services.ledger.read(this.spaceId),
-                targetId,
-              )
+            ? await this.#services.ledger.read(this.spaceId)
             : undefined;
-        if (!label) throw error;
+        const label = ledger && labelForTarget(ledger, targetId);
+        if (!label) {
+          if (
+            ledger &&
+            (Object.hasOwn(ledger.unmanagedTargets, targetId) ||
+              ledger.retainedTargets.includes(targetId))
+          )
+            continue;
+          throw error;
+        }
+        if (ledger.pages[label].openedBy !== "agent") continue;
         popups.push({ label, targetId });
       }
     }

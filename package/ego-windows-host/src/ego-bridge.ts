@@ -101,11 +101,6 @@ export function createEgoBridge(options: BridgeOptions) {
         registry.setActive(parsed.params.targetId);
       } else if (parsed?.method === "Target.createTarget" && parsed.id) {
         sniffedCreates.set(parsed.id, space.id);
-      } else if (
-        parsed?.method === "Target.closeTarget" &&
-        parsed.params?.targetId
-      ) {
-        registry.untrackTarget(parsed.params.targetId);
       }
       agentConnection.sendRaw(payload);
     },
@@ -123,15 +118,35 @@ export function createEgoBridge(options: BridgeOptions) {
       if (!Array.isArray(targetInfos)) return { tabs: [] };
       const pages = targetInfos.filter((t) => t.type === "page");
       const live = new Set(pages.map((page) => page.targetId));
-      registry.pruneTargets(pages.map((p) => p.targetId));
+      // Absence from a list is not proof of closure. Verify each missing ID
+      // individually; timeouts and other errors leave the registry unchanged.
+      await Promise.all(
+        [...trackedBefore]
+          .filter((id) => !live.has(id))
+          .map(async (targetId) => {
+            try {
+              await hostConnection.request(
+                "Target.getTargetInfo",
+                { targetId },
+                undefined,
+                750,
+              );
+            } catch (error) {
+              if (
+                error instanceof Error &&
+                error.message === "No target with given id found"
+              ) {
+                registry.untrackTarget(targetId);
+              }
+            }
+          }),
+      );
       const current = registry.current();
       if (current?.id !== space.id || current.ownership !== "agent") {
         return { tabs: [] };
       }
       const tracked = new Set(current.targetIds);
-      const verifiedScope =
-        [...trackedBefore].every((id) => live.has(id)) &&
-        [...tracked].every((id) => live.has(id));
+      const verifiedScope = [...tracked].every((id) => live.has(id));
       const tabs = pages
         .filter((p) => tracked.has(p.targetId))
         .map((p, index) => ({
@@ -338,6 +353,12 @@ export function createEgoBridge(options: BridgeOptions) {
       data = JSON.parse(raw);
     } catch {
       data = null;
+    }
+    if (
+      data?.method === "Target.targetDestroyed" &&
+      typeof data.params?.targetId === "string"
+    ) {
+      registry.untrackTarget(data.params.targetId);
     }
     if (data?.id && sniffedCreates.has(data.id)) {
       const spaceId = sniffedCreates.get(data.id);

@@ -115,6 +115,8 @@ type AddPageOptions = {
   openedBy?: PageOrigin;
   /** Creating one Page does not establish a baseline if the inventory was empty. */
   initialize?: boolean;
+  /** Discovery must not take ownership of an already recorded non-Page tab. */
+  discovered?: boolean;
 };
 
 type ReconcileOptions = {
@@ -271,6 +273,15 @@ export class PageLedgerStore {
       );
       if (existing) {
         throw new Error(`target ${targetId} is already page ${existing[0]}`);
+      }
+      if (
+        options.discovered &&
+        (Object.hasOwn(ledger.unmanagedTargets, targetId) ||
+          ledger.retainedTargets.includes(targetId))
+      ) {
+        throw new Error(
+          `target ${targetId} was already recorded outside discovery`,
+        );
       }
 
       const label = nextAutomaticLabel(ledger, new Set(ledger.usedLabels));
@@ -487,21 +498,18 @@ export class PageLedgerStore {
         )) {
           // Don't resurrect a Page another writer already removed.
           if (previouslyManaged.has(targetId)) continue;
-          const legacyOrigin = ledger.unmanagedTargets[targetId];
+          // A tab's appearance in a list—even after agent control began—is
+          // not evidence the SDK opened it. Explicit creation and attributed
+          // target events register their origin separately.
           const openedBy: PageOrigin = retained.has(targetId)
             ? "agent"
-            : legacyOrigin === "unknown" || fromUser
-              ? "unknown"
-              : "agent";
-          const createdInTask =
-            openedBy === "agent" && !retained.has(targetId) && !fromUser;
+            : "unknown";
           const label = nextAutomaticLabel(ledger, used);
           used.add(label);
           ledger.usedLabels.push(label);
           ledger.pages[label] = {
             targetId,
             openedBy,
-            ...(createdInTask ? { createdInTask: true } : {}),
           };
           delete ledger.unmanagedTargets[targetId];
         }

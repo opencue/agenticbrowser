@@ -1266,7 +1266,7 @@ test("using a delayed popup suppresses its notice before round output", async ()
   });
 });
 
-test("tab reconciliation reports a late page without requiring an explicit wait", async () => {
+test("tab reconciliation exposes a late page without assigning ownership from its opener alone", async () => {
   await withFixture(async (fixture) => {
     resetPageNotices();
     const task = taskForRound(fixture, "round-a");
@@ -1282,15 +1282,8 @@ test("tab reconciliation reports a late page without requiring an explicit wait"
     );
 
     assert.equal(adopted.label, "p2");
-    assert.deepEqual(consumeUnhandledPageNotices(), [
-      {
-        spaceId: 7,
-        targetId: "target-delayed",
-        label: "p2",
-        openerLabel: "p1",
-        url: "https://example.test/delayed",
-      },
-    ]);
+    assert.equal(adopted.openedBy, "unknown");
+    assert.deepEqual(consumeUnhandledPageNotices(), []);
   });
 });
 
@@ -2074,6 +2067,28 @@ test("a partial handback inventory cannot classify an unseen user tab as agent-o
   });
 });
 
+test("finish does not close an initialized space when a previously unseen tab is omitted", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async listTabs() {
+        return (await fixture.services.listTabs()).filter(
+          (tab) => tab.targetId !== "unseen-user",
+        );
+      },
+    });
+    const agent = await openTestPage(task, "https://example.test/agent");
+    await task.tabs();
+    fixture.addExternalTab("unseen-user", "https://example.test/unsaved");
+
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.deepEqual(receipt.closedManagedLabels, [agent.label]);
+    assert.deepEqual(lifecycleCalls, ["finish"]);
+    assert.equal(fixture.tabs.has("unseen-user"), true);
+  });
+});
+
 test("a protected Page confirmed gone by the browser no longer prevents finish", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];
@@ -2613,6 +2628,13 @@ test("an unhandled popup is reported in the status line instead of a separate bl
     await task.tabs();
     fixture.addExternalTab("target-popup", "https://example.test/popup", {
       openerId: source.targetId,
+    });
+    fixture.emitBrowserEvent("Target.targetCreated", {
+      targetInfo: {
+        targetId: "target-popup",
+        type: "page",
+        openerId: source.targetId,
+      },
     });
     await task.tabs();
 
@@ -3280,7 +3302,7 @@ test("takeover turns user-created tabs into unknown-origin Pages and captures th
     const reconciled = await afterTakeover.tabs();
     assert.equal(
       reconciled.find((item) => item.targetId === "target-popup").openedBy,
-      "agent",
+      "unknown",
     );
   });
 });
@@ -9262,7 +9284,7 @@ test("pages returns every tab as a Page while tabs adds origin and the anchor", 
     assert.equal(managedItem.title, "https://example.test/managed");
     assert.equal(managedItem.openedBy, "agent");
     assert.equal(popupItem.page.label, "p3");
-    assert.equal(popupItem.openedBy, "agent");
+    assert.equal(popupItem.openedBy, "unknown");
     assert.equal(task.listPages, undefined);
   });
 });
@@ -9291,7 +9313,7 @@ test("Pages of unknown origin do not count against the page budget", async () =>
   });
 });
 
-test("tabs automatically manages a tab created during agent control", async () => {
+test("tabs makes an unattributed tab usable without assigning it to the agent", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
     await openTestPage(task, "https://example.test/managed");
@@ -9308,7 +9330,7 @@ test("tabs automatically manages a tab created during agent control", async () =
     );
 
     assert.equal(popup.label, "p2");
-    assert.equal(popup.openedBy, "agent");
+    assert.equal(popup.openedBy, "unknown");
     assert.equal(popup.page.label, "p2");
   });
 });
@@ -9708,13 +9730,21 @@ test("polling does not adopt a browser tab absent only from its initial scoped i
       if (method === "Input.dispatchMouseEvent") seen = true;
       return cdp(method, ...args);
     };
-    const task = taskForRound(fixture, "round-a");
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls);
     const page = await openTestPage(task, "https://example.test/source");
     fixture.addExternalTab("target-user", "https://example.test/existing", {
       openerId: page.targetId,
     });
     assert.deepEqual(await page.click("#plain-button"), {});
     assert.equal(seen, true);
+    assert.equal(
+      (await task.tabs()).find((tab) => tab.targetId === "target-user")
+        .openedBy,
+      "unknown",
+    );
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    assert.equal(fixture.tabs.has("target-user"), true);
   });
 });
 
@@ -9735,6 +9765,11 @@ test("target discovery does not attribute a scoped tab with no opener", async ()
     const page = await openTestPage(task, "https://example.test/source");
     assert.deepEqual(await page.click("#plain-button"), {});
     assert.ok(fixture.tabs.has("target-unattributed"));
+    assert.equal(
+      (await task.tabs()).find((tab) => tab.targetId === "target-unattributed")
+        .openedBy,
+      "unknown",
+    );
   });
 });
 
