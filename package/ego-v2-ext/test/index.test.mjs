@@ -28,7 +28,7 @@ describe("v2 extension installer", () => {
     assert.doesNotMatch(PRELUDE, /\n/);
     assert.match(
       PRELUDE,
-      /^taskSpace=globalThis\.__egoV2Ext\.wrap\(taskSpace\);/,
+      /^if\(typeof taskSpace==="function"\)taskSpace=globalThis\.__egoV2Ext\.wrap\(taskSpace\);/,
     );
     const target = {};
     assert.equal(withExtensions("x()", target), `${PRELUDE}x()`);

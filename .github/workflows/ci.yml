@@ -30,8 +30,7 @@ jobs:
           cache-dependency-path: package/ego-browser-v2/package-lock.json
       - run: npm ci
       - run: npm run build && npm run check:skill-translation && npm run typecheck
-      # package/ego-browser-v2 is an unmodified upstream mirror. These six tests
-      # check upstream's own repository layout (plugins/, its release
+      # These six tests check upstream's own repository layout (plugins/, its release
       # workflows), which this fork does not have, so they are skipped here
       # instead of edited in the mirror.
       - name: Unit tests

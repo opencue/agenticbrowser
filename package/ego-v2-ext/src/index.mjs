@@ -1,16 +1,15 @@
 /**
  * Port extensions for the v2 TaskSpace/Page runtime.
  *
- * `package/ego-browser-v2` is a byte-for-byte mirror of upstream and must stay
- * that way. The features this port carried in its v1 runtime — Playwright-style
+ * `package/ego-browser-v2` tracks upstream with a small site-learning overlay.
+ * The features this port carried in its v1 runtime — Playwright-style
  * locators, the fastObserve/fastAct loop, page.debug() and
  * task.requestUserAction() — are added here instead, onto the v2 objects at run
  * time.
  *
  * How they get there: v2 runs a script as `AsyncFunction(...helperNames, code)`,
- * so `taskSpace`, `claimTaskSpace`, `takeOverTaskSpace` are
- * parameters of the script. PRELUDE reassigns those parameters to wrappers, on
- * the script's first line so reported line numbers do not move. It also installs
+ * so the TaskSpace factories are parameters of the script. PRELUDE wraps
+ * them on the first line so reported line numbers do not move. It also installs
  * the v1 compatibility globals (page, taskSpaces, browser, cdp, site).
  * The first TaskSpace a wrapper sees has its prototype patched once: its
  * page-returning methods extend whatever Page they hand out, and the first Page
@@ -29,11 +28,17 @@ import { installDefaultTimeout } from "./timeout.mjs";
 
 const GLOBAL_KEY = "__egoV2Ext";
 
-/** Helpers whose result is a TaskSpace. All exist in the v2 script context. */
-export const TASK_FACTORIES = [
+const COMPAT_TASK_FACTORIES = [
   "taskSpace",
   "claimTaskSpace",
   "takeOverTaskSpace",
+];
+
+/** Helpers whose result is a TaskSpace. */
+export const TASK_FACTORIES = [
+  ...COMPAT_TASK_FACTORIES,
+  "createTaskSpace",
+  "useTaskSpace",
 ];
 
 /** Optional v2 helpers that the v1 `site` and `fetch` facades forward to. */
@@ -50,9 +55,10 @@ const COMPAT_HELPERS = [
 /** One line, no newline: prepended to the script so line numbers are kept. */
 export const PRELUDE =
   TASK_FACTORIES.map(
-    (name) => `${name}=globalThis.${GLOBAL_KEY}.wrap(${name});`,
+    (name) =>
+      `if(typeof ${name}==="function")${name}=globalThis.${GLOBAL_KEY}.wrap(${name});`,
   ).join("") +
-  `globalThis.${GLOBAL_KEY}.installCompat({${TASK_FACTORIES},listTaskSpaces,` +
+  `globalThis.${GLOBAL_KEY}.installCompat({${COMPAT_TASK_FACTORIES},listTaskSpaces,` +
   COMPAT_HELPERS.map(
     (n) => `${n}:typeof ${n}==="function"?${n}:void 0`,
   ).join() +

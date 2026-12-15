@@ -20,9 +20,9 @@ metadata:
 > `task.handOff()`, make sure a window is visible (`ego-browser --open`).
 
 > **Runtime.** Scripts run on the v2 TaskSpace/Page runtime documented here,
-> plus this port's extensions (see "Port extensions" below). The old v1 globals
-> (`page`, `taskSpaces`, `browser`, `site` without declaring them) no longer
-> exist; start every task with `const task = await taskSpace(name)`.
+> plus this port's extensions (see "Port extensions" below). Start a new goal
+> with `const task = await createTaskSpace(name)`. Use `useTaskSpace(id)`
+> to reopen an existing agent-owned space without creating one.
 
 > **Routing invariant:** use the `ego-browser` CLI for every browser task. Never
 > fall back to Codex's Browser/Chrome plugins, a Chrome-extension automation
@@ -55,7 +55,7 @@ Heredoc exists only in Bash/Zsh, so the form depends on your shell.
 
 ```bash
 ego-browser nodejs <<'EOF'
-const task = await taskSpace("inspect example page");
+const task = await createTaskSpace("inspect example page");
 const page = task.page("p1");
 await page.goto("https://example.com");
 
@@ -165,13 +165,12 @@ use `help("profiles")` for the exact workflow.
 Supported TaskSpace API:
 
 - State: `spaceId`, `name`, `ownership`, `page(label)`, `userPage()`
-- Pages: `await task.pages()`, `await task.tabs()`, `newPage()`,
-  `adopt(page, { as? })`, `release(label)`
+- Pages: `await task.pages()`, `await task.tabs()`, `newPage()`
 - Control: `waitForControl(options)`, `handOff()`, `finish({ keep })`
 - Advanced: `cdp(method, params, options)`
 
-Pages receive permanent labels such as `p1`, `p2`, and `p3`. Prefer these labels
-to custom `{ as }` values. Reuse or close Pages as the task proceeds; the runtime
+Pages receive labels such as `p1`, `p2`, and `p3`. Reuse or close Pages as
+the task proceeds; the runtime
 reports the configured Page budget when it is reached.
 
 `task.page(label)` only refers to a Page that already exists; it never creates
@@ -180,21 +179,11 @@ and `if (!page)` do not detect a missing label. Use labels printed by earlier
 output or by `await task.pages()`. When multiple Pages must stay open, call
 `await task.newPage()` for another blank Page and navigate it with `goto()`.
 
-`await task.pages()` returns managed Pages. `await task.tabs()` returns every tab in the
-space as `{ label?, page, targetId, title, url, active, openedBy }`. A tab
-without a label is unmanaged; adopt it before operating:
-
-```js
-const active = (await task.tabs()).find((item) => item.active);
-if (active && !active.label) {
-  const page = await task.adopt(active.page);
-  console.log({ page: page.label, url: await page.url() });
-}
-```
-
-`release(label)` returns an unknown-origin Page to the user without closing its
-tab. Close Agent-created Pages with `page.close()`. Treat `openedBy: "unknown"`
-as user-owned when deciding whether a Page may be closed.
+`await task.pages()` lists the Pages you can control. After claiming a
+space, use that list to find the current labels; no `adopt()` is needed.
+`await task.tabs()` adds tab details such as title and URL. Close unneeded
+Agent-created Pages with `page.close()`. Treat `openedBy: "unknown"` as
+user-owned when deciding whether a Page may be closed.
 
 ## Page operations
 
@@ -517,26 +506,24 @@ const entry =
     ? undefined
     : (await listTaskSpaces()).find((s) => s.id === SPACE_ID);
 const task = !entry
-  ? await taskSpace("descriptive goal name") // new goal, or the earlier space was closed
+  ? await createTaskSpace("descriptive goal name")
   : entry.ownership === "user"
     ? await claimTaskSpace(SPACE_ID) // you finished it with kept Pages
     : entry.ownership === "agentDelegatedToUser"
       ? await takeOverTaskSpace(SPACE_ID) // control is with the user
-      : await taskSpace(SPACE_ID); // still in your control
-// After a claim, no tab has a label yet: adopt the tab you kept.
-const page =
-  (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
+      : await useTaskSpace(SPACE_ID); // still in your control
+const [page] = await task.pages();
 console.log({
   taskSpaceId: task.spaceId,
-  page: page.label,
+  page: page?.label,
   tabs: await task.tabs(),
 });
 ```
 
 `finish()` ends all Page labels, kept Pages included. Until you claim a space
-you finished with kept Pages, neither `taskSpace()` nor `takeOverTaskSpace()`
-can resume it. After the claim, adopt each tab you kept and use the label
-`adopt()` returns.
+you finished with kept Pages, neither `useTaskSpace()` nor
+`takeOverTaskSpace()` can resume it. After the claim, list the Pages again
+to get their current labels.
 
 End each reply's browser work with one `finish()` in a separate last script,
 run after earlier output has shown that the request is done, and wait for it
@@ -544,7 +531,7 @@ before you report. A space finished too early must not take more work in this
 reply:
 
 ```js
-const task = await taskSpace(7); // the taskSpaceId printed earlier in this reply
+const task = await useTaskSpace(7); // the taskSpaceId printed earlier in this reply
 // Default: close the space, including tabs you kept in an earlier reply.
 await task.finish({ keep: [] });
 

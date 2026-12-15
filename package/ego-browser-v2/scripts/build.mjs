@@ -29,7 +29,8 @@ const bundledCli = join(bundledCliDir, "index.js");
 // The usage guide printed by `ego-browser skill`, versioned with this SDK.
 const guideSource = join(root, "skill-body", "SKILL.md");
 const bundledGuideDir = join(outDir, "ego-browser");
-// The entry Skill the browser installs into ~/.agents/skills/ego-browser.
+// The entry Skill the browser installs into ~/.agents/skills/ego-browser. It
+// carries the site learnings, which the runtime also reads from this copy.
 const entrySkillSourceDir = join(repoRoot, "skills", "ego-browser");
 const bundledEntrySkillDir = join(outDir, "agent-skills", "ego-browser");
 const entrySkillEntries = [
@@ -38,6 +39,7 @@ const entrySkillEntries = [
   "scripts",
   "agents",
   "assets",
+  "learnings",
 ];
 const buildLock = join(root, ".build.lock");
 

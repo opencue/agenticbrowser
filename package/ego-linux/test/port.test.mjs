@@ -585,7 +585,8 @@ describe("script forms the usage guide documents", () => {
   it("prints the Skill's usage guide for `skill`, without frontmatter", async () => {
     const out = await runArgs(["skill"]);
     assert.match(out, /^> \*\*This is the Linux and Windows port\*\*/);
-    assert.match(out, /taskSpace\(/);
+    assert.match(out, /createTaskSpace\(/);
+    assert.match(out, /useTaskSpace\(/);
     assert.doesNotMatch(out, /^---\n/);
   });
 
