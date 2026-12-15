@@ -954,6 +954,23 @@ test("claimTaskSpace claims an unnamed user space without renaming it", async ()
   assert.deepEqual(calls, [["claimTaskSpace", 0]]);
 });
 
+test("takeOverTaskSpace cannot select or renew a finished space", async () => {
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return { taskSpaces: [{ id: 7, name: "finished", ownership: "user" }] };
+      },
+      async useTaskSpace() { assert.fail("finished space must not be selected"); },
+      async takeOverTaskSpace() { assert.fail("finished space must be claimed"); },
+    },
+    async () => {
+      await assert.rejects(() => takeOverTaskSpace(7), {
+        error_code: "EGO_TASK_SPACE_INACTIVE",
+      });
+    },
+  );
+});
+
 test("takeOverTaskSpace returns a TaskSpace when a space is specified", async () => {
   const calls = [];
   await withEgo(

@@ -687,6 +687,12 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
     if (descriptor) {
       const id = taskSpaceNumericId(descriptor, "takeOverTaskSpace");
       assertTaskSpaceLookupVersion(id, verifiedAt);
+      if (descriptor.ownership === "user") {
+        throw buildEgoError(
+          { error_code: "EGO_TASK_SPACE_INACTIVE" },
+          "takeOverTaskSpace",
+        );
+      }
       if (nameOrId !== undefined)
         await selectTaskSpace(ego, descriptor, "takeOverTaskSpace");
       assertTaskSpaceLookupVersion(id, verifiedAt);

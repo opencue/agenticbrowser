@@ -60,6 +60,12 @@ type BridgeOptions = {
   headless?: boolean;
 };
 
+type FinishCloseGuard = {
+  spaceId: number;
+  targetIds: string[];
+  blankTargetIds: string[];
+};
+
 export function createEgoBridge(options: BridgeOptions) {
   const { hostConnection, agentConnection, registry } = options;
   // Runtime requests worth reacting to on their response (Target.createTarget
@@ -177,7 +183,7 @@ export function createEgoBridge(options: BridgeOptions) {
       });
       registry.trackTarget(created.targetId, space.id);
       registry.setActive(created.targetId, space.id);
-      return { targetId: created.targetId };
+      return { targetId: created.targetId, created: true };
     },
 
     async listTaskSpaces() {
@@ -244,8 +250,15 @@ export function createEgoBridge(options: BridgeOptions) {
       if (!space) {
         return NOT_SELECTED;
       }
+      const previousOwnership = space.ownership;
+      if (previousOwnership === "user") {
+        return {
+          error: "Finished task spaces must be claimed explicitly.",
+          error_code: "EGO_TASK_SPACE_INACTIVE",
+        };
+      }
       registry.setOwnership(space.id, "agent");
-      return {};
+      return { previousOwnership };
     },
 
     async completeTaskSpace() {
@@ -254,7 +267,7 @@ export function createEgoBridge(options: BridgeOptions) {
       if (!space) {
         return NOT_SELECTED;
       }
-      registry.setOwnership(space.id, "agentDelegatedToUser");
+      registry.setOwnership(space.id, "user");
       return { visible: !options.headless };
     },
 
@@ -270,6 +283,52 @@ export function createEgoBridge(options: BridgeOptions) {
       }
       registry.remove(space.id);
       return {};
+    },
+
+    async closeTaskSpaceIfUnchanged(guard: FinishCloseGuard) {
+      const expected = new Set(guard.targetIds);
+      const blanks = new Set(guard.blankTargetIds);
+      const current = () => {
+        const space = registry.current();
+        return space?.id === guard.spaceId && space.ownership === "agent"
+          ? space
+          : null;
+      };
+      const inventory = await bridge.listTabs();
+      const before = current();
+      if (
+        !before ||
+        expected.size === 0 ||
+        before.targetIds.length !== expected.size ||
+        !before.targetIds.every((id) => expected.has(id)) ||
+        inventory.verifiedScope !== true ||
+        inventory.tabs.length !== expected.size ||
+        !inventory.tabs.every(({ targetId, url }: { targetId: string; url: string }) =>
+          expected.has(targetId) && (!blanks.has(targetId) || url === "about:blank"),
+        )
+      ) return { closed: false };
+
+      for (const targetId of expected) {
+        if (blanks.has(targetId)) {
+          const info = await hostConnection
+            .request("Target.getTargetInfo", { targetId })
+            .catch(() => undefined);
+          if (info?.targetInfo?.url !== "about:blank") return { closed: false };
+        }
+        const space = current();
+        if (!space || !space.targetIds.every((id) => expected.has(id))) {
+          return { closed: false };
+        }
+        const result = await hostConnection
+          .request("Target.closeTarget", { targetId })
+          .catch(() => undefined);
+        if (result?.success !== true) return { closed: false };
+        registry.untrackTarget(targetId);
+      }
+      const after = current();
+      if (!after || after.targetIds.length !== 0) return { closed: false };
+      registry.remove(after.id);
+      return { closed: true };
     },
 
     async snapshot(snapshotOptions: any = {}) {

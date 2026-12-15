@@ -169,7 +169,7 @@ function createFixture(rootDir) {
       tabs.set(targetId, { targetId, url, title: url, active: true });
       activeTarget = targetId;
       calls.push(["createTab", url, targetId]);
-      return targetId;
+      return { targetId, created: true };
     },
     async listTabs() {
       assert.equal(selectedSpace, 7);
@@ -1073,6 +1073,10 @@ function taskForRound(fixture, roundId, overrides = {}, boundary) {
     {
       ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
       ...fixture.services,
+      async closeTaskSpaceIfUnchanged() {
+        await overrides.closeTaskSpace?.();
+        return true;
+      },
       ...overrides,
     },
     boundary,
@@ -1991,6 +1995,28 @@ test("finish refuses an empty first inventory and preserves later user tabs", as
     assert.equal((await task.finish({ keep: [] })).closedSpace, false);
     assert.deepEqual(lifecycleCalls, ["finish"]);
     assert.equal(fixture.tabs.has("target-user"), true);
+  });
+});
+
+test("matching unverified inventories cannot authorize whole-space closure", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return (await fixture.services.listTabs()).filter(
+          (tab) => tab.targetId !== "unseen-user",
+        );
+      },
+      async browserTabIds() {
+        return new Set([...fixture.tabs.keys()].filter((id) => id !== "unseen-user"));
+      },
+    });
+    await openTestPage(task, "https://example.test/agent");
+    fixture.addExternalTab("unseen-user", "https://example.test/user");
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.deepEqual(calls, ["finish"]);
+    assert.equal(fixture.tabs.has("unseen-user"), true);
   });
 });
 
@@ -7690,6 +7716,35 @@ test("TaskSpace stops an armed download waiter before handing off or finishing",
   }
 });
 
+test("finish preserves a user tab added while interception cleanup awaits", async () => {
+  await withFixture(async (fixture) => {
+    const event = Promise.withResolvers();
+    const armed = Promise.withResolvers();
+    const lifecycle = [];
+    const { task } = finishFixtureTask(fixture, lifecycle, {
+      prepareDownload() {
+        return {
+          async ready() {
+            armed.resolve();
+          },
+          event: event.promise,
+          async dispose(error) {
+            fixture.addExternalTab("new-user", "https://example.test/user");
+            event.reject(error);
+          },
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/download");
+    const waiting = assert.rejects(page.waitForEvent("download"), /task control ended/);
+    await armed.promise;
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    await waiting;
+    assert.deepEqual(lifecycle, ["finish"]);
+    assert.equal(fixture.tabs.has("new-user"), true);
+  });
+});
+
 for (const nativeTakeover of [false, true]) {
   test(`handoff can retry an interception cleanup failure (browser-initiated=${nativeTakeover})`, async () => {
     await withFixture(async (fixture) => {
@@ -9352,6 +9407,42 @@ test("a ledger failure closes the newly created uncommitted tab", async () => {
         ([kind, method]) => kind === "cdp" && method === "Target.closeTarget",
       ),
     );
+  });
+});
+
+test("newPage rollback preserves a reused tab omitted from the scoped inventory", async () => {
+  await withFixture(async (fixture) => {
+    fixture.addExternalTab("hidden-user", "about:blank");
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        return [];
+      },
+      async createTab() {
+        return { targetId: "hidden-user", created: false };
+      },
+      ledger: {
+        async reconcile() { return { pages: {} }; },
+        async addPage() { throw new Error("ledger unavailable"); },
+      },
+    });
+    await assert.rejects(() => task.newPage(), /ledger unavailable/);
+    assert.equal(fixture.tabs.has("hidden-user"), true);
+  });
+});
+
+test("closing the last Page refuses to reuse it as its own anchor", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const original = await taskForRound(fixture, "round-a", { ledger }).newPage();
+    const next = taskForRound(fixture, "round-b", {
+      ledger,
+      async createTab() {
+        return { targetId: original.targetId, created: false };
+      },
+    });
+    await assert.rejects(() => next.page(original.label).close(), /distinct replacement/);
+    assert.equal(fixture.tabs.has(original.targetId), true);
+    assert.equal((await ledger.getPage(7, original.label)).targetId, original.targetId);
   });
 });
 

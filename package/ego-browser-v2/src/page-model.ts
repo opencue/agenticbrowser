@@ -523,12 +523,18 @@ type RuntimeTab = {
 };
 
 type RuntimeTabInventory = RuntimeTab[] & { verifiedScope?: boolean };
+type CreatedTab = { targetId: string; created?: boolean };
+type FinishCloseGuard = {
+  spaceId: number;
+  targetIds: string[];
+  blankTargetIds: string[];
+};
 
 type PageModelServices = {
   ledger: LedgerPort;
   pageRefs: PageRefRegistry;
   gate: OperationGate;
-  createTab(url: string): Promise<string>;
+  createTab(url: string): Promise<string | CreatedTab>;
   listTabs(): Promise<RuntimeTabInventory>;
   browserTabIds(): Promise<ReadonlySet<string> | undefined>;
   browserTargetClosed(targetId: string): Promise<boolean>;
@@ -541,6 +547,7 @@ type PageModelServices = {
   handOffTaskSpace(): Promise<void>;
   completeTaskSpace(): Promise<void>;
   closeTaskSpace(): Promise<void>;
+  closeTaskSpaceIfUnchanged(guard: FinishCloseGuard): Promise<boolean>;
   cdp(
     method: string,
     params?: Record<string, unknown>,
@@ -1021,7 +1028,10 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     if (typeof targetId !== "string" || targetId.length === 0) {
       throw new Error("task.newPage returned no targetId");
     }
-    return targetId;
+    return {
+      targetId,
+      created: result?.created ?? result?.result?.created,
+    };
   },
   async listTabs() {
     const result = await invokeEgo("task.listTabs", () =>
@@ -1108,6 +1118,19 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
       throw new Error("task.close requires ego.closeTaskSpace");
     }
     await invokeEgo("task.close", () => ego.closeTaskSpace());
+  },
+  async closeTaskSpaceIfUnchanged(guard) {
+    const ego = browserEgo();
+    if (typeof ego.closeTaskSpaceIfUnchanged !== "function") return false;
+    const result = await invokeEgo("task.finish", () =>
+      ego.closeTaskSpaceIfUnchanged(guard),
+    );
+    if (result?.closed !== true) {
+      throw new Error(
+        "Task space tabs or ownership changed; inspect the space before retrying finish.",
+      );
+    }
+    return true;
   },
   async cdp(method, params = {}, sessionId, timeoutMs) {
     const response = await browserCdp(method, params, sessionId, timeoutMs);
@@ -1817,8 +1840,13 @@ class TaskSpace {
       );
     }
     return this.#withOpenSpace(async () => {
-      const { ledger, tabs, completeInventory } =
-        await this.#reconcilePages(true);
+      // Interception restoration can await native calls while the user
+      // changes tabs. Only use inventory captured after it completes.
+      await this.#disposeInterceptions();
+      if (await this.#statusWithoutTabs()) {
+        throw new Error("Task space is no longer under agent control");
+      }
+      const { ledger, tabs, completeInventory } = await this.#reconcilePages();
       if (tabs.length === 0) {
         throw new Error(
           `task space ${this.id} did not expose tabs; retry before finishing`,
@@ -1880,9 +1908,16 @@ class TaskSpace {
 
       const nothingLeft =
         keepsNothing || Object.keys(ledger.pages).length === 0;
-      await this.#disposeInterceptions();
-      if (nothingLeft && !hasProtectedTabs) {
-        await this.#services.closeTaskSpace();
+      if (
+        nothingLeft &&
+        !hasProtectedTabs &&
+        tabs.verifiedScope === true &&
+        (await this.#services.closeTaskSpaceIfUnchanged({
+          spaceId: this.spaceId,
+          targetIds: tabs.map((tab) => tab.targetId),
+          blankTargetIds: agentUnmanagedTargets,
+        }))
+      ) {
         recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
         await this.#discardTerminalState();
         return {
@@ -2196,7 +2231,10 @@ class TaskSpace {
       if (budgetedPageCount(ledger) >= this.#services.pageBudget) {
         throw pageBudgetError(this, this.#services.pageBudget, ledger, tabs);
       }
-      const targetId = await this.#services.createTab("about:blank");
+      const createdTab = await this.#services.createTab("about:blank");
+      const targetId =
+        typeof createdTab === "string" ? createdTab : createdTab.targetId;
+      const fresh = typeof createdTab !== "string" && createdTab.created === true;
       this.#services.setPreferredTarget(targetId);
       const existingManaged = Object.entries(ledger.pages).find(
         ([, page]) => page.targetId === targetId,
@@ -2207,10 +2245,15 @@ class TaskSpace {
         );
       }
       const existedBeforeCreate = tabs.some((tab) => tab.targetId === targetId);
+      const reused = typeof createdTab !== "string" && createdTab.created === false;
       let entry: ManagedPage;
       try {
         entry = await this.#services.ledger.addPage(this.id, targetId, {
-          openedBy: "agent",
+          openedBy:
+            (existedBeforeCreate || reused) &&
+            ledger.unmanagedTargets?.[targetId] !== "agent"
+              ? "unknown"
+              : "agent",
           initialize: ledger.initialized,
         });
       } catch (error) {
@@ -2218,7 +2261,7 @@ class TaskSpace {
         // only when createTab produced a new target. ego lite may reuse a blank
         // anchor tab; closing a pre-existing target on a ledger error could
         // destroy a page the runtime does not own.
-        if (!existedBeforeCreate) {
+        if (!existedBeforeCreate && fresh) {
           await this.#services
             .cdp("Target.closeTarget", { targetId })
             .catch(() => {});
@@ -2238,21 +2281,15 @@ class TaskSpace {
     });
   }
 
-  async #reconcilePages(verifyWholeSpace = false): Promise<{
+  async #reconcilePages(): Promise<{
     ledger: PageLedger;
-    tabs: RuntimeTab[];
+    tabs: RuntimeTabInventory;
     completeInventory: boolean;
   }> {
     const before = await this.#readPageInventory();
     const tabs = await this.#services.listTabs();
     return {
-      ...(await this.#reconcilePageInventory(
-        before,
-        tabs,
-        undefined,
-        false,
-        verifyWholeSpace,
-      )),
+      ...(await this.#reconcilePageInventory(before, tabs)),
       tabs,
     };
   }
@@ -2269,7 +2306,6 @@ class TaskSpace {
     tabs: RuntimeTabInventory,
     signal?: AbortSignal,
     afterUserControl = false,
-    verifyWholeSpace = false,
   ): Promise<{ ledger: PageLedger; completeInventory: boolean }> {
     const live = new Set(tabs.map((tab) => tab.targetId));
     const boundary =
@@ -2286,7 +2322,7 @@ class TaskSpace {
     const browserIds =
       verifiedScope !== false &&
       live.size > 0 &&
-      (boundary || verifyWholeSpace) &&
+      boundary &&
       !verifiedScope
         ? await this.#services.browserTabIds()
         : undefined;
@@ -3735,19 +3771,27 @@ class Page {
           // blank anchor first. It is SDK-owned: recording it as an agent-origin
           // unmanaged tab keeps reconcile from adopting it as a managed Page and
           // lets finish() close it instead of protecting it as a user tab.
-          const anchorTargetId = await this.#services.createTab("about:blank");
+          const anchor = await this.#services.createTab("about:blank");
+          const anchorTargetId =
+            typeof anchor === "string" ? anchor : anchor.targetId;
+          if (anchorTargetId === page.targetId) {
+            throw new Error("page.close requires a distinct replacement tab");
+          }
+          const fresh = typeof anchor !== "string" && anchor.created === true;
           try {
             await this.#services.ledger.keepUnmanaged(
               this.spaceId,
               anchorTargetId,
-              "agent",
+              fresh ? "agent" : "unknown",
             );
           } catch (error) {
             // The original page is still live, so a failed anchor bookkeeping
             // write can safely roll the new anchor back before aborting close.
-            await this.#services
-              .cdp("Target.closeTarget", { targetId: anchorTargetId })
-              .catch(() => {});
+            if (fresh) {
+              await this.#services
+                .cdp("Target.closeTarget", { targetId: anchorTargetId })
+                .catch(() => {});
+            }
             throw error;
           }
         }

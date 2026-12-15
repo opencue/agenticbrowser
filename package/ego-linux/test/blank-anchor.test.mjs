@@ -202,6 +202,54 @@ const baseSpace = {
 };
 
 describe("the space's blank anchor tab is used, not stranded", () => {
+  for (const change of ["navigate anchor", "add page", "after clicking close", "unchanged"]) {
+    it(`guards an isolated space close: ${change}`, async () => {
+      await seed(baseSpace);
+      const live = new Map([
+        ["anchor", { type: "page", targetId: "anchor", url: "about:blank", browserContextId: "ctx" }],
+      ]);
+      const addUser = () => live.set("user", {
+        type: "page", targetId: "user", url: "https://example.com/user", browserContextId: "ctx",
+      });
+      if (change === "navigate anchor") live.get("anchor").url = "https://example.com/user";
+      if (change === "add page") addUser();
+      const calls = [];
+      const api = createTaskSpacesApi({
+        async call(method, params) {
+          calls.push(method);
+          if (method === "Target.getTargets") return { targetInfos: [...live.values()] };
+          if (method === "Target.getTargetInfo") return { targetInfo: live.get(params.targetId) };
+          if (method === "Target.closeTarget") {
+            const success = live.delete(params.targetId);
+            if (change === "after clicking close") addUser();
+            return { success };
+          }
+          return {};
+        },
+      });
+      const receipt = await api.closeTaskSpaceIfUnchanged({
+        spaceId: 1, targetIds: ["anchor"], blankTargetIds: ["anchor"],
+      });
+      assert.equal(receipt.closed, change === "unchanged");
+      assert.equal(calls.includes("Target.disposeBrowserContext"), change === "unchanged");
+      if (change === "navigate anchor" || change === "add page") {
+        assert.ok(!calls.includes("Target.closeTarget"));
+        assert.equal(live.has("anchor"), true);
+      }
+      if (change === "after clicking close" || change === "add page") {
+        assert.equal(live.has("user"), true);
+      }
+    });
+  }
+
+  it("does not take over a finished task space without an explicit claim", async () => {
+    await seed({ ...baseSpace, ownership: "user" });
+    const api = createTaskSpacesApi(fakeCdp("about:blank"));
+    assert.equal((await api.takeOverTaskSpace()).error_code, "EGO_TASK_SPACE_INACTIVE");
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.equal(state.spaces[0].ownership, "user");
+  });
+
   it("reuses another window's tab when the selected space has none", async () => {
     await seed({ ...baseSpace, targetIds: [], pendingFirstTab: true });
     const cdp = fakeLiveTargetsCdp(["user-tab"]);

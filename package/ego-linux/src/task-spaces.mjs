@@ -328,12 +328,16 @@ export function createTaskSpacesApi(
   }
 
   /** Close one space's tabs without letting the last window disappear. */
-  async function closeTargets(state, targetIds, beforeClose) {
+  async function closeTargets(state, targetIds, beforeClose, canClose) {
     const ids = [...(targetIds || [])];
     await keepWindowOpen(state, ids);
     if (beforeClose) await beforeClose();
     const failed = [];
     for (const targetId of ids) {
+      if (canClose && !(await canClose(targetId))) {
+        failed.push(targetId);
+        continue;
+      }
       const result = await cdp
         .call("Target.closeTarget", { targetId })
         .catch(() => ({ success: false }));
@@ -342,13 +346,56 @@ export function createTaskSpacesApi(
     return failed;
   }
 
-  async function removeSpace(state, space) {
-    const failed = await closeTargets(state, space.targetIds, async () => {
+  async function guardedTargetsMatch(space, guard) {
+    const live = await livePageTargets();
+    const expected = new Set(guard.targetIds);
+    const scoped = space.browserContextId
+      ? [...live.values()]
+          .filter((target) => target.browserContextId === space.browserContextId)
+          .map((target) => target.targetId)
+      : (space.targetIds || []);
+    return expected.size > 0 &&
+      expected.size === scoped.length &&
+      scoped.every((id) => expected.has(id) && live.has(id)) &&
+      guard.blankTargetIds.every((id) =>
+        expected.has(id) && live.get(id)?.url === "about:blank",
+      );
+  }
+
+  async function removeSpace(state, space, guard) {
+    if (guard && !(await guardedTargetsMatch(space, guard))) return false;
+    const ids = guard?.targetIds ?? space.targetIds;
+    const blankIds = new Set(guard?.blankTargetIds);
+    const changed = new Error("Task space tabs changed");
+    const failed = await closeTargets(state, ids, async () => {
       // Keep target ownership durable until closure succeeds. If the final
       // write fails, reconciliation will discard closed targets, not live ones.
       delete space.pendingFirstTab;
       await writeState(state);
+      if (guard && !(await guardedTargetsMatch(space, guard))) throw changed;
+    }, guard ? async (id) => {
+      if (!blankIds.has(id)) return true;
+      const { targetInfo } = await cdp
+        .call("Target.getTargetInfo", { targetId: id }).catch(() => ({}));
+      return targetInfo?.url === "about:blank";
+    } : undefined).catch((error) => {
+      if (error === changed) return null;
+      throw error;
     });
+    if (!failed) return false;
+    if (guard && space.browserContextId) {
+      const live = await livePageTargets();
+      const remaining = [...live.values()]
+        .filter((target) => target.browserContextId === space.browserContextId)
+        .map((target) => target.targetId);
+      if (remaining.length) {
+        // A page opened during cleanup must not be swept by context disposal.
+        space.targetIds = remaining;
+        space.activeTargetId = remaining[0];
+        await writeState(state);
+        return false;
+      }
+    }
     if (failed.length > 0) {
       const live = await livePageTargets().catch(() => null);
       const remaining = live ? failed.filter((id) => live.has(id)) : failed;
@@ -1458,6 +1505,12 @@ export function createTaskSpacesApi(
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "takeOverTaskSpace");
         const previousOwnership = space.ownership;
+        if (previousOwnership === "user") {
+          return {
+            error: "Finished task spaces must be claimed explicitly.",
+            error_code: "EGO_TASK_SPACE_INACTIVE",
+          };
+        }
         space.ownership = "agent";
         state.selectedId = space.id;
         pinnedSpaceId = space.id;
@@ -1489,6 +1542,16 @@ export function createTaskSpacesApi(
           };
         }
         return { done: true };
+      });
+    },
+
+    async closeTaskSpaceIfUnchanged(guard) {
+      return withStateLock(async (state) => {
+        const space = await requireSpace(state, guard.spaceId, "closeTaskSpaceIfUnchanged");
+        if (space.ownership !== "agent" || effectiveSelectedId(state) !== space.id) {
+          return { closed: false };
+        }
+        return { closed: await removeSpace(state, space, guard) };
       });
     },
 
@@ -1559,7 +1622,7 @@ export function createTaskSpacesApi(
                 .call("Target.activateTarget", { targetId: anchor })
                 .catch(() => {});
             }
-            return { targetId: anchor };
+            return { targetId: anchor, created: false };
           } finally {
             if (sessionId) {
               await cdp
@@ -1603,7 +1666,7 @@ export function createTaskSpacesApi(
           await closeUnusedWindowAnchor(state);
           await writeState(state);
         }
-        return result;
+        return { ...result, created: true };
       });
     },
 

@@ -54,7 +54,7 @@ function hostHandler(targets = []) {
     if (method === "Target.closeTarget") {
       const index = targets.findIndex((t) => t.targetId === params.targetId);
       if (index >= 0) targets.splice(index, 1);
-      return {};
+      return { success: index >= 0 };
     }
     if (method === "Target.attachToTarget") {
       return { sessionId: "host-sess-1" };
@@ -345,11 +345,34 @@ test("closeTaskSpace closes every tracked tab and removes the space", async () =
   });
 });
 
+test("guarded finish refuses an anchor that is no longer blank", async () => {
+  await withBridge(async ({ ego, registry, targets, hostConnection }) => {
+    const space = await selectFreshSpace(ego);
+    const [targetId] = registry.get(space.id).targetIds;
+    targets.find((tab) => tab.targetId === targetId).url = "https://example.com/user";
+    assert.deepEqual(await ego.closeTaskSpaceIfUnchanged({
+      spaceId: space.id, targetIds: [targetId], blankTargetIds: [targetId],
+    }), { closed: false });
+    assert.equal(hostConnection.requests.some(({ method }) => method === "Target.closeTarget"), false);
+    assert.ok(registry.get(space.id));
+    targets.find((tab) => tab.targetId === targetId).url = "about:blank";
+    assert.deepEqual(await ego.closeTaskSpaceIfUnchanged({
+      spaceId: space.id, targetIds: [targetId], blankTargetIds: [targetId],
+    }), { closed: true });
+    assert.equal(registry.get(space.id), undefined);
+  });
+});
+
 test("completeTaskSpace keeps the tabs and hands the space to the user", async () => {
   await withBridge(async ({ ego, registry, hostConnection }) => {
     const created = await selectFreshSpace(ego);
     await ego.completeTaskSpace();
-    assert.equal(registry.get(created.id).ownership, "agentDelegatedToUser");
+    assert.equal(registry.get(created.id).ownership, "user");
+    assert.equal(
+      (await ego.takeOverTaskSpace()).error_code,
+      "EGO_TASK_SPACE_INACTIVE",
+    );
+    assert.equal(registry.get(created.id).ownership, "user");
     const closes = hostConnection.requests.filter(
       (request) => request.method === "Target.closeTarget",
     );
