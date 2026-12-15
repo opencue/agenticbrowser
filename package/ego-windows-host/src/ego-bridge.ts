@@ -74,17 +74,15 @@ function cdpRequestKey(message: { id?: unknown; sessionId?: unknown } | null) {
 
 export function createEgoBridge(options: BridgeOptions) {
   const { hostConnection, agentConnection, registry } = options;
-  // Runtime requests worth reacting to on their response (Target.createTarget
-  // returns the new targetId asynchronously, under the runtime's own id),
-  // mapped to the space that sent them: the selection can change before the
-  // reply arrives.
-  const sniffedCreates = new Map<string, number>();
+  // Reserve every wire request ID until its reply; even a non-create can
+  // collide with a creation in either order. Only creations carry an owner.
+  const rawRequests = new Map<string, number | null>();
   const creatingTabs = new Map<number, number>();
   const uncertainCreates = new Set<number>();
   const hasOutstandingCreate = (spaceId: number) =>
     creatingTabs.has(spaceId) ||
     uncertainCreates.has(spaceId) ||
-    [...sniffedCreates.values()].includes(spaceId);
+    [...rawRequests.values()].includes(spaceId);
 
   async function targetIsGone(targetId: string): Promise<boolean> {
     try {
@@ -143,28 +141,29 @@ export function createEgoBridge(options: BridgeOptions) {
       } catch {
         parsed = null;
       }
-      const createKey =
-        parsed?.method === "Target.createTarget"
-          ? cdpRequestKey(parsed)
-          : undefined;
+      const requestKey = cdpRequestKey(parsed);
+      if (requestKey !== undefined) {
+        if (rawRequests.has(requestKey)) {
+          throw egoError({
+            error: "CDP request ID is already in use.",
+            error_code: "EGO_INVALID_ARGUMENT",
+          });
+        }
+        rawRequests.set(
+          requestKey,
+          parsed.method === "Target.createTarget" ? space.id : null,
+        );
+      }
       if (
         parsed?.method === "Target.activateTarget" &&
         parsed.params?.targetId
       ) {
         registry.setActive(parsed.params.targetId);
-      } else if (createKey !== undefined) {
-        if (sniffedCreates.has(createKey)) {
-          throw egoError({
-            error: "Target.createTarget request ID is already in use.",
-            error_code: "EGO_INVALID_ARGUMENT",
-          });
-        }
-        sniffedCreates.set(createKey, space.id);
       }
       try {
         agentConnection.sendRaw(payload);
       } catch (error) {
-        if (createKey !== undefined) sniffedCreates.delete(createKey);
+        if (requestKey !== undefined) rawRequests.delete(requestKey);
         throw error;
       }
     },
@@ -380,12 +379,16 @@ export function createEgoBridge(options: BridgeOptions) {
           ? space
           : null;
       };
-      const inventoryMatches = async () => {
-        const inventory = await bridge.listTabs();
+      const scopeMatches = () => {
         const space = current();
         return (
           space?.targetIds.length === expected.size &&
-          space.targetIds.every((id) => expected.has(id)) &&
+          space.targetIds.every((id) => expected.has(id))
+        );
+      };
+      const inventoryMatches = async () => {
+        const inventory = await bridge.listTabs();
+        return (
           inventory.verifiedScope === true &&
           inventory.tabs.length === expected.size &&
           inventory.tabs.every(
@@ -397,7 +400,8 @@ export function createEgoBridge(options: BridgeOptions) {
       };
       if (
         [...blanks].some((id) => !expected.has(id)) ||
-        !(await inventoryMatches())
+        !(await inventoryMatches()) ||
+        !scopeMatches()
       ) {
         return { closed: false };
       }
@@ -415,7 +419,8 @@ export function createEgoBridge(options: BridgeOptions) {
         if (blanks.has(targetId) && !(await isBlank(targetId))) {
           return { closed: false };
         }
-        if (!(await inventoryMatches())) return { closed: false };
+        if (!(await inventoryMatches()) || !scopeMatches())
+          return { closed: false };
         if (!(await closeTrackedTarget(targetId))) return { closed: false };
         expected.delete(targetId);
       }
@@ -515,13 +520,17 @@ export function createEgoBridge(options: BridgeOptions) {
       registry.untrackTarget(data.params.targetId);
     }
     const key = cdpRequestKey(data);
-    const spaceId = key === undefined ? undefined : sniffedCreates.get(key);
-    if (key !== undefined && spaceId !== undefined) {
-      sniffedCreates.delete(key);
-      const targetId = data.result?.targetId;
-      if (targetId) {
-        registry.trackTarget(targetId, spaceId);
-        registry.setActive(targetId, spaceId);
+    if (key !== undefined) {
+      const spaceId = rawRequests.get(key);
+      rawRequests.delete(key);
+      if (typeof spaceId === "number") {
+        const targetId = data.result?.targetId;
+        if (typeof targetId === "string" && targetId) {
+          registry.trackTarget(targetId, spaceId);
+          registry.setActive(targetId, spaceId);
+        } else if (!data.error) {
+          uncertainCreates.add(spaceId);
+        }
       }
     }
     const callback = bridge.onCDPMessage;

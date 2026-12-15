@@ -315,13 +315,24 @@ test("reuse of an outstanding raw creation request ID does not move its scope", 
     const first = await selectFreshSpace(ego, "first");
     const second = await ego.createTaskSpace("second");
     const request = '{"id":7,"method":"Target.createTarget"}';
+    const otherCommand = '{"id":7,"method":"Target.getTargets"}';
+    ego.sendCDPMessage(otherCommand);
+    assert.throws(
+      () => ego.sendCDPMessage(request),
+      /request ID is already in use/,
+    );
+    agentConnection.emit('{"id":7,"result":{"targetInfos":[]}}');
     ego.sendCDPMessage(request);
     await ego.useTaskSpace(second.id);
     assert.throws(
       () => ego.sendCDPMessage(request),
       /request ID is already in use/,
     );
-    assert.equal(agentConnection.sentRaw.length, 1);
+    assert.throws(
+      () => ego.sendCDPMessage(otherCommand),
+      /request ID is already in use/,
+    );
+    assert.equal(agentConnection.sentRaw.length, 2);
     assert.equal((await ego.listTabs()).verifiedScope, true);
     await ego.useTaskSpace(first.id);
     assert.equal((await ego.listTabs()).verifiedScope, false);
