@@ -79,6 +79,7 @@ function publicSpace(space: {
  */
 export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   const eventHandlers = new Set<(ev: RpcEvent) => void>();
+  const pendingTabCreates = new Map<number, number>();
   let detachCdp: (() => void) | undefined;
 
   function emit(ev: RpcEvent): void {
@@ -163,7 +164,9 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     const selected = deps.spaceManager.selected();
     const visible = new Set(all.map(({ targetId }) => targetId));
     const verifiedScope =
-      selected?.targetIds.every((id) => visible.has(id)) ?? false;
+      selected !== null &&
+      !pendingTabCreates.has(selected.id) &&
+      selected.targetIds.every((id) => visible.has(id));
     const allowed = new Set(selected?.targetIds);
     const filtered = all.filter((t) => allowed.has(t.targetId));
     const activeTargetId = deps.spaceManager.activeTargetForSelected();
@@ -194,14 +197,24 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         ? params.url
         : "about:blank";
     const cdp = deps.getCdp();
-    const targetId = await cdp.createTarget(url);
+    pendingTabCreates.set(
+      selected.id,
+      (pendingTabCreates.get(selected.id) ?? 0) + 1,
+    );
     try {
-      deps.spaceManager.assignTarget(targetId, selected.id);
-    } catch (error) {
-      await cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
-      throw error;
+      const targetId = await cdp.createTarget(url);
+      try {
+        deps.spaceManager.assignTarget(targetId, selected.id);
+      } catch (error) {
+        await cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
+        throw error;
+      }
+      return { targetId, created: true };
+    } finally {
+      const remaining = (pendingTabCreates.get(selected.id) ?? 1) - 1;
+      if (remaining === 0) pendingTabCreates.delete(selected.id);
+      else pendingTabCreates.set(selected.id, remaining);
     }
-    return { targetId, created: true };
   }
 
   async function snapshot(params: SnapshotOptions = {}): Promise<{
@@ -386,7 +399,11 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     const owner = initial.ownership;
     const current = () => {
       const space = deps.spaceManager.get(id);
-      return space?.ownership === owner && eligible() ? space : null;
+      return space?.ownership === owner &&
+        !pendingTabCreates.has(id) &&
+        eligible()
+        ? space
+        : null;
     };
     if (reason) {
       // Reconcile just before pruning this candidate. An unlisted but still
@@ -463,7 +480,9 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     const originalTargets = new Set(expected);
     const current = () => {
       const selected = deps.spaceManager.selected();
-      return selected?.ownership === "agent" && selected.id === guard.spaceId
+      return selected?.ownership === "agent" &&
+        selected.id === guard.spaceId &&
+        !pendingTabCreates.has(guard.spaceId)
         ? selected
         : null;
     };

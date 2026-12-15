@@ -250,6 +250,42 @@ test("createTab creates target and assigns to selected space", async () => {
   assert.equal(listed.tabs[0].url, "https://example.com");
 });
 
+test("close waits until all concurrent Linux bridge tab creations are registered", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("creating");
+  sm.use(space.id);
+  const createTarget = fakeCdp.createTarget;
+  const release: Array<() => void> = [];
+  fakeCdp.createTarget = async (url) => {
+    const targetId = await createTarget(url);
+    await new Promise<void>((resolve) => release.push(resolve));
+    return targetId;
+  };
+  const first = runtime.handle("createTab");
+  const second = runtime.handle("createTab");
+  await Promise.resolve();
+  try {
+    release[0]();
+    const { targetId } = await first;
+    assert.deepEqual(
+      await runtime.handle("closeTaskSpaceIfUnchanged", {
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [],
+      }),
+      { closed: false },
+    );
+    assert.equal(await runtime.closeSpace(space.id), false);
+    assert.equal((await runtime.handle("listTabs")).verifiedScope, false);
+    assert.deepEqual(fakeCdp.closedTargets, []);
+  } finally {
+    release[1]();
+    await Promise.allSettled([first, second]);
+  }
+  assert.equal((await runtime.handle("listTabs")).tabs.length, 2);
+  assert.equal(await runtime.closeSpace(space.id), true);
+});
+
 test("createTab fails without selected space", async () => {
   const { runtime } = setup();
   await assert.rejects(
