@@ -109,6 +109,7 @@ export function createTabsApi(
       return {
         ...(scopeFallback ? { scopeFallback: true } : {}),
         ...(scope ? { verifiedScope } : {}),
+        ...(scope?.browserContextId ? { retainLastTab: true } : {}),
         tabs: pages.map((target, index) => ({
           targetId: target.targetId,
           title: target.title || "",

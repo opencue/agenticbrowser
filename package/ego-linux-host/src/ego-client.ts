@@ -13,6 +13,7 @@ import {
   LineBuffer,
 } from "./rpc.js";
 import { makeEgoError } from "./errors.js";
+import type { FinishCloseGuard } from "./ego-runtime.js";
 
 export type HostConnection = {
   request(method: string, params?: any): Promise<any>;
@@ -247,6 +248,7 @@ type EgoClient = {
   claimTaskSpace: (id: number, name?: string) => Promise<any>;
   completeTaskSpace: () => Promise<any>;
   closeTaskSpace: () => Promise<any>;
+  closeTaskSpaceIfUnchanged: (guard: FinishCloseGuard) => Promise<any>;
   handOffTaskSpace: () => Promise<any>;
   presentTaskSpace: (id?: number) => Promise<any>;
   takeOverTaskSpace: () => Promise<any>;
@@ -282,6 +284,8 @@ export function installEgoClient(conn: HostConnection): void {
       }),
     completeTaskSpace: () => conn.request("ego.completeTaskSpace", {}),
     closeTaskSpace: () => conn.request("ego.closeTaskSpace", {}),
+    closeTaskSpaceIfUnchanged: (guard) =>
+      conn.request("ego.closeTaskSpaceIfUnchanged", guard),
     handOffTaskSpace: () => conn.request("ego.handOffTaskSpace", {}),
     presentTaskSpace: (id?: number) =>
       conn.request(

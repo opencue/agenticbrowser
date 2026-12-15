@@ -20,8 +20,9 @@ export type PageLedgerEntry = {
   targetId: string;
   openedBy: PageOrigin;
   /**
-   * Opened by the agent during the current task. Only these Pages count
-   * against the page budget; finish() clears the flag on the Pages it keeps.
+   * Counts against the current task's page budget. This is separate from
+   * origin: a legacy host can return an unverified tab for newPage().
+   * finish() clears the flag on the Pages it keeps.
    */
   createdInTask?: boolean;
   refs?: PageRefState;
@@ -113,6 +114,7 @@ export function runtimeInstanceId(parentPid = process.ppid): string {
 
 type AddPageOptions = {
   openedBy?: PageOrigin;
+  countAgainstBudget?: boolean;
   /** Creating one Page does not establish a baseline if the inventory was empty. */
   initialize?: boolean;
   /** Discovery must not take ownership of an already recorded non-Page tab. */
@@ -290,7 +292,9 @@ export class PageLedgerStore {
       const entry: PageLedgerEntry = {
         targetId,
         openedBy,
-        ...(openedBy === "agent" ? { createdInTask: true } : {}),
+        ...(openedBy === "agent" || options.countAgainstBudget
+          ? { createdInTask: true }
+          : {}),
       };
       if (options.initialize !== false) ledger.initialized = true;
       delete ledger.unmanagedTargets[targetId];

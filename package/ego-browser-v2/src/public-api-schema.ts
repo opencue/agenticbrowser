@@ -186,7 +186,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     name: "TaskSpace.finish",
     signature: "await task.finish({ keep })",
     summary:
-      "Finish the task: close the agent's Pages not listed in keep and give the space to the user, or close it when nothing is left open. Pages of unknown origin always stay open.",
+      "Finish the task: close the agent's Pages not listed in keep and give the space to the user, or close it when nothing is left open. Pages of unknown origin stay open. An isolated Linux space keeps its last existing tab for explicit user closure.",
     options: {
       keep: option(
         "pageRetention",

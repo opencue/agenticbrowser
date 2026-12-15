@@ -9497,6 +9497,67 @@ test("newPage rollback preserves a reused tab omitted from the scoped inventory"
   });
 });
 
+test("legacy finish lets the host remove the last closed tab without opening an anchor", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let hadPage = false;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return [...(await fixture.services.listTabs())];
+      },
+      async taskSpaceOwnership() {
+        return hadPage && fixture.tabs.size === 0 ? null : "agent";
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/temporary");
+    hadPage = true;
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, true);
+    assert.deepEqual(receipt.closedManagedLabels, [page.label]);
+    assert.equal(fixture.tabs.size, 0);
+    assert.deepEqual(calls, [], "no second whole-space lifecycle operation");
+  });
+});
+
+test("isolated finish hands back the existing result rather than creating a blank tab", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return Object.assign(await fixture.services.listTabs(), {
+          retainLastTab: true,
+        });
+      },
+    });
+    const result = await openTestPage(task, "https://example.test/result");
+    const blank = await task.newPage();
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.deepEqual(receipt.keptManagedLabels, [result.label]);
+    assert.deepEqual(receipt.closedManagedLabels, [blank.label]);
+    assert.deepEqual([...fixture.tabs.keys()], [result.targetId]);
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
+test("legacy finish closes only the known agent target when a user tab is hidden", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return (await fixture.services.listTabs()).filter(
+          (tab) => tab.targetId !== "hidden-user",
+        );
+      },
+    });
+    await openTestPage(task, "https://example.test/temporary");
+    fixture.addExternalTab("hidden-user", "https://example.test/user");
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    assert.deepEqual([...fixture.tabs.keys()], ["hidden-user"]);
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
 test("finish preserves a reused legacy newPage target absent from its baseline", async () => {
   await withFixture(async (fixture) => {
     const calls = [];
@@ -9516,6 +9577,21 @@ test("finish preserves a reused legacy newPage target absent from its baseline",
     assert.equal((await task.finish({ keep: [] })).closedSpace, false);
     assert.equal(fixture.tabs.has("hidden-user"), true);
     assert.deepEqual(calls, ["finish"]);
+  });
+});
+
+test("legacy newPage cannot exceed its budget even when origin remains unknown", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a", {
+      pageBudget: 1,
+      async createTab(url) {
+        return (await fixture.services.createTab(url)).targetId;
+      },
+    });
+    const page = await task.newPage();
+    assert.equal(page.openedBy, "unknown");
+    await assert.rejects(() => task.newPage(), /page budget/i);
+    assert.equal(fixture.tabs.size, 1);
   });
 });
 

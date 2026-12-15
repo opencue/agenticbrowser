@@ -202,14 +202,9 @@ const baseSpace = {
 };
 
 describe("the space's blank anchor tab is used, not stranded", () => {
-  for (const change of [
-    "navigate anchor",
-    "add page",
-    "after clicking close",
-    "unchanged",
-  ]) {
-    it(`guards an isolated space close: ${change}`, async () => {
-      await seed(baseSpace);
+  for (const change of ["navigate anchor", "unchanged"]) {
+    it(`guards a shared space close: ${change}`, async () => {
+      await seed({ ...baseSpace, browserContextId: undefined });
       const live = new Map([
         [
           "anchor",
@@ -221,16 +216,8 @@ describe("the space's blank anchor tab is used, not stranded", () => {
           },
         ],
       ]);
-      const addUser = () =>
-        live.set("user", {
-          type: "page",
-          targetId: "user",
-          url: "https://example.com/user",
-          browserContextId: "ctx",
-        });
       if (change === "navigate anchor")
         live.get("anchor").url = "https://example.com/user";
-      if (change === "add page") addUser();
       const calls = [];
       const api = createTaskSpacesApi({
         async call(method, params) {
@@ -240,9 +227,7 @@ describe("the space's blank anchor tab is used, not stranded", () => {
           if (method === "Target.getTargetInfo")
             return { targetInfo: live.get(params.targetId) };
           if (method === "Target.closeTarget") {
-            const success = live.delete(params.targetId);
-            if (change === "after clicking close") addUser();
-            return { success };
+            return { success: live.delete(params.targetId) };
           }
           return {};
         },
@@ -254,15 +239,50 @@ describe("the space's blank anchor tab is used, not stranded", () => {
       });
       assert.equal(receipt.closed, change === "unchanged");
       assert.ok(!calls.includes("Target.disposeBrowserContext"));
-      if (change === "navigate anchor" || change === "add page") {
+      if (change === "navigate anchor") {
         assert.ok(!calls.includes("Target.closeTarget"));
         assert.equal(live.has("anchor"), true);
       }
-      if (change === "after clicking close" || change === "add page") {
-        assert.equal(live.has("user"), true);
-      }
     });
   }
+
+  it("keeps an isolated context registered and tracks late user tabs until explicit close", async () => {
+    await seed(baseSpace);
+    const calls = [];
+    const page = (targetId, url) => ({
+      type: "page",
+      targetId,
+      url,
+      browserContextId: "ctx",
+    });
+    const live = [page("anchor", "about:blank")];
+    const api = createTaskSpacesApi({
+      async call(method) {
+        calls.push(method);
+        if (method === "Target.getTargets") return { targetInfos: live };
+        if (method === "Target.closeTarget") return { success: true };
+        return {};
+      },
+    });
+    const receipt = await api.closeTaskSpaceIfUnchanged({
+      spaceId: 1,
+      targetIds: ["anchor"],
+      blankTargetIds: ["anchor"],
+    });
+    assert.equal(receipt.closed, false);
+    assert.ok(!calls.includes("Target.closeTarget"));
+    assert.ok(!calls.includes("Target.disposeBrowserContext"));
+
+    await api.completeTaskSpace();
+    live.splice(0, 1, page("late-user", "https://example.com/unsaved"));
+    const { taskSpaces } = await api.listTaskSpaces();
+    assert.deepEqual(taskSpaces[0].targetIds, ["late-user"]);
+    assert.equal(taskSpaces[0].ownership, "user");
+    assert.ok(!calls.includes("Target.createTarget"));
+    assert.ok(!calls.includes("Target.disposeBrowserContext"));
+    assert.equal((await api.closeTaskSpace()).done, true);
+    assert.ok(calls.includes("Target.disposeBrowserContext"));
+  });
 
   it("does not take over a finished task space without an explicit claim", async () => {
     await seed({ ...baseSpace, ownership: "user" });

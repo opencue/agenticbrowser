@@ -349,13 +349,7 @@ export function createTaskSpacesApi(
   async function guardedTargetsMatch(space, guard) {
     const live = await livePageTargets();
     const expected = new Set(guard.targetIds);
-    const scoped = space.browserContextId
-      ? [...live.values()]
-          .filter(
-            (target) => target.browserContextId === space.browserContextId,
-          )
-          .map((target) => target.targetId)
-      : space.targetIds || [];
+    const scoped = space.targetIds || [];
     return (
       expected.size > 0 &&
       expected.size === scoped.length &&
@@ -367,7 +361,15 @@ export function createTaskSpacesApi(
   }
 
   async function removeSpace(state, space, guard) {
-    if (guard && !(await guardedTargetsMatch(space, guard))) return false;
+    // CDP cannot dispose a context conditional on its target set. Automated
+    // finish keeps the last existing tab instead; only explicit close can
+    // dispose the entire context.
+    if (
+      guard &&
+      (space.browserContextId || !(await guardedTargetsMatch(space, guard)))
+    ) {
+      return false;
+    }
     const ids = guard?.targetIds ?? space.targetIds;
     const blankIds = new Set(guard?.blankTargetIds);
     const changed = new Error("Task space tabs changed");
@@ -395,19 +397,6 @@ export function createTaskSpacesApi(
       throw error;
     });
     if (!failed) return false;
-    if (guard && space.browserContextId) {
-      const live = await livePageTargets();
-      const remaining = [...live.values()]
-        .filter((target) => target.browserContextId === space.browserContextId)
-        .map((target) => target.targetId);
-      if (remaining.length) {
-        // A page opened during cleanup must not be swept by context disposal.
-        space.targetIds = remaining;
-        space.activeTargetId = remaining[0];
-        await writeState(state);
-        return false;
-      }
-    }
     if (failed.length > 0) {
       const live = await livePageTargets().catch(() => null);
       const remaining = live ? failed.filter((id) => live.has(id)) : failed;
@@ -420,10 +409,7 @@ export function createTaskSpacesApi(
         return false;
       }
     }
-    // CDP cannot dispose a context conditional on its target set. A protected
-    // finish closes only the verified targets; Chrome reclaims the now-unused
-    // context at shutdown. Explicit legacy whole-space closure still disposes.
-    if (!guard && space.browserContextId) {
+    if (space.browserContextId) {
       await disposeContext(space.browserContextId);
     }
     state.spaces = state.spaces.filter((candidate) => candidate !== space);
@@ -709,8 +695,23 @@ export function createTaskSpacesApi(
     let changed = false;
 
     for (const space of state.spaces) {
-      const kept = (space.targetIds || []).filter((id) => live.has(id));
-      if (kept.length !== (space.targetIds || []).length) {
+      const tracked = space.targetIds || [];
+      const kept = tracked.filter((id) => live.has(id));
+      if (space.browserContextId) {
+        const alreadyKept = new Set(kept);
+        for (const [id, target] of live) {
+          if (
+            target.browserContextId === space.browserContextId &&
+            !alreadyKept.has(id)
+          ) {
+            kept.push(id);
+          }
+        }
+      }
+      if (
+        kept.length !== tracked.length ||
+        kept.some((id, i) => id !== tracked[i])
+      ) {
         space.targetIds = kept;
         changed = true;
       }
@@ -751,7 +752,11 @@ export function createTaskSpacesApi(
       // closeTaskSpace disposes one. Dropping the record alone would strand a
       // live context holding a full cookie copy until the browser restarts.
       for (const space of state.spaces) {
-        if (space.targetIds.length === 0 && space.browserContextId) {
+        if (
+          space.targetIds.length === 0 &&
+          space.pendingFirstTab !== true &&
+          space.browserContextId
+        ) {
           await disposeContext(space.browserContextId);
         }
       }

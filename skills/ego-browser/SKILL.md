@@ -5,7 +5,7 @@ description: >-
   app, including opening URLs, filling forms, running login flows, taking
   screenshots, scraping data, or debugging browser UI with Ego Lite.
 metadata:
-  version: "2.3.0-linux.2"
+  version: "2.3.0-linux.3"
   date: "2026-11-23"
   platform: "linux-windows-port"
 ---
@@ -584,8 +584,11 @@ and ending a reply".
 User-created and unknown-origin tabs are protected; if any remain, `keep: []`
 does not close the whole space, and the script output says so. Tabs you kept in
 an earlier reply stay yours after a claim and do not block closing. The blank
-tab that `page.close()` leaves when it closes the last Page is SDK-owned and
-never blocks closing. Do not close unwanted Pages one by one at completion; list
+tab that `page.close()` leaves when it closes the last Page is SDK-owned. In an
+opt-in isolated Linux space, `finish()` hands back the last existing tab
+instead of disposing the browser context automatically; the user can close
+the space explicitly. No replacement blank tab is opened by that handoff.
+Do not close unwanted Pages one by one at completion; list
 the Pages to keep instead. Do not call `finish()` when the task stops for user
 control or an error.
 

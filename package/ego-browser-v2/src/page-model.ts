@@ -475,15 +475,7 @@ type LedgerPort = {
     spaceId: number,
     targetId: string,
   ): Promise<ManagedPage>;
-  addPage(
-    spaceId: number,
-    targetId: string,
-    options?: {
-      openedBy?: PageOrigin;
-      initialize?: boolean;
-      discovered?: boolean;
-    },
-  ): Promise<ManagedPage>;
+  addPage: PageLedgerStore["addPage"];
   getPage(spaceId: number, label: string): Promise<ManagedPage>;
   setPageRefs(
     spaceId: number,
@@ -522,7 +514,11 @@ type RuntimeTab = {
   openerId?: string;
 };
 
-type RuntimeTabInventory = RuntimeTab[] & { verifiedScope?: boolean };
+type RuntimeTabInventory = RuntimeTab[] & {
+  verifiedScope?: boolean;
+  retainLastTab?: boolean;
+};
+type PageClosePolicy = "replace-last" | "keep-last" | "allow-last";
 type CreatedTab = { targetId: string; created?: boolean };
 type FinishCloseGuard = {
   spaceId: number;
@@ -949,6 +945,7 @@ const initializeCreatedSpaceToken = Symbol("initializeCreatedSpace");
 const rollbackCreatedTaskSpaceToken = Symbol("rollbackCreatedTaskSpace");
 const legacyHandoffToken = Symbol("legacyHandoff");
 const legacyFinishToken = Symbol("legacyFinish");
+const closePageWithPolicyToken = Symbol("closePageWithPolicy");
 const describeMissingPageToken = Symbol("describeMissingPage");
 const finishedTaskToken = Symbol("finishedTask");
 const taskSignalToken = Symbol("taskSignal");
@@ -1025,7 +1022,10 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     const result = await invokeEgo("task.newPage", () =>
       browserEgo().createTab(url),
     );
-    const targetId = result?.targetId || result?.result?.targetId;
+    const targetId =
+      typeof result === "string"
+        ? result
+        : result?.targetId || result?.result?.targetId;
     if (typeof targetId !== "string" || targetId.length === 0) {
       throw new Error("task.newPage returned no targetId");
     }
@@ -1047,6 +1047,7 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     if (typeof result?.verifiedScope === "boolean") {
       tabs.verifiedScope = result.verifiedScope;
     }
+    if (result?.retainLastTab === true) tabs.retainLastTab = true;
     return tabs;
   },
   async browserTabIds() {
@@ -1895,13 +1896,6 @@ class TaskSpace {
             page.openedBy === "agent" && !keepLabels.has(label),
         )
         .map(([label]) => label);
-      const closedManagedLabelSet = new Set(labelsToClose);
-      const keptManagedLabels = Object.keys(ledger.pages).filter(
-        (label) => !closedManagedLabelSet.has(label),
-      );
-      const userLabels = keptManagedLabels.filter(
-        (label) => ledger.pages[label].openedBy !== "agent",
-      );
       // Unmanaged tabs the SDK opened itself (the blank anchor page.close()
       // leaves behind) belong to the agent: they are closed, not protected.
       const agentUnmanagedTargets = tabs
@@ -1920,7 +1914,7 @@ class TaskSpace {
       const hasProtectedTabs =
         !completeInventory ||
         ledger.userControlPending ||
-        userLabels.length > 0 ||
+        Object.values(ledger.pages).some((page) => page.openedBy !== "agent") ||
         preservedUnmanagedCount > 0 ||
         Object.values(ledger.unmanagedTargets).includes("unknown");
       const keepsNothing = options.keep !== "all" && options.keep.length === 0;
@@ -1930,6 +1924,7 @@ class TaskSpace {
       if (
         nothingLeft &&
         !hasProtectedTabs &&
+        !tabs.retainLastTab &&
         tabs.verifiedScope === true &&
         (await this.#services.closeTaskSpaceIfUnchanged({
           spaceId: this.spaceId,
@@ -1948,11 +1943,61 @@ class TaskSpace {
         };
       }
 
+      // Old native apps can end a space by closing its last tab. Close only
+      // exact agent targets, without creating an anchor or bulk-closing
+      // unlisted tabs. An isolated context, in contrast, must stay registered
+      // with its last existing tab until the user explicitly closes it.
+      const allowLastClose = nothingLeft && tabs.verifiedScope === undefined;
+      const closePolicy = tabs.retainLastTab
+        ? "keep-last"
+        : allowLastClose
+          ? "allow-last"
+          : "replace-last";
+      if (closePolicy === "keep-last") {
+        // Make an existing result the last candidate rather than retaining
+        // an old blank anchor or a more recently opened blank Page.
+        await this.#closeAgentUnmanagedTabs(agentUnmanagedTargets);
+        const result =
+          tabs.find(
+            (tab) => tab.active && tab.url && tab.url !== "about:blank",
+          ) ?? tabs.find((tab) => tab.url && tab.url !== "about:blank");
+        const last = labelsToClose.findIndex(
+          (label) => ledger.pages[label].targetId === result?.targetId,
+        );
+        if (last !== -1) labelsToClose.push(...labelsToClose.splice(last, 1));
+      }
+      const closedManagedLabels: string[] = [];
       for (const label of labelsToClose) {
         // Canonical labels only: a legacy adopt alias must not redirect this.
-        await new Page(this, label, this.#services).close();
+        const page = new Page(this, label, this.#services);
+        if (await page[closePageWithPolicyToken](closePolicy)) {
+          closedManagedLabels.push(label);
+        }
       }
-      await this.#closeAgentUnmanagedTabs(agentUnmanagedTargets);
+      if (closePolicy !== "keep-last") {
+        await this.#closeAgentUnmanagedTabs(
+          agentUnmanagedTargets,
+          closePolicy === "allow-last",
+        );
+      }
+      if (
+        closePolicy === "allow-last" &&
+        (await this.#services.taskSpaceOwnership?.(this.spaceId)) === null
+      ) {
+        recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
+        await this.#discardTerminalState();
+        return {
+          spaceId: this.spaceId,
+          closedSpace: true,
+          keptManagedLabels: [],
+          closedManagedLabels,
+          preservedUnmanagedCount,
+        };
+      }
+      const closedManagedLabelSet = new Set(closedManagedLabels);
+      const keptManagedLabels = Object.keys(ledger.pages).filter(
+        (label) => !closedManagedLabelSet.has(label),
+      );
       await this.#services.completeTaskSpace();
       // The round-end status line reports what stayed open, user Pages
       // marked, so finish() itself prints nothing here.
@@ -1969,7 +2014,7 @@ class TaskSpace {
         spaceId: this.spaceId,
         closedSpace: false,
         keptManagedLabels,
-        closedManagedLabels: labelsToClose,
+        closedManagedLabels,
         preservedUnmanagedCount,
       };
     });
@@ -1980,7 +2025,10 @@ class TaskSpace {
    * needs. A tab that is the last one in the space stays: closing it would
    * destroy the space the caller chose to keep. Returns the tabs left open.
    */
-  async #closeAgentUnmanagedTabs(targetIds: string[]): Promise<string[]> {
+  async #closeAgentUnmanagedTabs(
+    targetIds: string[],
+    allowLastClose = false,
+  ): Promise<string[]> {
     if (targetIds.length === 0) return [];
     const leftOpen: string[] = [];
     const observed = new Set(
@@ -1994,7 +2042,10 @@ class TaskSpace {
         leftOpen.push(targetId);
         continue;
       }
-      if (!current.some((tab) => tab.targetId !== targetId)) {
+      if (
+        !allowLastClose &&
+        !current.some((tab) => tab.targetId !== targetId)
+      ) {
         leftOpen.push(targetId);
         continue;
       }
@@ -2251,8 +2302,9 @@ class TaskSpace {
       const createdTab = await this.#services.createTab("about:blank");
       const targetId =
         typeof createdTab === "string" ? createdTab : createdTab.targetId;
-      const fresh =
-        typeof createdTab !== "string" && createdTab.created === true;
+      const creation =
+        typeof createdTab === "string" ? undefined : createdTab.created;
+      const fresh = creation === true;
       this.#services.setPreferredTarget(targetId);
       const existingManaged = Object.entries(ledger.pages).find(
         ([, page]) => page.targetId === targetId,
@@ -2271,6 +2323,9 @@ class TaskSpace {
             ledger.unmanagedTargets?.[targetId] === "agent"
               ? "agent"
               : "unknown",
+          // A legacy createTab can omit provenance even for new tabs. Charge
+          // the request without allowing finish() to close an unknown tab.
+          countAgainstBudget: !existedBeforeCreate && creation === undefined,
           initialize: ledger.initialized,
         });
       } catch (error) {
@@ -3760,8 +3815,12 @@ class Page {
   }
 
   async close(): Promise<void> {
+    await this[closePageWithPolicyToken]("replace-last");
+  }
+
+  async [closePageWithPolicyToken](policy: PageClosePolicy): Promise<boolean> {
     const page = await this.#resolve();
-    await this.#services.gate.withSpace(
+    return this.#services.gate.withSpace(
       this.spaceId,
       async () => {
         this.#assertTaskOpen();
@@ -3780,7 +3839,8 @@ class Page {
           this.#services.pageRefs.clear(page.targetId);
           throw new Error(`page ${this.label} was closed`);
         }
-        if (tabs.length <= 1) {
+        if (tabs.length <= 1 && policy === "keep-last") return false;
+        if (tabs.length <= 1 && policy === "replace-last") {
           // ego lite destroys a task space when its last tab closes, so open a
           // blank anchor first. It is SDK-owned: recording it as an agent-origin
           // unmanaged tab keeps reconcile from adopting it as a managed Page and
@@ -3831,6 +3891,7 @@ class Page {
         this.#services.pageRefs.clear(page.targetId);
         await this.#services.ledger.closePage(this.spaceId, this.label);
         removeRoundStatusPage(this.spaceId, this.label);
+        return true;
       },
       { signal: this.#control },
     );
@@ -5593,7 +5654,7 @@ function pageBudgetError(
     const title = compactPageTitle(tab?.title || tab?.url || "untitled");
     return `  ${label.padEnd(6)} ${JSON.stringify(title)}${tab?.active ? " active" : ""}`;
   });
-  const suggestion = entries[0]?.[0] || "p1";
+  const suggestion = entries.find(([, page]) => page.openedBy === "agent")?.[0];
   return new PageBudgetError(
     task.id,
     limit,
@@ -5602,8 +5663,14 @@ function pageBudgetError(
       "",
       ...lines,
       "",
-      `Reuse: await task.page('${suggestion}').goto(url)`,
-      `Close: await task.page('${suggestion}').close()`,
+      ...(suggestion
+        ? [
+            `Reuse: await task.page('${suggestion}').goto(url)`,
+            `Close: await task.page('${suggestion}').close()`,
+          ]
+        : [
+            "Inspect task.tabs(); this host did not verify ownership of these tabs.",
+          ]),
     ].join("\n"),
   );
 }
@@ -5623,7 +5690,7 @@ function blankTabIds(tabs: RuntimeTab[]): string[] {
     .map((tab) => tab.targetId);
 }
 
-/** Pages that count against the budget: those the agent opened in this task. */
+/** Pages charged to the current task, independent of cleanup authority. */
 function budgetedPageCount(ledger: PageLedger): number {
   return Object.values(ledger.pages).filter((page) => page.createdInTask)
     .length;
