@@ -155,19 +155,22 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   }
 
   function trackPopups(
-    targets: Pick<CdpPageTarget, "targetId" | "openerId">[],
+    targets: Pick<CdpPageTarget, "targetId" | "openerId" | "openerFrameId">[],
   ): void {
-    const pending = targets.filter((tab) => tab.openerId !== undefined);
+    const pending = targets.filter((tab) => tab.openerId || tab.openerFrameId);
     // CDP does not promise that an opener precedes its child in the list.
     let updated = true;
     while (updated) {
       updated = false;
-      for (const { targetId, openerId } of pending) {
-        if (!openerId || deps.spaceManager.spaceIdForTarget(targetId) !== null)
-          continue;
-        const owner =
-          deps.spaceManager.spaceIdForTarget(openerId) ??
-          closingOpeners.get(openerId);
+      for (const { targetId, openerId, openerFrameId } of pending) {
+        if (deps.spaceManager.spaceIdForTarget(targetId) !== null) continue;
+        const ownerFor = (id?: string) =>
+          id
+            ? (deps.spaceManager.spaceIdForTarget(id) ?? closingOpeners.get(id))
+            : undefined;
+        // Chrome may replace openerId with a living ancestor. The original
+        // main-frame token still identifies the opener after it closes.
+        const owner = ownerFor(openerFrameId) ?? ownerFor(openerId);
         if (owner !== undefined && deps.spaceManager.get(owner)) {
           deps.spaceManager.trackPopup(targetId, owner);
           updated = true;
@@ -509,6 +512,44 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         .catch(() => undefined);
       return info?.targetInfo?.url === "about:blank";
     };
+    const requestBlankClose = async (targetId: string) => {
+      const sessionId = await cdp.attach(targetId).catch(() => undefined);
+      if (!sessionId) return false;
+      try {
+        const { frameTree } = await cdp.send(
+          "Page.getFrameTree",
+          {},
+          sessionId,
+        );
+        const { executionContextId } = await cdp.send(
+          "Page.createIsolatedWorld",
+          { frameId: frameTree.frame.id, worldName: "ego.finish.guard" },
+          sessionId,
+        );
+        if (!Number.isSafeInteger(executionContextId) || !scopeMatches())
+          return false;
+        // Compare and close in one renderer task, not two browser commands.
+        const reply = await cdp
+          .send(
+            "Runtime.evaluate",
+            {
+              contextId: executionContextId,
+              expression:
+                'location.href === "about:blank" && (window.close(), window.closed)',
+              returnByValue: true,
+            },
+            sessionId,
+          )
+          .catch(() => undefined);
+        return reply?.result?.value !== false;
+      } catch {
+        return false;
+      } finally {
+        await cdp
+          .send("Target.detachFromTarget", { sessionId })
+          .catch(() => {});
+      }
+    };
     if (!scopeMatches()) return false;
     const stopWatching = cdp.onEvent((msg) => {
       if (
@@ -520,6 +561,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       if (tab?.type === "page" && typeof tab.targetId === "string")
         trackPopups([tab]);
     });
+    let verificationSession: string | undefined;
     try {
       // Observe a popup even if a concurrent bulk list is incomplete. A space
       // that never contained a tab has no opener to watch.
@@ -529,12 +571,20 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
       for (const targetId of blanks) {
         if (!(await isBlank(targetId))) return false;
       }
-      for (const targetId of expected) {
+      for (const targetId of [
+        ...blanks,
+        ...[...expected].filter((id) => !blanks.has(id)),
+      ]) {
+        if (!(await inventoryMatches())) return false;
         if (blanks.has(targetId) && !(await isBlank(targetId))) return false;
-        if (!(await inventoryMatches()) || !scopeMatches()) return false;
+        if (!scopeMatches()) return false;
         // Keep attribution across failed or partial inventories and retries.
         closingOpeners.set(targetId, spaceId);
-        await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+        if (blanks.has(targetId)) {
+          if (!(await requestBlankClose(targetId))) return false;
+        } else {
+          await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+        }
         // An acknowledgement or a missing entry in a bulk list isn't proof.
         const deadline = Date.now() + 500;
         while (!(await targetIsGone(cdp, targetId))) {
@@ -545,10 +595,32 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         expected.delete(targetId);
       }
       if (!(await inventoryMatches()) || !scopeMatches()) return false;
+      if ([...closingOpeners.values()].includes(spaceId)) {
+        // Discovery on a fresh browser session replays existing pages before
+        // replying, even when the ordinary list or the root events lag.
+        const attached = await cdp.send("Target.attachToBrowserTarget");
+        if (typeof attached?.sessionId !== "string" || !attached.sessionId)
+          return false;
+        verificationSession = attached.sessionId;
+        await cdp.send(
+          "Target.setDiscoverTargets",
+          {
+            discover: true,
+            filter: [{ type: "page" }],
+          },
+          verificationSession,
+        );
+      }
+      if (!scopeMatches()) return false;
       removeClosedSpace(spaceId, reason);
       return true;
     } finally {
       stopWatching();
+      if (verificationSession) {
+        await cdp
+          .send("Target.detachFromTarget", { sessionId: verificationSession })
+          .catch(() => {});
+      }
     }
   }
 

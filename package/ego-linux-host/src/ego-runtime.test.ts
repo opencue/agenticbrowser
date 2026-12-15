@@ -31,6 +31,40 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
     },
     async send(method: string, params?: object, sessionId?: string) {
       fake.calls.push({ method, params, sessionId });
+      if (method === "Target.attachToBrowserTarget") {
+        return { sessionId: "close-check" };
+      }
+      if (
+        method === "Target.setDiscoverTargets" &&
+        sessionId === "close-check"
+      ) {
+        for (const targetInfo of fake.targets) {
+          fake.deliverMessage({
+            method: "Target.targetCreated",
+            params: { targetInfo },
+            sessionId,
+          });
+        }
+      }
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: { frame: { id: sessionId?.slice("session-".length) } },
+        };
+      }
+      if (method === "Page.createIsolatedWorld")
+        return { executionContextId: 1 };
+      if (method === "Runtime.evaluate" && sessionId?.startsWith("session-")) {
+        const targetId = sessionId.slice("session-".length);
+        const target = fake.targets.find((tab) => tab.targetId === targetId);
+        const closed = target?.url === "about:blank";
+        if (closed) {
+          fake.closedTargets.push(targetId);
+          fake.targets = fake.targets.filter(
+            (tab) => tab.targetId !== targetId,
+          );
+        }
+        return { result: { value: closed } };
+      }
       if (method === "Target.closeTarget") {
         const tid = (params as { targetId?: string })?.targetId;
         if (tid) fake.closedTargets.push(tid);
@@ -742,6 +776,74 @@ for (const outcome of ["partial", "failed"] as const) {
     assert.deepEqual(sm.get(space.id)?.targetIds, ["late-popup"]);
   });
 }
+
+test("guarded finish cannot close a navigated anchor from a stale direct reply", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("navigated-anchor");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  const { send } = fakeCdp;
+  let probes = 0;
+  fakeCdp.send = async (method, ...args) => {
+    const result = await send(method, ...args);
+    if (method === "Target.getTargetInfo" && ++probes === 2) {
+      const stale = { ...result.targetInfo };
+      fakeCdp.targets[0].url = "https://example.test/unsaved";
+      return { targetInfo: stale };
+    }
+    return result;
+  };
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [targetId],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(sm.get(space.id)?.targetIds, [targetId]);
+  assert.deepEqual(fakeCdp.closedTargets, []);
+});
+
+test("final discovery replays a popup after its opener has closed", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("late-popup-replay");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  const { send, listPageTargets } = fakeCdp;
+  fakeCdp.send = async (method, ...args) => {
+    const result = await send(method, ...args);
+    if (method === "Target.closeTarget") {
+      // Replaying the event later no longer has the live openerId.
+      fakeCdp.targets.push({
+        targetId: "late-popup",
+        title: "",
+        url: "https://example.test/work",
+        type: "page",
+        openerFrameId: targetId,
+      });
+    }
+    return result;
+  };
+  fakeCdp.listPageTargets = async () =>
+    fakeCdp.closedTargets.length > 0 ? [] : listPageTargets();
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(sm.get(space.id)?.targetIds, ["late-popup"]);
+  assert.ok(
+    fakeCdp.calls.some(
+      ({ method, params }) =>
+        method === "Target.detachFromTarget" &&
+        (params as { sessionId?: string })?.sessionId === "close-check",
+    ),
+  );
+});
 
 for (const mode of ["guarded", "explicit", "prune"] as const) {
   test(`${mode} close keeps a late popup registered across retries`, async () => {

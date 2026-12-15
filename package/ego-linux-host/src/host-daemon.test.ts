@@ -220,6 +220,7 @@ test("dashboard sweep and explicit close retain a live tab after close is acknow
       }),
       connectCdp: async () => ({
         async send(method: string) {
+          if (method === "Target.attachToBrowserTarget") return { sessionId: "close-check" };
           if (method === "Target.closeTarget") {
             closeCalls++;
             if (!pending) alive = false;

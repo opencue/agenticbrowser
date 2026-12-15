@@ -15,6 +15,7 @@ export type CdpPageTarget = {
   url: string;
   type: string;
   openerId?: string;
+  openerFrameId?: string;
 };
 
 export type CdpBridge = {
@@ -133,10 +134,7 @@ export function createCdpSession(
   ): Promise<any> {
     if (disposed) {
       return Promise.reject(
-        makeEgoError(
-          "EGO_CDP_CHANNEL_UNAVAILABLE",
-          "CDP session is closed",
-        ),
+        makeEgoError("EGO_CDP_CHANNEL_UNAVAILABLE", "CDP session is closed"),
       );
     }
     const id = nextId++;
@@ -264,6 +262,7 @@ function wrapSessionAsBridge(
         url?: string;
         type?: string;
         openerId?: string;
+        openerFrameId?: string;
       }>;
       return infos
         .filter((t) => t.type === "page")
@@ -273,6 +272,9 @@ function wrapSessionAsBridge(
           url: String(t.url ?? ""),
           type: String(t.type ?? "page"),
           ...(typeof t.openerId === "string" ? { openerId: t.openerId } : {}),
+          ...(typeof t.openerFrameId === "string"
+            ? { openerFrameId: t.openerFrameId }
+            : {}),
         }));
     },
     async createTarget(url: string) {
@@ -410,10 +412,7 @@ export async function connectCdp(
 
   ws.addEventListener("close", () => {
     session.dispose(
-      makeEgoError(
-        "EGO_CDP_CHANNEL_UNAVAILABLE",
-        "CDP WebSocket closed",
-      ),
+      makeEgoError("EGO_CDP_CHANNEL_UNAVAILABLE", "CDP WebSocket closed"),
     );
   });
 
