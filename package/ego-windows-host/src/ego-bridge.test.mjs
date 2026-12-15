@@ -73,6 +73,22 @@ function hostHandler(targets = []) {
       assert.equal(params.frameId, sessions.get(sessionId));
       return { executionContextId: 1 };
     }
+    if (method === "DOM.getDocument") {
+      assert.deepEqual(params, { depth: 2, pierce: true });
+      const target = targets.find(
+        (t) => t.targetId === sessions.get(sessionId),
+      );
+      const head = { nodeName: "HEAD" };
+      const body = {
+        nodeName: "BODY",
+        ...(target?.closedShadow
+          ? { shadowRoots: [{ shadowRootType: "closed" }] }
+          : {}),
+      };
+      return {
+        root: { children: [{ nodeName: "HTML", children: [head, body] }] },
+      };
+    }
     if (method === "Runtime.evaluate") {
       assert.match(
         params.expression,
@@ -411,23 +427,26 @@ test("guarded finish cannot close an anchor after a stale direct URL reply", asy
   });
 });
 
-test("guarded finish preserves a populated about:blank document", async () => {
-  await withBridge(async ({ ego, registry, targets }) => {
-    const { id } = await selectFreshSpace(ego);
-    const [anchor] = registry.get(id).targetIds;
-    targets[0].title = "unsaved draft";
-    assert.deepEqual(
-      await ego.closeTaskSpaceIfUnchanged({
-        spaceId: id,
-        targetIds: [anchor],
-        blankTargetIds: [anchor],
-      }),
-      { closed: false },
-    );
-    assert.deepEqual(registry.get(id).targetIds, [anchor]);
-    assert.equal(targets[0].title, "unsaved draft");
+for (const content of ["light DOM", "closed shadow DOM"]) {
+  test(`guarded finish preserves about:blank with ${content}`, async () => {
+    await withBridge(async ({ ego, registry, targets }) => {
+      const { id } = await selectFreshSpace(ego);
+      const [anchor] = registry.get(id).targetIds;
+      if (content === "light DOM") targets[0].title = "unsaved draft";
+      else targets[0].closedShadow = true;
+      assert.deepEqual(
+        await ego.closeTaskSpaceIfUnchanged({
+          spaceId: id,
+          targetIds: [anchor],
+          blankTargetIds: [anchor],
+        }),
+        { closed: false },
+      );
+      assert.deepEqual(registry.get(id).targetIds, [anchor]);
+      assert.equal(targets[0].targetId, anchor);
+    });
   });
-});
+}
 
 test("malformed finish guards cannot close tabs or remove an empty space", async () => {
   await withBridge(async ({ ego, hostConnection, registry }) => {

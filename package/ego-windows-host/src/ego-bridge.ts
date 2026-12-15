@@ -156,6 +156,21 @@ export function createEgoBridge(options: BridgeOptions) {
         { frameId: frameTree.frame.id, worldName: "ego.finish.guard" },
         sessionId,
       );
+      // The DOM domain can see closed shadow roots that page JS cannot.
+      const { root } = await hostConnection.request(
+        "DOM.getDocument",
+        { depth: 2, pierce: true },
+        sessionId,
+      );
+      const html = root?.children?.[0];
+      const [head, body] = html?.children ?? [];
+      if (
+        html?.nodeName !== "HTML" ||
+        head?.nodeName !== "HEAD" ||
+        body?.nodeName !== "BODY" ||
+        [html, head, body].some((node) => node.shadowRoots?.length)
+      )
+        return false;
       if (!Number.isSafeInteger(executionContextId) || !scopeMatches()) {
         return false;
       }
@@ -172,6 +187,7 @@ export function createEgoBridge(options: BridgeOptions) {
               document.documentElement.childNodes.length === 2 &&
               document.head?.attributes.length === 0 && !document.head.hasChildNodes() &&
               document.body?.attributes.length === 0 && !document.body.hasChildNodes() &&
+              !document.documentElement.shadowRoot && !document.head.shadowRoot && !document.body.shadowRoot &&
               document.adoptedStyleSheets.length === 0 &&
               (window.close(), window.closed)`,
             returnByValue: true,
