@@ -267,6 +267,65 @@ test("dashboard sweep and explicit close retain a live tab after close is acknow
   });
 });
 
+test("snapshot attaches to a popup newly attributed during reconciliation", async () => {
+  await withTempDir(async (dir) => {
+    const config = testConfig(dir);
+    const attached: string[] = [];
+    let popped = false;
+    const daemon = await startDaemon({
+      config,
+      ensureChrome: async () => ({
+        pid: null,
+        cdpPort: config.cdpPort,
+        userDataDir: config.userDataDir,
+        async kill() {},
+      }),
+      connectCdp: async () => ({
+        async send(method: string) {
+          if (method === "Target.getTargetInfo") {
+            throw new Error(
+              "CDP error for Target.getTargetInfo: No target with given id found",
+            );
+          }
+          if (method === "Accessibility.getFullAXTree") return { nodes: [] };
+          return {};
+        },
+        async createTarget() {
+          popped = true;
+          return "opener";
+        },
+        async listPageTargets() {
+          if (!popped) return [];
+          return [
+            {
+              targetId: "popup",
+              openerFrameId: "opener",
+              type: "page" as const,
+              url: "https://example.test/",
+              title: "",
+            },
+          ];
+        },
+        sendRaw() {},
+        onEvent() { return () => {}; },
+        async attach(targetId: string) {
+          attached.push(targetId);
+          return "popup-session";
+        },
+        async close() {},
+      }),
+    });
+    try {
+      await rpcCall(daemon.socketPath, "ego.createTaskSpace", { name: "popup" });
+      await rpcCall(daemon.socketPath, "ego.createTab");
+      await rpcCall(daemon.socketPath, "ego.snapshot");
+      assert.deepEqual(attached, ["popup"]);
+    } finally {
+      await daemon.close();
+    }
+  });
+});
+
 test("daemon rejects unknown methods", async () => {
   await withTempDir(async (dir) => {
     const daemon = await startDaemon({

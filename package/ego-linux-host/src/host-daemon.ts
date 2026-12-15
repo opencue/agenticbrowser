@@ -229,8 +229,18 @@ export async function startDaemon(
 
   const ensureSession = async (): Promise<string> => {
     const bridge = getCdp();
-    const allowed = new Set(spaceManager.targetsForSelected());
+    const selectedId = spaceManager.selected()?.id;
+    const stillSelected = () =>
+      spaceManager.selected()?.id === selectedId &&
+      !spaceManager.isPageControlBlocked();
+    const selectionChanged = () =>
+      makeEgoError(
+        "EGO_OPERATION_FAILED",
+        "Task space selection or control changed while attaching. Try again.",
+      );
     const pages = await runtime.listReconciledTabs();
+    if (!stillSelected()) throw selectionChanged();
+    const allowed = new Set(spaceManager.targetsForSelected());
     const inSpace = pages.filter((p) => allowed.has(p.targetId));
     const activeId = spaceManager.activeTargetForSelected();
     const active =
@@ -241,7 +251,17 @@ export async function startDaemon(
         "no tab in selected task space to attach",
       );
     }
-    return bridge.attach(active.targetId);
+    const sessionId = await bridge.attach(active.targetId);
+    if (
+      !stillSelected() ||
+      !spaceManager.targetsForSelected().includes(active.targetId)
+    ) {
+      await bridge
+        .send("Target.detachFromTarget", { sessionId })
+        .catch(() => {});
+      throw selectionChanged();
+    }
+    return sessionId;
   };
 
   const runtime = createEgoRuntime({

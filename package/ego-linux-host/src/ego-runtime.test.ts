@@ -54,6 +54,22 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
       }
       if (method === "Page.createIsolatedWorld")
         return { executionContextId: 1 };
+      if (method === "DOM.getDocument") {
+        assert.deepEqual(params, { depth: 2, pierce: true });
+        const target = fake.targets.find(
+          (tab) => `session-${tab.targetId}` === sessionId,
+        ) as (CdpPageTarget & { closedShadow?: boolean }) | undefined;
+        const head = { nodeName: "HEAD" };
+        const body = {
+          nodeName: "BODY",
+          ...(target?.closedShadow
+            ? { shadowRoots: [{ shadowRootType: "closed" }] }
+            : {}),
+        };
+        return {
+          root: { children: [{ nodeName: "HTML", children: [head, body] }] },
+        };
+      }
       if (method === "Runtime.evaluate" && sessionId?.startsWith("session-")) {
         const targetId = sessionId.slice("session-".length);
         const target = fake.targets.find((tab) => tab.targetId === targetId);
@@ -810,23 +826,26 @@ test("guarded finish cannot close a navigated anchor from a stale direct reply",
   assert.deepEqual(fakeCdp.closedTargets, []);
 });
 
-test("guarded finish preserves a populated about:blank document", async () => {
-  const { sm, fakeCdp, runtime } = setup();
-  const space = sm.createAgentSpace("unsaved-anchor");
-  sm.use(space.id);
-  const { targetId } = await runtime.handle("createTab");
-  fakeCdp.targets[0].title = "unsaved draft";
-  assert.deepEqual(
-    await runtime.handle("closeTaskSpaceIfUnchanged", {
-      spaceId: space.id,
-      targetIds: [targetId],
-      blankTargetIds: [targetId],
-    }),
-    { closed: false },
-  );
-  assert.deepEqual(sm.get(space.id)?.targetIds, [targetId]);
-  assert.deepEqual(fakeCdp.closedTargets, []);
-});
+for (const content of ["light DOM", "closed shadow DOM"]) {
+  test(`guarded finish preserves about:blank with ${content}`, async () => {
+    const { sm, fakeCdp, runtime } = setup();
+    const space = sm.createAgentSpace("unsaved-anchor");
+    sm.use(space.id);
+    const { targetId } = await runtime.handle("createTab");
+    if (content === "light DOM") fakeCdp.targets[0].title = "unsaved draft";
+    else Object.assign(fakeCdp.targets[0], { closedShadow: true });
+    assert.deepEqual(
+      await runtime.handle("closeTaskSpaceIfUnchanged", {
+        spaceId: space.id,
+        targetIds: [targetId],
+        blankTargetIds: [targetId],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(sm.get(space.id)?.targetIds, [targetId]);
+    assert.deepEqual(fakeCdp.closedTargets, []);
+  });
+}
 
 for (const source of [
   "replay",
