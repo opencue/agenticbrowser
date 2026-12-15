@@ -106,13 +106,16 @@ export function createEgoBridge(options: BridgeOptions) {
   const hasOutstandingCreate = (spaceId: number) =>
     registry.hasPendingCreations(spaceId);
 
-  async function targetIsGone(targetId: string): Promise<boolean> {
+  async function targetIsGone(
+    targetId: string,
+    timeoutMs = 750,
+  ): Promise<boolean> {
     try {
       await hostConnection.request(
         "Target.getTargetInfo",
         { targetId },
         undefined,
-        750,
+        timeoutMs,
       );
     } catch (error) {
       return (
@@ -125,13 +128,21 @@ export function createEgoBridge(options: BridgeOptions) {
 
   async function confirmTargetClosed(targetId: string): Promise<boolean> {
     // Both close paths can return before the tab is gone.
-    const deadline = Date.now() + 500;
-    while (!(await targetIsGone(targetId))) {
-      if (Date.now() >= deadline) return false;
+    const deadline = performance.now() + 500;
+    while (performance.now() < deadline) {
+      if (
+        await targetIsGone(
+          targetId,
+          Math.max(1, Math.ceil(deadline - performance.now())),
+        )
+      ) {
+        registry.untrackTarget(targetId);
+        return true;
+      }
+      if (performance.now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    registry.untrackTarget(targetId);
-    return true;
+    return false;
   }
 
   async function closeTrackedTarget(targetId: string): Promise<boolean> {
@@ -145,17 +156,23 @@ export function createEgoBridge(options: BridgeOptions) {
     targetId: string,
     scopeMatches: () => boolean,
   ): Promise<boolean> {
+    const deadline = performance.now() + 800;
+    function budget() {
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) throw new Error("Blank tab verification timed out");
+      return Math.min(500, remaining);
+    }
     const attached = await hostConnection
       .request(
         "Target.attachToTarget",
         { targetId, flatten: true },
         undefined,
-        500,
+        budget(),
       )
       .catch(() => undefined);
     if (!attached?.sessionId) return false;
     const { sessionId } = attached;
-    const pauseTimeoutMs = 500;
+    const cleanupTimeoutMs = 200;
     const source = `ego-finish-guard://${randomUUID()}`;
     let context: number | undefined;
     let scriptId: string | undefined;
@@ -200,24 +217,22 @@ export function createEgoBridge(options: BridgeOptions) {
         "Page.getFrameTree",
         {},
         sessionId,
+        budget(),
       );
       const { executionContextId } = await hostConnection.request(
         "Page.createIsolatedWorld",
         { frameId: frameTree.frame.id, worldName: "ego.finish.guard" },
         sessionId,
+        budget(),
       );
       if (!Number.isSafeInteger(executionContextId) || !scopeMatches())
         return false;
       context = executionContextId;
-      await hostConnection.request(
-        "Debugger.enable",
-        {},
-        sessionId,
-        pauseTimeoutMs,
-      );
+      await hostConnection.request("Debugger.enable", {}, sessionId, budget());
       if (seenPause || !scopeMatches()) return false;
       // Inspect closed shadow roots while page scripts are paused. A probe
       // in an isolated world identifies our own pause by script and frame.
+      const pauseTimeoutMs = budget();
       const probe = hostConnection
         .request(
           "Runtime.evaluate",
@@ -239,7 +254,7 @@ export function createEgoBridge(options: BridgeOptions) {
         "DOM.getDocument",
         { depth: 2, pierce: true },
         sessionId,
-        pauseTimeoutMs,
+        budget(),
       );
       const html = root?.children?.[0];
       const [head, body] = html?.children ?? [];
@@ -269,7 +284,7 @@ export function createEgoBridge(options: BridgeOptions) {
             returnByValue: true,
           },
           sessionId,
-          pauseTimeoutMs,
+          budget(),
         )
         .catch(() => undefined);
       closeRequested = reply?.result?.value !== false;
@@ -279,7 +294,7 @@ export function createEgoBridge(options: BridgeOptions) {
       clearTimeout(timer);
       if (ownedFrame) {
         await hostConnection
-          .request("Debugger.resume", {}, sessionId, pauseTimeoutMs)
+          .request("Debugger.resume", {}, sessionId, cleanupTimeoutMs)
           .catch(() => {});
       }
       stop();
@@ -288,7 +303,7 @@ export function createEgoBridge(options: BridgeOptions) {
           "Target.detachFromTarget",
           { sessionId },
           undefined,
-          pauseTimeoutMs,
+          cleanupTimeoutMs,
         )
         .catch(() => {});
     }
@@ -682,7 +697,7 @@ export function createEgoBridge(options: BridgeOptions) {
 
       const isBlank = async (targetId: string) => {
         const info = await hostConnection
-          .request("Target.getTargetInfo", { targetId }, undefined, 750)
+          .request("Target.getTargetInfo", { targetId }, undefined, 250)
           .catch(() => undefined);
         return info?.targetInfo?.url === "about:blank";
       };

@@ -508,6 +508,47 @@ test("guarded finish checks all remaining anchors before closing a work tab", as
   });
 });
 
+test("a hung blank-tab check yields the registry before a peer handoff times out", async () => {
+  await withBridge(
+    async ({ ego, registry, hostConnection, agentConnection, targets }) => {
+      const { id } = await selectFreshSpace(ego);
+      const [anchor] = registry.get(id).targetIds;
+      const peer = createEgoBridge({
+        registry: new TaskSpaceRegistry(registry.stateDir, undefined, true),
+        hostConnection,
+        agentConnection,
+      });
+      const request = hostConnection.request;
+      let checking;
+      const started = new Promise((resolve) => {
+        checking = resolve;
+      });
+      hostConnection.request = async (method, ...args) => {
+        if (method !== "Page.getFrameTree") return request(method, ...args);
+        const timeout = args[2];
+        checking(timeout);
+        await new Promise((resolve) => setTimeout(resolve, timeout));
+        throw new Error("Page.getFrameTree timed out");
+      };
+      const close = ego.closeTaskSpaceIfUnchanged({
+        spaceId: id,
+        targetIds: [anchor],
+        blankTargetIds: [anchor],
+      });
+      const requestTimeout = await started;
+      assert.ok(requestTimeout > 0 && requestTimeout <= 500);
+      await peer.handOffTaskSpace();
+      assert.deepEqual(await close, { closed: false });
+      assert.equal(targets.length, 1);
+      assert.equal(
+        new TaskSpaceRegistry(registry.stateDir).get(id).ownership,
+        "agentDelegatedToUser",
+      );
+    },
+    true,
+  );
+});
+
 test("guarded finish rechecks a blank anchor after a stale inventory reply", async () => {
   await withBridge(async ({ ego, hostConnection, registry, targets }) => {
     const { id } = await selectFreshSpace(ego);

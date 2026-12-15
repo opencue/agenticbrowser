@@ -156,6 +156,20 @@ export class TaskSpaceRegistry {
     return this.creationMarkers(spaceId).length > 0;
   }
 
+  private hasOrphanedCreations(): boolean {
+    try {
+      return readdirSync(this.pendingCreationsDir, {
+        withFileTypes: true,
+      }).some(
+        (entry) =>
+          entry.isDirectory() && this.hasPendingCreations(Number(entry.name)),
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
   private replayCreationReceipts() {
     for (const space of this.list()) {
       for (const marker of this.creationMarkers(space.id)) {
@@ -289,7 +303,7 @@ export class TaskSpaceRegistry {
       raw = readFileSync(this.statePath, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        if (strict && this.hasSavedState)
+        if (strict && (this.hasSavedState || this.hasOrphanedCreations()))
           throw new Error("Task space registry disappeared");
         this.nextId = 1;
         this.currentId = this.persistedCurrentId = null;

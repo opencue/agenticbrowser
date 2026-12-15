@@ -128,6 +128,25 @@ test("a replacement CLI reconciles a recorded receipt but keeps an unknown creat
   });
 });
 
+test("a replacement CLI does not reuse an old space ID when receipts outlive spaces.json", async () => {
+  await withRegistry(async (dir) => {
+    const first = new TaskSpaceRegistry(dir, undefined, true);
+    await first.withFreshState(() => {
+      first.beginCreation(first.create("old workspace").id).record("old-tab");
+    });
+    await rm(first.statePath);
+    const replacement = new TaskSpaceRegistry(dir, undefined, true);
+    await assert.rejects(
+      () =>
+        replacement.withFreshState(() =>
+          replacement.create("unrelated workspace"),
+        ),
+      /registry disappeared/,
+    );
+    assert.equal(existsSync(first.statePath), false);
+  });
+});
+
 test("select tracks the current space; unknown ids return null", async () => {
   await withRegistry((dir) => {
     const registry = new TaskSpaceRegistry(dir);
