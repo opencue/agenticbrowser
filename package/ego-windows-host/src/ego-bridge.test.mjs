@@ -236,6 +236,69 @@ test("parallel CLI creation invalidates a guarded close without changing the loc
   }, true);
 });
 
+test("shared raw CDP reports a dispatch failure when no callback is installed", async () => {
+  await withBridge(async ({ ego }) => {
+    const request = JSON.stringify({ id: 1, method: "Target.getTargets" });
+    await assert.rejects(
+      async () => ego.sendCDPMessage(request),
+      (error) => error?.error_code === "EGO_TASK_SPACE_NOT_SELECTED",
+    );
+    await selectFreshSpace(ego);
+    await ego.sendCDPMessage(request);
+    await assert.rejects(
+      async () => ego.sendCDPMessage(request),
+      (error) => error?.error_code === "EGO_INVALID_ARGUMENT",
+    );
+  }, true);
+});
+
+test("a pending Windows tab creation does not hold the lease across handoff", async () => {
+  await withBridge(
+    async ({ ego, registry, hostConnection, agentConnection, targets }) => {
+      const { id } = await selectFreshSpace(ego);
+      const peer = createEgoBridge({
+        registry: new TaskSpaceRegistry(registry.stateDir, undefined, true),
+        hostConnection,
+        agentConnection,
+      });
+      const request = hostConnection.request;
+      let started;
+      let release;
+      const creationSent = new Promise((resolve) => {
+        started = resolve;
+      });
+      const wait = new Promise((resolve) => {
+        release = resolve;
+      });
+      hostConnection.request = async (...args) => {
+        if (args[0] === "Target.createTarget") {
+          started();
+          await wait;
+        }
+        return request(...args);
+      };
+      const opening = ego.createTab("https://example.test/");
+      try {
+        await creationSent;
+        await peer.handOffTaskSpace();
+        assert.equal(
+          (await peer.listTaskSpaces()).taskSpaces[0].ownership,
+          "agentDelegatedToUser",
+        );
+      } finally {
+        release();
+        await opening;
+      }
+      assert.equal(targets.length, 2);
+      assert.equal(
+        new TaskSpaceRegistry(registry.stateDir).get(id).targetIds.length,
+        2,
+      );
+    },
+    true,
+  );
+});
+
 for (const guarded of [false, true]) {
   test(`pending raw CDP creation defers ${guarded ? "guarded" : "explicit"} close until retry`, async () => {
     await withBridge(

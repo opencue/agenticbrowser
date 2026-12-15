@@ -4,7 +4,11 @@ import {
   CdpConnection,
   CdpDispatchError,
 } from "./cdp-connection.js";
-import { TaskSpaceRegistry, TaskSpace } from "./task-spaces.js";
+import {
+  PendingCreation,
+  TaskSpaceRegistry,
+  TaskSpace,
+} from "./task-spaces.js";
 import { renderAxTree } from "./ax-snapshot.js";
 
 /**
@@ -93,7 +97,7 @@ export function createEgoBridge(options: BridgeOptions) {
       originalId: number;
       sessionId: string | null;
       spaceId: number | null;
-      settleCreate?: () => void;
+      settleCreate?: PendingCreation;
     }
   >();
   // Chromium omits the session ID when the specified session no longer
@@ -132,7 +136,7 @@ export function createEgoBridge(options: BridgeOptions) {
 
   async function closeTrackedTarget(targetId: string): Promise<boolean> {
     await hostConnection
-      .request("Target.closeTarget", { targetId })
+      .request("Target.closeTarget", { targetId }, undefined, 750)
       .catch(() => {});
     return confirmTargetClosed(targetId);
   }
@@ -142,7 +146,12 @@ export function createEgoBridge(options: BridgeOptions) {
     scopeMatches: () => boolean,
   ): Promise<boolean> {
     const attached = await hostConnection
-      .request("Target.attachToTarget", { targetId, flatten: true })
+      .request(
+        "Target.attachToTarget",
+        { targetId, flatten: true },
+        undefined,
+        500,
+      )
       .catch(() => undefined);
     if (!attached?.sessionId) return false;
     const { sessionId } = attached;
@@ -286,17 +295,31 @@ export function createEgoBridge(options: BridgeOptions) {
     return closeRequested && (await confirmTargetClosed(targetId));
   }
 
+  function commitCreation(
+    receipt: PendingCreation,
+    spaceId: number,
+    targetId: string | null,
+  ) {
+    if (registry.shared) {
+      receipt.record(targetId);
+      return registry.withFreshState(() => {});
+    }
+    if (targetId !== null) {
+      registry.trackTarget(targetId, spaceId);
+      registry.setActive(targetId, spaceId);
+    }
+    receipt();
+  }
+
   async function createTrackedTab(
     space: TaskSpace,
     url: string,
   ): Promise<string> {
     const release = registry.beginCreation(space.id);
-    const track = (created: { targetId?: unknown } | undefined) => {
+    const getId = (created: { targetId?: unknown } | undefined) => {
       if (typeof created?.targetId !== "string" || !created.targetId) {
         throw new Error("Target.createTarget returned no target ID");
       }
-      registry.trackTarget(created.targetId, space.id);
-      registry.setActive(created.targetId, space.id);
       return created.targetId;
     };
     try {
@@ -306,20 +329,31 @@ export function createEgoBridge(options: BridgeOptions) {
         undefined,
         undefined,
         (outcome) => {
-          ignoreUpdate(() => {
-            if ("result" in outcome) track(outcome.result);
-            release();
-          });
+          try {
+            const targetId = "result" in outcome ? getId(outcome.result) : null;
+            void Promise.resolve(
+              commitCreation(release, space.id, targetId),
+            ).catch(() => {});
+          } catch {
+            // Invalid or non-durable receipts cannot authorize cleanup.
+          }
         },
       );
-      const targetId = track(created);
-      release();
+      const targetId = getId(created);
+      await commitCreation(release, space.id, targetId);
       return targetId;
     } catch (error) {
       // A timeout is not a rejection; only its own late reply can release it.
       if (creationDidNotRun(error)) release();
       throw error;
     }
+  }
+
+  function startTrackedTab(space: TaskSpace, url: string) {
+    const creation = createTrackedTab(space, url);
+    // The operation may reject before the initiating lease finishes releasing.
+    void creation.catch(() => {});
+    return creation;
   }
 
   const bridge: Record<string, any> = {
@@ -334,6 +368,7 @@ export function createEgoBridge(options: BridgeOptions) {
           ? USER_IN_CONTROL
           : null;
       if (blocked) {
+        if (registry.shared) throw egoError(blocked);
         const callback = bridge.onSendCDPMessageError;
         if (typeof callback === "function") {
           queueMicrotask(() => callback(blocked.error, blocked.error_code));
@@ -405,7 +440,12 @@ export function createEgoBridge(options: BridgeOptions) {
         return USER_IN_CONTROL;
       }
       const trackedBefore = new Set(space.targetIds);
-      const { targetInfos } = await hostConnection.request("Target.getTargets");
+      const { targetInfos } = await hostConnection.request(
+        "Target.getTargets",
+        {},
+        undefined,
+        750,
+      );
       if (!Array.isArray(targetInfos))
         return { tabs: [], verifiedScope: false };
       const pages = targetInfos.filter((t) => t.type === "page");
@@ -446,14 +486,14 @@ export function createEgoBridge(options: BridgeOptions) {
     },
 
     async createTab(url = "about:blank") {
-      const space = registry.current();
-      if (!space) {
-        return NOT_SELECTED;
-      }
-      if (space.ownership !== "agent") {
-        return USER_IN_CONTROL;
-      }
-      return { targetId: await createTrackedTab(space, url), created: true };
+      const start = await registry.withFreshState(() => {
+        const space = registry.current();
+        if (!space) return { error: NOT_SELECTED };
+        if (space.ownership !== "agent") return { error: USER_IN_CONTROL };
+        return { creation: startTrackedTab(space, url) };
+      });
+      if (!start.creation) return start.error;
+      return { targetId: await start.creation, created: true };
     },
 
     async listTaskSpaces() {
@@ -467,26 +507,36 @@ export function createEgoBridge(options: BridgeOptions) {
           error_code: "EGO_INVALID_ARGUMENT",
         };
       }
-      const space = registry.create(name);
-      // A fresh space starts with one blank tab so the runtime always has a
-      // target to attach its session to.
+      const { id, creation } = await registry.withFreshState(() => {
+        const space = registry.create(name);
+        // A fresh space starts with one blank tab for session attachment.
+        return {
+          id: space.id,
+          creation: startTrackedTab(space, "about:blank"),
+        };
+      });
       try {
-        await createTrackedTab(space, "about:blank");
+        await creation;
       } catch (error) {
         // A timed-out seed may still appear; retain its registry and marker.
-        const latest = registry.get(space.id);
-        if (
-          creationDidNotRun(error) &&
-          latest?.ownership === "agent" &&
-          latest.targetIds.length === 0 &&
-          registry.current()?.id !== space.id &&
-          !hasOutstandingCreate(space.id)
-        ) {
-          registry.remove(space.id);
-        }
+        if (creationDidNotRun(error))
+          await registry.withFreshState(() => {
+            const latest = registry.get(id);
+            if (
+              latest?.ownership === "agent" &&
+              latest.targetIds.length === 0 &&
+              registry.current()?.id !== id &&
+              !hasOutstandingCreate(id)
+            ) {
+              registry.remove(id);
+            }
+          });
         throw error;
       }
-      return shapeSpace(space);
+      return await registry.withFreshState(() => {
+        const space = registry.get(id);
+        return space ? shapeSpace(space) : notFound(id);
+      });
     },
 
     async useTaskSpace(id: number) {
@@ -544,35 +594,44 @@ export function createEgoBridge(options: BridgeOptions) {
     },
 
     async closeTaskSpace() {
-      const space = registry.current();
+      const space = await registry.withFreshState(() => registry.current());
       if (!space) {
         return NOT_SELECTED;
       }
       if (space.ownership !== "agent") {
         return USER_IN_CONTROL;
       }
-      const unchanged = () =>
-        registry.current() === space &&
-        space.ownership === "agent" &&
-        !hasOutstandingCreate(space.id);
+      const current = () => {
+        const latest = registry.current();
+        return latest?.id === space.id &&
+          latest.ownership === "agent" &&
+          !hasOutstandingCreate(latest.id)
+          ? latest
+          : null;
+      };
       const remaining = new Set(space.targetIds);
       for (const targetId of remaining) {
-        if (
-          !unchanged() ||
-          space.targetIds.length !== remaining.size ||
-          !space.targetIds.every((id) => remaining.has(id)) ||
-          !(await closeTrackedTarget(targetId))
-        )
-          break;
+        const closed = await registry.withFreshState(async () => {
+          const latest = current();
+          return (
+            latest?.targetIds.length === remaining.size &&
+            latest.targetIds.every((id) => remaining.has(id)) &&
+            (await closeTrackedTarget(targetId))
+          );
+        });
+        if (!closed) break;
         remaining.delete(targetId);
       }
-      if (!unchanged() || remaining.size > 0 || space.targetIds.length > 0) {
-        return {
-          error: "Some task space tabs could not be closed. Try again.",
-        };
-      }
-      registry.remove(space.id);
-      return {};
+      return await registry.withFreshState(() => {
+        const latest = current();
+        if (!latest || remaining.size > 0 || latest.targetIds.length > 0) {
+          return {
+            error: "Some task space tabs could not be closed. Try again.",
+          };
+        }
+        registry.remove(latest.id);
+        return {};
+      });
     },
 
     async closeTaskSpaceIfUnchanged(guard: FinishCloseGuard) {
@@ -614,15 +673,16 @@ export function createEgoBridge(options: BridgeOptions) {
       };
       if (
         [...blanks].some((id) => !expected.has(id)) ||
-        !(await inventoryMatches()) ||
-        !scopeMatches()
+        !(await registry.withFreshState(
+          async () => (await inventoryMatches()) && scopeMatches(),
+        ))
       ) {
         return { closed: false };
       }
 
       const isBlank = async (targetId: string) => {
         const info = await hostConnection
-          .request("Target.getTargetInfo", { targetId })
+          .request("Target.getTargetInfo", { targetId }, undefined, 750)
           .catch(() => undefined);
         return info?.targetInfo?.url === "about:blank";
       };
@@ -633,25 +693,27 @@ export function createEgoBridge(options: BridgeOptions) {
         ...blanks,
         ...[...expected].filter((id) => !blanks.has(id)),
       ]) {
-        if (!(await inventoryMatches())) return { closed: false };
-        if (blanks.has(targetId) && !(await isBlank(targetId))) {
-          return { closed: false };
-        }
-        if (!scopeMatches()) return { closed: false };
-        const closed = blanks.has(targetId)
-          ? await closeBlankTarget(targetId, scopeMatches)
-          : await closeTrackedTarget(targetId);
+        const closed = await registry.withFreshState(async () => {
+          if (!(await inventoryMatches())) return false;
+          if (blanks.has(targetId) && !(await isBlank(targetId))) return false;
+          if (!scopeMatches()) return false;
+          return blanks.has(targetId)
+            ? closeBlankTarget(targetId, scopeMatches)
+            : closeTrackedTarget(targetId);
+        });
         if (!closed) return { closed: false };
         expected.delete(targetId);
       }
-      const after = current();
-      if (!after || after.targetIds.length !== 0) return { closed: false };
-      registry.remove(after.id);
-      return { closed: true };
+      return await registry.withFreshState(() => {
+        const after = current();
+        if (!after || after.targetIds.length !== 0) return { closed: false };
+        registry.remove(after.id);
+        return { closed: true };
+      });
     },
 
     async snapshot(snapshotOptions: any = {}) {
-      const space = registry.current();
+      const space = await registry.withFreshState(() => registry.current());
       if (!space) {
         throw egoError(NOT_SELECTED);
       }
@@ -690,6 +752,16 @@ export function createEgoBridge(options: BridgeOptions) {
               error_code: "EGO_SNAPSHOT_FAILED",
             });
           }
+          await registry.withFreshState(() => {
+            const latest = registry.current();
+            if (
+              latest?.id !== space.id ||
+              !latest.targetIds.includes(targetId)
+            ) {
+              throw egoError(NOT_SELECTED);
+            }
+            if (latest.ownership !== "agent") throw egoError(USER_IN_CONTROL);
+          });
           return renderAxTree(tree.nodes, {
             maxResultLength: snapshotOptions.maxResultLength,
           });
@@ -744,17 +816,12 @@ export function createEgoBridge(options: BridgeOptions) {
   if (registry.shared) {
     for (const method of [
       "listTabs",
-      "createTab",
       "listTaskSpaces",
-      "createTaskSpace",
       "useTaskSpace",
       "claimTaskSpace",
       "handOffTaskSpace",
       "takeOverTaskSpace",
       "completeTaskSpace",
-      "closeTaskSpace",
-      "closeTaskSpaceIfUnchanged",
-      "snapshot",
     ]) {
       const operation = bridge[method];
       bridge[method] = (...args: unknown[]) =>
@@ -762,14 +829,13 @@ export function createEgoBridge(options: BridgeOptions) {
     }
     const send = bridge.sendCDPMessage;
     bridge.sendCDPMessage = (payload: string) => {
-      void Promise.resolve(registry.withFreshState(() => send(payload))).catch(
-        (error) => {
-          const callback = bridge.onSendCDPMessageError;
-          if (typeof callback === "function") {
-            callback(error?.message ?? String(error), error?.error_code);
-          }
-        },
-      );
+      return Promise.resolve(
+        registry.withFreshState(() => send(payload)),
+      ).catch((error) => {
+        const callback = bridge.onSendCDPMessageError;
+        if (typeof callback !== "function") throw error;
+        callback(error?.message ?? String(error), error?.error_code);
+      });
     };
   }
 
@@ -806,21 +872,24 @@ export function createEgoBridge(options: BridgeOptions) {
         if (spaceId === null || created || data.error) {
           rawRequests.delete(data.id);
           rawRequestKeys.delete(request.key);
-          const settle = () => {
-            if (spaceId !== null && created && !data.error) {
-              registry.trackTarget(targetId, spaceId);
-              registry.setActive(targetId, spaceId);
+          if (request.settleCreate && spaceId !== null) {
+            try {
+              const commit = commitCreation(
+                request.settleCreate,
+                spaceId,
+                created && !data.error ? targetId : null,
+              );
+              if (registry.shared) {
+                void Promise.resolve(commit).then(
+                  () => forward(raw),
+                  () => forward(raw),
+                );
+                return;
+              }
+            } catch {
+              // Keep forwarding the wire result even when a write failed.
             }
-            request.settleCreate?.();
-          };
-          if (request.settleCreate && registry.shared) {
-            void Promise.resolve(registry.withFreshState(settle)).then(
-              () => forward(raw),
-              () => forward(raw),
-            );
-            return;
           }
-          if (request.settleCreate) ignoreUpdate(settle);
         }
       }
     }
