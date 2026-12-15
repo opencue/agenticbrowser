@@ -816,7 +816,7 @@ test("useOrCreateTaskSpace reports a user-owned name as EGO_TASK_SPACE_NAME_IN_U
             error.message,
             /^useOrCreateTaskSpace: A task space named "checkout-flow" already exists and belongs to the user\./,
           );
-          assert.match(error.message, /claimTaskSpace\("checkout-flow"\)/);
+          assert.match(error.message, /claimTaskSpace\(7\)/);
           assert.doesNotMatch(
             error.message,
             /Control of this task space is with the user/,
@@ -1777,7 +1777,7 @@ test("createTaskSpace fails with EGO_TASK_SPACE_NAME_IN_USE when name already ex
         (error) => {
           assert.equal(error.error_code, "EGO_TASK_SPACE_NAME_IN_USE");
           assert.match(error.message, /belongs to the user/);
-          assert.match(error.message, /claimTaskSpace\("user-space"\)/);
+          assert.match(error.message, /claimTaskSpace\(2\)/);
           return true;
         },
       );
@@ -1785,7 +1785,7 @@ test("createTaskSpace fails with EGO_TASK_SPACE_NAME_IN_USE when name already ex
         () => createTaskSpace("handed-off"),
         (error) => {
           assert.equal(error.error_code, "EGO_TASK_SPACE_NAME_IN_USE");
-          assert.match(error.message, /takeOverTaskSpace\("handed-off"\)/);
+          assert.match(error.message, /takeOverTaskSpace\(3\)/);
           return true;
         },
       );

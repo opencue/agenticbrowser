@@ -294,7 +294,7 @@ async function resolveExistingTaskSpace(
         {
           error: [
             `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user.`,
-            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(nameOrId)}).`,
+            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${existing.id}).`,
             "Otherwise use a different task space name.",
           ].join("\n"),
           error_code: "EGO_TASK_SPACE_NAME_IN_USE",
@@ -345,7 +345,7 @@ export async function createTaskSpace(
           {
             error: [
               `A task space named ${JSON.stringify(name)} already exists and belongs to the user.`,
-              `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(name)}).`,
+              `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${existing.id}).`,
               "Otherwise use a different task space name.",
             ].join("\n"),
             error_code: "EGO_TASK_SPACE_NAME_IN_USE",
@@ -358,7 +358,7 @@ export async function createTaskSpace(
           {
             error: [
               `A task space named ${JSON.stringify(name)} already exists and is currently under the user's control.`,
-              `Do not take it over on your own. Ask the user before calling takeOverTaskSpace(${JSON.stringify(name)}), or choose a different task space name.`,
+              `Do not take it over on your own. Ask the user before calling takeOverTaskSpace(${existing.id}), or choose a different task space name.`,
             ].join("\n"),
             error_code: "EGO_TASK_SPACE_NAME_IN_USE",
           },

@@ -987,7 +987,7 @@ test("retained targets default to empty for ledgers from earlier runtimes", asyn
   });
 });
 
-test("tabs an earlier runtime retained for the user become agent Pages at the claim", async () => {
+test("a partial claim preserves retained targets until they become agent Pages", async () => {
   await withTempLedger(async (rootDir) => {
     await writeFile(
       join(rootDir, "space-5.json"),
@@ -1005,16 +1005,42 @@ test("tabs an earlier runtime retained for the user become agent Pages at the cl
     );
     const store = new PageLedgerStore({ rootDir });
 
+    const partial = await store.reconcile(5, ["target-user"], {
+      assignLabels: true,
+      afterUserControl: true,
+      completeInventory: false,
+      browserLiveTargetIds: new Set(["target-kept", "target-user"]),
+    });
+    assert.deepEqual(partial.retainedTargets, ["target-kept"]);
+    assert.deepEqual(partial.unmanagedTargets, { "target-kept": "agent" });
+    await store.retainForUser(5);
+    assert.deepEqual((await store.read(5)).retainedTargets, ["target-kept"]);
+
     const claimed = await store.reconcile(5, ["target-kept", "target-user"], {
       assignLabels: true,
       afterUserControl: true,
     });
     assert.deepEqual(claimed.pages, {
-      p1: { targetId: "target-kept", openedBy: "agent" },
-      p2: { targetId: "target-user", openedBy: "unknown" },
+      p1: { targetId: "target-user", openedBy: "unknown" },
+      p2: { targetId: "target-kept", openedBy: "agent" },
     });
     assert.deepEqual(claimed.retainedTargets, []);
     assert.deepEqual(claimed.unmanagedTargets, {});
+  });
+});
+
+test("a live agent Page missing from a partial scope keeps its label and budget", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.initializeCreatedSpace(6, "target-visible");
+    const page = await store.addPage(6, "target-omitted");
+    const partial = await store.reconcile(6, ["target-visible"], {
+      assignLabels: true,
+      completeInventory: false,
+      browserLiveTargetIds: new Set(["target-visible", "target-omitted"]),
+    });
+    assert.equal(partial.pages[page.label]?.targetId, page.targetId);
+    assert.equal(partial.pages[page.label]?.createdInTask, true);
   });
 });
 

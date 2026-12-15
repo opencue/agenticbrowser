@@ -1316,7 +1316,7 @@ class TaskSpace {
       descriptor.ownership === "user"
         ? AbortSignal.abort(
             new Error(
-              `task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages`,
+              `task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${this.spaceId}) before using its Pages`,
             ),
           )
         : this.#lifetime.userBoundary?.captured === false
@@ -2015,7 +2015,7 @@ class TaskSpace {
     }
     if (this.ownership !== "agent") {
       return new Error(
-        `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages, and only when the user continues this task`,
+        `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${this.spaceId}) before using its Pages, and only when the user continues this task`,
         { cause: error },
       );
     }
@@ -2233,7 +2233,8 @@ class TaskSpace {
       (Object.values(before.pages).some((page) => !live.has(page.targetId)) ||
         Object.keys(before.unmanagedTargets).some(
           (targetId) => !live.has(targetId),
-        ));
+        ) ||
+        before.retainedTargets?.some((targetId) => !live.has(targetId)));
     const verifiedScope = nativeVerifiedInventories.has(tabs);
     const browserIds =
       live.size > 0 && ((boundary && !verifiedScope) || missing)
@@ -3691,7 +3692,8 @@ class Page {
         const tabs = await this.#services.listTabs();
         const live = tabs.some((tab) => tab.targetId === page.targetId);
         if (!live) {
-          if (this.#openedBy === "unknown") {
+          const browserIds = await this.#services.browserTabIds();
+          if (browserIds?.has(page.targetId) !== false) {
             throw new Error(
               `page ${this.label} was not visible; retry before closing`,
             );
@@ -4202,12 +4204,8 @@ class Page {
   /**
    * Start observing popups for one action. With target discovery the watch
    * records Target.targetCreated events and costs nothing when no popup
-   * opens; without it the watch falls back to diffing the tab list.
-   */
-  /**
-   * Pages of one space may act in parallel, so only tabs this Page opened
-   * belong to its receipt. A tab whose opener is unknown is still reported,
-   * as before.
+   * opens; without it the watch falls back to diffing the tab list. Only
+   * positively attributed popups belong to this Page's receipt.
    */
   async #watchPopups(
     inputAction: boolean,
@@ -4224,7 +4222,7 @@ class Page {
         event?.method !== "Target.targetCreated" ||
         info?.type !== "page" ||
         typeof info.targetId !== "string" ||
-        openedElsewhere(info.openerId, openerTargetId)
+        info.openerId !== openerTargetId
       ) {
         return;
       }
@@ -4246,9 +4244,15 @@ class Page {
   }
 
   async #pollingPopupWatch(openerTargetId: string): Promise<PopupWatch> {
-    const before = new Set(
-      (await this.#services.listTabs()).map((tab) => tab.targetId),
-    );
+    const tabs = await this.#services.listTabs();
+    const baseline = nativeVerifiedInventories.has(tabs)
+      ? undefined
+      : await this.#services.browserTabIds();
+    if (!baseline && !nativeVerifiedInventories.has(tabs)) {
+      return { dispose() {}, collect: async () => [] };
+    }
+    const before = new Set(baseline);
+    for (const tab of tabs) before.add(tab.targetId);
     return {
       dispose: () => {},
       collect: async () => {
@@ -4258,10 +4262,7 @@ class Page {
         await this.#services.sleep(POPUP_POLL_SETTLE_MS);
         const created = new Map<string, string>();
         for (const tab of await this.#services.listTabs()) {
-          if (
-            !before.has(tab.targetId) &&
-            !openedElsewhere(tab.openerId, openerTargetId)
-          ) {
+          if (!before.has(tab.targetId) && tab.openerId === openerTargetId) {
             created.set(tab.targetId, tab.url);
           }
         }

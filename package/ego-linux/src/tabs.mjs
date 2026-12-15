@@ -62,6 +62,7 @@ export function createTabsApi(
       // for tabs the shim opened.
       const scope = getScope ? await getScope() : null;
       let scopeFallback = false;
+      let verifiedScope = false;
       if (scope) {
         const scoped = pages.filter((target) =>
           scope.browserContextId
@@ -73,8 +74,18 @@ export function createTabsApi(
         // create the first visible tab directly at the requested URL. Existing
         // spaces retain the old fallback while a tracked target is momentarily
         // absent during navigation.
-        if (scoped.length > 0 || scope.targetIds.size === 0) pages = scoped;
-        else scopeFallback = true;
+        if (scoped.length > 0 || scope.targetIds.size === 0) {
+          pages = scoped;
+          // A shared-profile space owns exactly its tracked IDs. Other
+          // browser tabs are unrelated, but an omitted tracked tab means
+          // this list cannot verify the whole space.
+          const visibleIds = new Set(scoped.map((target) => target.targetId));
+          verifiedScope = [...scope.targetIds].every((id) =>
+            visibleIds.has(id),
+          );
+        } else {
+          scopeFallback = true;
+        }
       }
 
       const order = await mruOrder();
@@ -97,13 +108,14 @@ export function createTabsApi(
           : pages[0]?.targetId;
       return {
         ...(scopeFallback ? { scopeFallback: true } : {}),
-        ...(!scopeFallback && scope?.browserContextId
-          ? { verifiedScope: true }
-          : {}),
+        ...(verifiedScope ? { verifiedScope: true } : {}),
         tabs: pages.map((target, index) => ({
           targetId: target.targetId,
           title: target.title || "",
           url: target.url || "",
+          ...(typeof target.openerId === "string"
+            ? { openerId: target.openerId }
+            : {}),
           active: target.targetId === activeId,
           index,
         })),

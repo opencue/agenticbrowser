@@ -108,20 +108,27 @@ function createFixture(rootDir) {
     for (const listener of [...browserEventListeners]) listener(event);
   }
 
-  function openPendingPopup() {
+  function openPendingPopup(sessionId) {
     if (!popupOnNextClick) return;
     const targetId = `target-${nextTarget++}`;
+    const openerId = targetForSession(sessionId);
     tabs.set(targetId, {
       targetId,
       url: popupOnNextClick,
       title: "Popup",
       active: false,
+      openerId,
     });
     popupOnNextClick = null;
     dispatchBrowserEvent({
       method: "Target.targetCreated",
       params: {
-        targetInfo: { targetId, type: "page", url: tabs.get(targetId).url },
+        targetInfo: {
+          targetId,
+          type: "page",
+          url: tabs.get(targetId).url,
+          openerId,
+        },
       },
     });
   }
@@ -625,7 +632,7 @@ function createFixture(rootDir) {
           return { result: { type: "boolean", value: true } };
         }
         if (params.functionDeclaration.includes("target.dispatchEvent")) {
-          openPendingPopup();
+          openPendingPopup(sessionId);
           return {
             result: {
               type: "object",
@@ -738,7 +745,7 @@ function createFixture(rootDir) {
             tabs.get(targetId).title = navigateOnNextClickUrl;
             navigateOnNextClickUrl = null;
           }
-          openPendingPopup();
+          openPendingPopup(sessionId);
         }
         return {};
       }
@@ -3234,7 +3241,7 @@ test("a user-owned task rejects both known and unknown Page labels without a cla
     for (const label of ["p1", "p9"]) {
       await assert.rejects(
         () => nextRound.page(label).url(),
-        /task space "research" is owned by the user; claim it with claimTaskSpace\("research"\)/,
+        /task space "research" is owned by the user; claim it with claimTaskSpace\(7\)/,
       );
     }
   });
@@ -9122,6 +9129,22 @@ test("close leaves an anchor tab and the next page gets a new label", async () =
   });
 });
 
+test("close keeps an agent Page whose target is temporarily absent from its scope", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/first");
+    const listTabs = fixture.services.listTabs;
+    let hidden = true;
+    fixture.services.listTabs = async () =>
+      (await listTabs()).filter(
+        (tab) => !hidden || tab.targetId !== page.targetId,
+      );
+    await assert.rejects(() => page.close(), /was not visible; retry/);
+    hidden = false;
+    assert.equal((await task.tabs())[0].label, page.label);
+  });
+});
+
 test("close waits for the target to disappear before retiring its label", async () => {
   await withFixture(async (fixture) => {
     let closeRequested = false;
@@ -9664,6 +9687,49 @@ test("without target discovery the action boundary falls back to tab polling", a
       [50],
       "the polling fallback keeps its settle delay",
     );
+  });
+});
+
+test("polling does not adopt a browser tab absent only from its initial scoped inventory", async () => {
+  await withFixture(async (fixture) => {
+    fixture.setTargetDiscovery(false);
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/source");
+    const openerId = [...fixture.tabs.keys()].at(-1);
+    fixture.addExternalTab("target-user", "https://example.test/existing", {
+      openerId,
+    });
+    const listTabs = fixture.services.listTabs;
+    let seen = false;
+    fixture.services.listTabs = async () => {
+      const tabs = await listTabs();
+      return seen ? tabs : tabs.filter((tab) => tab.targetId !== "target-user");
+    };
+    const cdp = fixture.services.cdp;
+    fixture.services.cdp = async (method, ...args) => {
+      if (method === "Input.dispatchMouseEvent") seen = true;
+      return cdp(method, ...args);
+    };
+    assert.deepEqual(await page.click("#plain-button"), {});
+  });
+});
+
+test("target discovery does not attribute a scoped tab with no opener", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/source");
+    const cdp = fixture.services.cdp;
+    fixture.services.cdp = async (method, ...args) => {
+      if (method === "Input.dispatchMouseEvent") {
+        const url = "https://example.test/unattributed";
+        fixture.addExternalTab("target-unattributed", url);
+        fixture.emitBrowserEvent("Target.targetCreated", {
+          targetInfo: { targetId: "target-unattributed", type: "page", url },
+        });
+      }
+      return cdp(method, ...args);
+    };
+    assert.deepEqual(await page.click("#plain-button"), {});
   });
 });
 

@@ -306,13 +306,15 @@ The user handles site permission prompts, device choosers, and other prompts
 the browser itself shows.
 
 For a login without credentials from the user, a CAPTCHA, human verification,
-two-factor authentication, or another manual step, call `await task.handOff()`,
-end the round, and tell the user what to do.
+two-factor authentication, or another manual step, record the numeric
+`task.spaceId`, call `await task.handOff()`, end the round, and tell the user
+what to do.
 
-After the user confirms it is done, resume the same space:
+After the user confirms it is done, resume by that recorded ID. If it is gone,
+do not look up a replacement by name.
 
 ```js
-const task = await takeOverTaskSpace("trip");
+const task = await takeOverTaskSpace(SPACE_ID);
 const userPage = task.userPage();
 ```
 
@@ -548,15 +550,14 @@ change permissions in the user's browser as a way to dismiss a prompt.
   message"; otherwise follow the error.
 - **You need to enter another space that belongs to the user or whose task has
   ended.** Claim it only when the user explicitly asks. Find it with
-  `listTaskSpaces()`, then claim it by name. If the user's space has no name or
-  shares one with another space, use the entry's `id` field instead.
+  `listTaskSpaces()`, then claim the confirmed entry by its numeric `id`.
 
 ```js
 const spaces = await listTaskSpaces();
 console.log(spaces.filter((space) => space.ownership === "user"));
 
-// Next round: use the name confirmed from the list.
-const task = await claimTaskSpace("weekly report");
+// Next round: use the numeric ID confirmed from the list.
+const task = await claimTaskSpace(SPACE_ID);
 const userPage = task.userPage();
 ```
 

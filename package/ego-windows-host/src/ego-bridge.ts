@@ -118,23 +118,34 @@ export function createEgoBridge(options: BridgeOptions) {
       if (space.ownership !== "agent") {
         return USER_IN_CONTROL;
       }
+      const trackedBefore = new Set(space.targetIds);
       const { targetInfos } = await hostConnection.request("Target.getTargets");
-      const pages = (targetInfos || []).filter((t) => t.type === "page");
+      if (!Array.isArray(targetInfos)) return { tabs: [] };
+      const pages = targetInfos.filter((t) => t.type === "page");
+      const live = new Set(pages.map((page) => page.targetId));
       registry.pruneTargets(pages.map((p) => p.targetId));
-      const tracked = new Set(registry.current()?.targetIds || []);
+      const current = registry.current();
+      if (current?.id !== space.id || current.ownership !== "agent") {
+        return { tabs: [] };
+      }
+      const tracked = new Set(current.targetIds);
+      const verifiedScope =
+        [...trackedBefore].every((id) => live.has(id)) &&
+        [...tracked].every((id) => live.has(id));
       const tabs = pages
         .filter((p) => tracked.has(p.targetId))
         .map((p, index) => ({
           targetId: p.targetId,
           title: p.title || "",
           url: p.url || "",
-          active: p.targetId === registry.current()?.activeTargetId,
+          ...(typeof p.openerId === "string" ? { openerId: p.openerId } : {}),
+          active: p.targetId === current.activeTargetId,
           index,
         }));
       if (tabs.length > 0 && !tabs.some((tab) => tab.active)) {
         tabs[tabs.length - 1].active = true;
       }
-      return { tabs };
+      return { tabs, ...(verifiedScope ? { verifiedScope: true } : {}) };
     },
 
     async createTab(url = "about:blank") {

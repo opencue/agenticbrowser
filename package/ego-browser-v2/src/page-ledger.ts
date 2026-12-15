@@ -240,7 +240,6 @@ export class PageLedgerStore {
       for (const page of Object.values(ledger.pages)) {
         delete page.createdInTask;
       }
-      ledger.retainedTargets = [];
       ledger.userControlPending = true;
     });
   }
@@ -395,13 +394,25 @@ export class PageLedgerStore {
       ledger.userControlPending;
     const confirmedMissing = (targetId: string, origin: PageOrigin) =>
       !live.has(targetId) &&
-      (options.browserLiveTargetIds?.has(targetId) === false ||
-        (origin === "agent" && !atUserBoundary(current)));
+      (options.browserLiveTargetIds
+        ? !options.browserLiveTargetIds.has(targetId)
+        : origin === "agent" &&
+          options.completeInventory !== false &&
+          !atUserBoundary(current));
     const hasMissingPage = Object.values(current.pages).some((page) =>
       confirmedMissing(page.targetId, page.openedBy),
     );
     const hasMissingUnmanaged = Object.entries(current.unmanagedTargets).some(
       ([targetId, origin]) => confirmedMissing(targetId, origin),
+    );
+    const retiredRetained = new Set(
+      current.retainedTargets.filter(
+        (id) =>
+          !live.has(id) &&
+          (options.browserLiveTargetIds
+            ? !options.browserLiveTargetIds.has(id)
+            : options.completeInventory === true),
+      ),
     );
     const usedAnchors = (ledger: PageLedger) =>
       blank && atUserBoundary(ledger) ? blank : undefined;
@@ -410,9 +421,13 @@ export class PageLedgerStore {
       options.assignLabels === true &&
       (unlabeled.length > 0 ||
         !current.initialized ||
-        current.userControlPending ||
-        current.retainedTargets.length > 0);
-    if (!hasMissingPage && !hasMissingUnmanaged && !needsLabels) {
+        current.userControlPending);
+    if (
+      !hasMissingPage &&
+      !hasMissingUnmanaged &&
+      retiredRetained.size === 0 &&
+      !needsLabels
+    ) {
       return current;
     }
 
@@ -451,9 +466,8 @@ export class PageLedgerStore {
             delete ledger.unmanagedTargets[targetId];
           }
         }
-        const knownRetained = new Set(current.retainedTargets);
         ledger.retainedTargets = ledger.retainedTargets.filter(
-          (targetId) => !knownRetained.has(targetId) || live.has(targetId),
+          (targetId) => !retiredRetained.has(targetId),
         );
         if (!options.assignLabels) return;
 
@@ -491,8 +505,11 @@ export class PageLedgerStore {
           };
           delete ledger.unmanagedTargets[targetId];
         }
+        const labeled = new Set(
+          Object.values(ledger.pages).map((page) => page.targetId),
+        );
         ledger.retainedTargets = ledger.retainedTargets.filter(
-          (targetId) => !knownRetained.has(targetId),
+          (targetId) => !labeled.has(targetId),
         );
         ledger.initialized = true;
         // A nonempty scoped list may still omit a user tab, including one

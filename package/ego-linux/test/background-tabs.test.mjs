@@ -140,3 +140,34 @@ it("distinguishes a verified isolated inventory from a browser-wide fallback", a
   assert.equal(fallback.verifiedScope, undefined);
   assert.equal(fallback.scopeFallback, true);
 });
+
+it("verifies shared-profile inventory only when every tracked tab is visible", async () => {
+  const targets = [
+    { type: "page", targetId: "first", url: "about:blank" },
+    { type: "page", targetId: "second", url: "about:blank" },
+    { type: "page", targetId: "unrelated", url: "https://example.test/user" },
+  ];
+  const tabs = createTabsApi(
+    {
+      async call() {
+        return { targetInfos: targets };
+      },
+    },
+    { getScope: async () => ({ targetIds: new Set(["first", "second"]) }) },
+  );
+  const scoped = await tabs.listTabs();
+  assert.equal(scoped.verifiedScope, true);
+  assert.deepEqual(
+    scoped.tabs.map((tab) => tab.targetId),
+    ["first", "second"],
+  );
+
+  targets.shift();
+  const partial = await tabs.listTabs();
+  assert.equal(partial.verifiedScope, undefined);
+  assert.equal(partial.scopeFallback, undefined);
+  assert.deepEqual(
+    partial.tabs.map((tab) => tab.targetId),
+    ["second"],
+  );
+});
