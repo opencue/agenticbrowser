@@ -283,6 +283,18 @@ export function createTaskSpacesApi(
     return live;
   }
 
+  async function targetIsGone(targetId) {
+    try {
+      await cdp.call("Target.getTargetInfo", { targetId }, undefined, {
+        timeoutMs: 750,
+        retries: 0,
+      });
+    } catch (error) {
+      return error?.message === "No target with given id found";
+    }
+    return false;
+  }
+
   /**
    * Visible-on-demand only: before the last page target closes, leave a blank
    * one behind so the window survives — agents cannot open a new one. The
@@ -332,18 +344,10 @@ export function createTaskSpacesApi(
     const ids = [...(targetIds || [])];
     await keepWindowOpen(state, ids);
     if (beforeClose) await beforeClose();
-    const failed = [];
     for (const targetId of ids) {
-      if (canClose && !(await canClose(targetId))) {
-        failed.push(targetId);
-        continue;
-      }
-      const result = await cdp
-        .call("Target.closeTarget", { targetId })
-        .catch(() => ({ success: false }));
-      if (result?.success === false) failed.push(targetId);
+      if (canClose && !(await canClose(targetId))) continue;
+      await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
     }
-    return failed;
   }
 
   async function guardedTargetsMatch(space, guard) {
@@ -370,10 +374,10 @@ export function createTaskSpacesApi(
     ) {
       return false;
     }
-    const ids = guard?.targetIds ?? space.targetIds;
+    const ids = guard?.targetIds ?? space.targetIds ?? [];
     const blankIds = new Set(guard?.blankTargetIds);
     const changed = new Error("Task space tabs changed");
-    const failed = await closeTargets(
+    const attempted = await closeTargets(
       state,
       ids,
       async () => {
@@ -392,22 +396,24 @@ export function createTaskSpacesApi(
             return targetInfo?.url === "about:blank";
           }
         : undefined,
-    ).catch((error) => {
-      if (error === changed) return null;
-      throw error;
-    });
-    if (!failed) return false;
-    if (failed.length > 0) {
-      const live = await livePageTargets().catch(() => null);
-      const remaining = live ? failed.filter((id) => live.has(id)) : failed;
-      if (remaining.length) {
-        space.targetIds = remaining;
-        space.activeTargetId = remaining.includes(space.activeTargetId)
-          ? space.activeTargetId
-          : remaining[0];
-        await writeState(state);
-        return false;
-      }
+    ).then(
+      () => true,
+      (error) => {
+        if (error === changed) return false;
+        throw error;
+      },
+    );
+    if (!attempted) return false;
+    // ACK and absence from a bulk inventory are not proof of destruction.
+    const gone = await Promise.all(ids.map(targetIsGone));
+    const remaining = ids.filter((_, i) => !gone[i]);
+    if (remaining.length) {
+      space.targetIds = remaining;
+      space.activeTargetId = remaining.includes(space.activeTargetId)
+        ? space.activeTargetId
+        : remaining[0];
+      await writeState(state);
+      return false;
     }
     if (space.browserContextId) {
       await disposeContext(space.browserContextId);
@@ -571,7 +577,7 @@ export function createTaskSpacesApi(
       const ids = space.targetIds || [];
       if (ids.length === 0) return space.pendingFirstTab === true;
       const tabs = ids.map((id) => live.get(id)).filter(Boolean);
-      if (tabs.length === 0) return false;
+      if (tabs.length !== ids.length) return false;
       return tabs.every((target) => target.url === "about:blank");
     });
     if (doomed.length === 0) return false;
@@ -696,7 +702,10 @@ export function createTaskSpacesApi(
 
     for (const space of state.spaces) {
       const tracked = space.targetIds || [];
-      const kept = tracked.filter((id) => live.has(id));
+      const gone = await Promise.all(
+        tracked.map((id) => !live.has(id) && targetIsGone(id)),
+      );
+      const kept = tracked.filter((_, i) => !gone[i]);
       if (space.browserContextId) {
         const alreadyKept = new Set(kept);
         for (const [id, target] of live) {
@@ -724,7 +733,7 @@ export function createTaskSpacesApi(
       }
       // Remembered while the pages are alive, so a restart has something to
       // match them back by.
-      if (kept.length > 0) {
+      if (kept.length > 0 && kept.every((id) => live.has(id))) {
         const urls = kept.map((id) => live.get(id).url).filter(Boolean);
         // A space that has ever held a real page is never "opened and never
         // used", however blank it looks right now — a tab is momentarily

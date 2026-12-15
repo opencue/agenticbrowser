@@ -14,9 +14,14 @@ const { STATE_DIR, TASK_SPACE_FILE } = await import("../src/paths.mjs");
 const { createTaskSpacesApi } = await import("../src/task-spaces.mjs");
 
 function fakeCdp(calls) {
+  const closed = new Set();
   return {
     async call(method, params) {
       calls.push([method, params]);
+      if (method === "Target.closeTarget") closed.add(params.targetId);
+      if (method === "Target.getTargetInfo" && closed.has(params.targetId)) {
+        throw new Error("No target with given id found");
+      }
       return {};
     },
   };
@@ -89,6 +94,9 @@ describe("session cleanup: task-space ownership", () => {
     const api = createTaskSpacesApi({
       async call(method) {
         if (method === "Target.closeTarget") return { success: ++attempts > 1 };
+        if (method === "Target.getTargetInfo" && attempts > 1) {
+          throw new Error("No target with given id found");
+        }
         if (method === "Target.getTargets") {
           return {
             targetInfos: [

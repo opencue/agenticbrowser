@@ -74,6 +74,33 @@ export function createEgoBridge(options: BridgeOptions) {
   // reply arrives.
   const sniffedCreates = new Map<number, number>();
 
+  async function targetIsGone(targetId: string): Promise<boolean> {
+    try {
+      await hostConnection.request(
+        "Target.getTargetInfo",
+        { targetId },
+        undefined,
+        750,
+      );
+    } catch (error) {
+      return (
+        error instanceof Error &&
+        error.message === "No target with given id found"
+      );
+    }
+    return false;
+  }
+
+  async function closeTrackedTarget(targetId: string): Promise<boolean> {
+    // Target.closeTarget can acknowledge the request while the tab is alive.
+    await hostConnection
+      .request("Target.closeTarget", { targetId })
+      .catch(() => {});
+    if (!(await targetIsGone(targetId))) return false;
+    registry.untrackTarget(targetId);
+    return true;
+  }
+
   const bridge: Record<string, any> = {
     onCDPMessage: null,
     onSendCDPMessageError: null,
@@ -131,20 +158,8 @@ export function createEgoBridge(options: BridgeOptions) {
         [...trackedBefore]
           .filter((id) => !live.has(id))
           .map(async (targetId) => {
-            try {
-              await hostConnection.request(
-                "Target.getTargetInfo",
-                { targetId },
-                undefined,
-                750,
-              );
-            } catch (error) {
-              if (
-                error instanceof Error &&
-                error.message === "No target with given id found"
-              ) {
-                registry.untrackTarget(targetId);
-              }
+            if (await targetIsGone(targetId)) {
+              registry.untrackTarget(targetId);
             }
           }),
       );
@@ -277,9 +292,13 @@ export function createEgoBridge(options: BridgeOptions) {
         return NOT_SELECTED;
       }
       for (const targetId of [...space.targetIds]) {
-        await hostConnection
-          .request("Target.closeTarget", { targetId })
-          .catch(() => {});
+        if (space.targetIds.includes(targetId))
+          await closeTrackedTarget(targetId);
+      }
+      if (space.targetIds.length > 0) {
+        return {
+          error: "Some task space tabs could not be closed. Try again.",
+        };
       }
       registry.remove(space.id);
       return {};
@@ -319,14 +338,13 @@ export function createEgoBridge(options: BridgeOptions) {
           if (info?.targetInfo?.url !== "about:blank") return { closed: false };
         }
         const space = current();
-        if (!space || !space.targetIds.every((id) => expected.has(id))) {
+        if (
+          !space?.targetIds.includes(targetId) ||
+          !space.targetIds.every((id) => expected.has(id))
+        ) {
           return { closed: false };
         }
-        const result = await hostConnection
-          .request("Target.closeTarget", { targetId })
-          .catch(() => undefined);
-        if (result?.success !== true) return { closed: false };
-        registry.untrackTarget(targetId);
+        if (!(await closeTrackedTarget(targetId))) return { closed: false };
       }
       const after = current();
       if (!after || after.targetIds.length !== 0) return { closed: false };

@@ -142,6 +142,12 @@ function fakeLiveTargetsCdp(initial) {
     live,
     async call(method, params) {
       calls.push({ method, params });
+      if (
+        method === "Target.getTargetInfo" &&
+        !live.includes(params.targetId)
+      ) {
+        throw new Error("No target with given id found");
+      }
       if (method === "Target.getTargets") {
         return {
           targetInfos: live.map((targetId) => ({
@@ -202,7 +208,7 @@ const baseSpace = {
 };
 
 describe("the space's blank anchor tab is used, not stranded", () => {
-  for (const change of ["navigate anchor", "unchanged"]) {
+  for (const change of ["navigate anchor", "close pending", "unchanged"]) {
     it(`guards a shared space close: ${change}`, async () => {
       await seed({ ...baseSpace, browserContextId: undefined });
       const live = new Map([
@@ -219,14 +225,22 @@ describe("the space's blank anchor tab is used, not stranded", () => {
       if (change === "navigate anchor")
         live.get("anchor").url = "https://example.com/user";
       const calls = [];
+      let closing = false;
       const api = createTaskSpacesApi({
         async call(method, params) {
           calls.push(method);
           if (method === "Target.getTargets")
-            return { targetInfos: [...live.values()] };
-          if (method === "Target.getTargetInfo")
-            return { targetInfo: live.get(params.targetId) };
+            return { targetInfos: closing ? [] : [...live.values()] };
+          if (method === "Target.getTargetInfo") {
+            const targetInfo = live.get(params.targetId);
+            if (!targetInfo) throw new Error("No target with given id found");
+            return { targetInfo };
+          }
           if (method === "Target.closeTarget") {
+            if (change === "close pending") {
+              closing = true;
+              return { success: true };
+            }
             return { success: live.delete(params.targetId) };
           }
           return {};
@@ -243,6 +257,14 @@ describe("the space's blank anchor tab is used, not stranded", () => {
         assert.ok(!calls.includes("Target.closeTarget"));
         assert.equal(live.has("anchor"), true);
       }
+      if (change === "close pending") {
+        assert.ok(calls.includes("Target.closeTarget"));
+        assert.deepEqual((await api.listTaskSpaces()).taskSpaces[0].targetIds, [
+          "anchor",
+        ]);
+        live.delete("anchor");
+        assert.deepEqual((await api.listTaskSpaces()).taskSpaces, []);
+      }
     });
   }
 
@@ -257,10 +279,23 @@ describe("the space's blank anchor tab is used, not stranded", () => {
     });
     const live = [page("anchor", "about:blank")];
     const api = createTaskSpacesApi({
-      async call(method) {
+      async call(method, params) {
         calls.push(method);
         if (method === "Target.getTargets") return { targetInfos: live };
-        if (method === "Target.closeTarget") return { success: true };
+        if (method === "Target.getTargetInfo") {
+          const targetInfo = live.find(
+            (tab) => tab.targetId === params.targetId,
+          );
+          if (!targetInfo) throw new Error("No target with given id found");
+          return { targetInfo };
+        }
+        if (method === "Target.closeTarget") {
+          live.splice(
+            live.findIndex((tab) => tab.targetId === params.targetId),
+            1,
+          );
+          return { success: true };
+        }
         return {};
       },
     });
