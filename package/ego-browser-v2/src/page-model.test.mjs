@@ -28,6 +28,7 @@ import {
   captureTaskSpaceUserBoundary,
   createTaskSpaceHandle,
   initializeTaskSpaceHandle,
+  taskSpaceLookupVersion,
   touchTaskSpaceForRound,
 } from "../dist/src/page-model.js";
 import { PageRefRegistry } from "../dist/src/page-ref-registry.js";
@@ -1050,7 +1051,7 @@ function createFixture(rootDir) {
   };
 }
 
-function taskForRound(fixture, roundId, overrides = {}) {
+function taskForRound(fixture, roundId, overrides = {}, boundary) {
   return createTaskSpaceHandle(
     { id: 7, name: "research", ownership: "agent" },
     {
@@ -1058,6 +1059,7 @@ function taskForRound(fixture, roundId, overrides = {}) {
       ...fixture.services,
       ...overrides,
     },
+    boundary,
   );
 }
 
@@ -1692,15 +1694,20 @@ test("TaskSpace finish closes the whole space when no Pages are retained", async
 
 function finishFixtureTask(fixture, lifecycleCalls) {
   const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
-  const task = taskForRound(fixture, "round-a", {
-    ledger,
-    async completeTaskSpace() {
-      lifecycleCalls.push("finish");
+  const task = taskForRound(
+    fixture,
+    "round-a",
+    {
+      ledger,
+      async completeTaskSpace() {
+        lifecycleCalls.push("finish");
+      },
+      async closeTaskSpace() {
+        lifecycleCalls.push("close");
+      },
     },
-    async closeTaskSpace() {
-      lifecycleCalls.push("close");
-    },
-  });
+    "verified",
+  );
   return { ledger, task };
 }
 
@@ -1910,12 +1917,39 @@ test("waitForControl after handOff reports the space ready again", async () => {
     fixture.calls.length = 0;
     await assert.rejects(() => sibling.tabs(), /handed off/);
     assert.deepEqual(fixture.calls, []);
+    fixture.addExternalTab("user-popup", "https://example.test/user-popup", {
+      active: true,
+      openerId: page.targetId,
+    });
     await task.waitForControl();
     await assert.rejects(() => page.url(), /handed off/);
     await assert.rejects(() => sibling.page(page.label).url(), /handed off/);
     assert.equal(await task.page(page.label).url(), "https://example.test/one");
+    assert.equal(task.userPage().targetId, "user-popup");
+    assert.equal(task.userPage().openedBy, "unknown");
 
     assert.match(await roundStatusLine(), /^\[7 "research" ready: /);
+  });
+});
+
+test("looking up a stale agent descriptor cannot renew a finished space", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a", {
+      async completeTaskSpace() {},
+    });
+    const lookupVersion = taskSpaceLookupVersion();
+    const page = await openTestPage(task, "https://example.test/one");
+    await task.finish({ keep: [page.label] });
+    await assert.rejects(
+      taskForRound(fixture, "unverified").tabs(),
+      /already finished/,
+    );
+    const claimed = taskForRound(fixture, "explicit-claim", {}, "verified");
+    assert.equal((await claimed.pages()).length, 1);
+    assert.throws(
+      () => taskForRound(fixture, "stale", {}, lookupVersion),
+      /changed control during lookup/,
+    );
   });
 });
 
@@ -2726,7 +2760,7 @@ test("a finished task handle cannot operate on its former space", async () => {
     const sibling = taskForRound(fixture, "round-a");
     const page = await openTestPage(task, "https://example.test/one");
     await task.finish({ keep: [page.label] });
-    const reopened = taskForRound(fixture, "round-b");
+    const reopened = taskForRound(fixture, "round-b", {}, "verified");
     assert.equal((await reopened.pages()).length, 1);
     fixture.calls.length = 0;
     for (const use of [
@@ -2802,7 +2836,7 @@ test("claim repairs a retained ledger after terminal persistence fails", async (
     );
     await assert.rejects(task.newPage(), /already finished/);
 
-    const reclaimed = taskForRound(fixture, "round-b", { ledger });
+    const reclaimed = taskForRound(fixture, "round-b", { ledger }, "verified");
     await captureTaskSpaceUserBoundary(reclaimed);
     assert.equal(attempts, 2);
     assert.equal(
@@ -2862,6 +2896,7 @@ test("Page reports user ownership for an unknown label in a space the user owns"
       {
         ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
         ...fixture.services,
+        gate: new NativeOperationGate(fixture.services),
       },
     );
     await assert.rejects(
@@ -7143,6 +7178,46 @@ test("Page.waitForEvent exposes a Playwright-style download object", async () =>
   });
 });
 
+test("TaskSpace stops an armed download waiter before handing off or finishing", async () => {
+  for (const boundary of ["handoff", "finish"]) {
+    await withFixture(async (fixture) => {
+      const event = Promise.withResolvers();
+      const armed = Promise.withResolvers();
+      let disposed = false;
+      const assertDisposed = () => assert.equal(disposed, true);
+      const task = taskForRound(fixture, "round-a", {
+        async handOffTaskSpace() {
+          assertDisposed();
+        },
+        async completeTaskSpace() {
+          assertDisposed();
+        },
+        prepareDownload() {
+          return {
+            async ready() {
+              armed.resolve();
+            },
+            event: event.promise,
+            async dispose(error) {
+              disposed = true;
+              event.reject(error);
+            },
+          };
+        },
+      });
+      const page = await openTestPage(task, "https://example.test/download");
+      const waiting = assert.rejects(
+        page.waitForEvent("download"),
+        /task control ended/,
+      );
+      await armed.promise;
+      if (boundary === "handoff") await task.handOff();
+      else await task.finish({ keep: "all" });
+      await waiting;
+    });
+  }
+});
+
 test("Page reapplies download behavior after its CDP session reconnects", async () => {
   await withFixture(async (fixture) => {
     let markFirstReady;
@@ -7271,6 +7346,46 @@ test("Page.waitForURL immediately reports a matching popup opened by this Page",
         return true;
       },
     );
+  });
+});
+
+test("Page.waitForURL yields to popup discovery triggered during a URL probe", async () => {
+  await withFixture(async (fixture) => {
+    resetPageNotices();
+    const expected = "https://example.test/delayed-popup";
+    let emitPopup = false;
+    let opener;
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (
+          emitPopup &&
+          method === "Runtime.evaluate" &&
+          params.expression === "location.href"
+        ) {
+          emitPopup = false;
+          fixture.addExternalTab("target-popup", expected, {
+            openerId: opener,
+          });
+          fixture.emitBrowserEvent("Target.targetCreated", {
+            targetInfo: {
+              targetId: "target-popup",
+              type: "page",
+              openerId: opener,
+              url: expected,
+            },
+          });
+        }
+        return fixture.services.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    await initializeTaskSpaceHandle(task);
+    const source = await openTestPage(task, "https://example.test/source");
+    opener = source.targetId;
+    emitPopup = true;
+    await assert.rejects(source.waitForURL(expected, { timeout: 1_000 }), {
+      code: "EGO_URL_OPENED_IN_POPUP",
+      message: /popup p2 opened/,
+    });
   });
 });
 
@@ -9654,6 +9769,9 @@ test("a screenshot still stops the navigation when the renderer probe also goes 
     const baseCdp = fixture.services.cdp;
     let pending = false;
     const stops = [];
+    const recovering = Promise.withResolvers();
+    const continueRecovery = Promise.withResolvers();
+    const order = [];
     const task = taskForRound(fixture, "round-a", {
       async screenshot(path, options, sessionId) {
         pending = true;
@@ -9665,31 +9783,39 @@ test("a screenshot still stops the navigation when the renderer probe also goes 
       },
       async cdp(method, params, sessionId, timeoutMs) {
         if (pending && method === "Runtime.evaluate") {
+          recovering.resolve();
+          await continueRecovery.promise;
           throw new CdpRequestTimeoutError(method, timeoutMs, sessionId);
         }
         if (method === "Page.stopLoading") {
+          order.push("stop");
           stops.push({ sessionId, timeoutMs });
           pending = false;
           return {};
         }
+        if (method === "Page.navigate") order.push("navigate");
         return baseCdp(method, params, sessionId, timeoutMs);
       },
     });
     const page = await openTestPage(task, "https://example.test/previous");
 
-    await assert.rejects(
-      () => page.screenshot(),
-      (error) => {
-        assert.equal(error.code, "EGO_PAGE_UNRESPONSIVE");
-        assert.equal(error.stopped, true);
-        assert.match(
-          error.message,
-          /did not answer Page\.captureScreenshot within 15000ms: a main-frame navigation had started but not committed\./,
-        );
-        return true;
-      },
-    );
+    order.length = 0;
+    const shot = assert.rejects(page.screenshot(), (error) => {
+      assert.equal(error.code, "EGO_PAGE_UNRESPONSIVE");
+      assert.equal(error.stopped, true);
+      assert.match(
+        error.message,
+        /did not answer Page\.captureScreenshot within 15000ms: a main-frame navigation had started but not committed\./,
+      );
+      return true;
+    });
+    await recovering.promise;
+    const navigation = page.goto("https://example.test/next");
+    await new Promise((resolve) => setImmediate(resolve));
+    continueRecovery.resolve();
+    await Promise.all([shot, navigation]);
     assert.equal(stops.length, 1);
+    assert.deepEqual(order, ["stop", "navigate"]);
   });
 });
 

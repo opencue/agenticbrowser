@@ -179,7 +179,8 @@ try {
   result = { detected: true, provider: 'hcaptcha', kind: 'captcha', handled: false, error: err.message };
 }
 console.log(JSON.stringify(result));
-await task.finish({ keep: [] });
+const cleanup = await takeOverTaskSpace(task.spaceId);
+await cleanup.finish({ keep: [] });
 `);
     const r = readResult(out);
     assert.equal(r.detected, true, "challenge detected");
@@ -202,7 +203,8 @@ try {
   err = e.message;
 }
 console.log(JSON.stringify({ threw: Boolean(err), msg: err || '' }));
-await task.finish({ keep: [] });
+const cleanup = await takeOverTaskSpace(task.spaceId);
+await cleanup.finish({ keep: [] });
 `);
     const r = readResult(out);
     assert.equal(r.threw, true, "should have thrown in headless mode");

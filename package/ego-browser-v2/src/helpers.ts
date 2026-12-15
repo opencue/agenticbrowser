@@ -22,6 +22,7 @@ import {
   initializeTaskSpaceHandle,
   touchTaskSpaceForRound,
   rollbackCreatedTaskSpace,
+  taskSpaceLookupVersion,
 } from "./page-model.js";
 import {
   loadBrowserToolSource,
@@ -359,6 +360,8 @@ export async function createTaskSpace(
       select: false,
       op: "createTaskSpace",
     }),
+    // A native creation establishes a new lifetime independently of lookups.
+    taskSpaceLookupVersion(),
   );
 }
 
@@ -375,6 +378,7 @@ export async function useTaskSpace(nameOrId: string | number, extra?: unknown) {
       "useTaskSpace takes only nameOrId; options such as profileId belong on createTaskSpace(name, { profileId })",
     );
   }
+  const lookupVersion = taskSpaceLookupVersion();
   const spaces = await listTaskSpaces();
   const existing = findMatchingTaskSpace(spaces, nameOrId);
   if (!existing) {
@@ -397,10 +401,10 @@ export async function useTaskSpace(nameOrId: string | number, extra?: unknown) {
     );
   }
   if (isAgentOwned(existing.ownership)) {
-    return initializeResolvedTaskSpace({
-      descriptor: existing,
-      created: false,
-    });
+    return initializeResolvedTaskSpace(
+      { descriptor: existing, created: false },
+      lookupVersion,
+    );
   }
   if (existing.ownership === "user") {
     throw buildEgoError(
@@ -426,10 +430,12 @@ export async function taskSpace(
 ) {
   assertTaskSpaceLocator("taskSpace", nameOrId);
   validatePublicApiOptions("taskSpace", options);
+  const lookupVersion = taskSpaceLookupVersion();
   const { profileId } = options;
   if (profileId === undefined) {
     return initializeResolvedTaskSpace(
       await resolveTaskSpace(nameOrId, { select: false, op: "taskSpace" }),
+      lookupVersion,
     );
   }
   if (typeof nameOrId !== "string") {
@@ -445,11 +451,16 @@ export async function taskSpace(
   }
   return initializeResolvedTaskSpace(
     await createTaskSpaceResolution(nameOrId, profileId, { select: false }),
+    lookupVersion,
   );
 }
 
-async function initializeResolvedTaskSpace(resolution) {
-  const task = createTaskSpaceHandle(resolution.descriptor);
+async function initializeResolvedTaskSpace(resolution, lookupVersion: number) {
+  const task = createTaskSpaceHandle(
+    resolution.descriptor,
+    {},
+    resolution.created ? "verified" : lookupVersion,
+  );
   if (!resolution.created) {
     await initializeTaskSpaceHandle(task);
     return task;
@@ -476,12 +487,16 @@ async function initializeResolvedTaskSpace(resolution) {
 export async function claimTaskSpace(nameOrId) {
   const space = await findTaskSpace(nameOrId, "claimTaskSpace");
   const claimed = await claimResolvedTaskSpace(space, "claimTaskSpace");
-  const task = createTaskSpaceHandle({
-    // The native claim response omits who created the space; the listing has it.
-    createdBy: space.createdBy,
-    ...claimed,
-    ownership: "agent",
-  });
+  const task = createTaskSpaceHandle(
+    {
+      // The native claim response omits who created the space; the listing has it.
+      createdBy: space.createdBy,
+      ...claimed,
+      ownership: "agent",
+    },
+    {},
+    "verified",
+  );
   await captureTaskSpaceUserBoundary(task);
   await initializeTaskSpaceHandle(task);
   return task;
@@ -621,7 +636,11 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
   }
   await invokeEgo("takeOverTaskSpace", () => ego.takeOverTaskSpace());
   if (descriptor) {
-    const task = createTaskSpaceHandle({ ...descriptor, ownership: "agent" });
+    const task = createTaskSpaceHandle(
+      { ...descriptor, ownership: "agent" },
+      {},
+      "verified",
+    );
     // Repeatedly ensuring control over an already agent-controlled space is a
     // no-op, not a user interaction boundary. Only delegated spaces can have
     // gained tabs through user activity since the Agent last controlled them.

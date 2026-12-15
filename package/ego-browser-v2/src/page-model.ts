@@ -932,15 +932,18 @@ const describeMissingPageToken = Symbol("describeMissingPage");
 const finishedTaskToken = Symbol("finishedTask");
 const taskSignalToken = Symbol("taskSignal");
 const taskFileChoosersToken = Symbol("taskFileChoosers");
+const taskDownloadsToken = Symbol("taskDownloads");
 const taskControlSignalToken = Symbol("taskControlSignal");
 const touchRoundToken = Symbol("touchRound");
 type TaskLifetime = {
   operations: AbortController;
   control: AbortController;
   fileChoosers: Set<FileChooserInterception>;
+  downloads: Set<DownloadInterception>;
 };
 type TaskAuthority = {
   lifetime: TaskLifetime;
+  version: number;
   repair?: "retain" | "discard";
 };
 const taskAuthorities = new WeakMap<
@@ -953,6 +956,7 @@ function newTaskLifetime(): TaskLifetime {
     operations: new AbortController(),
     control: new AbortController(),
     fileChoosers: new Set(),
+    downloads: new Set(),
   };
 }
 /** Gate mode for work that may run alongside other Pages of the same space. */
@@ -1086,9 +1090,17 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
  * The helper layer owns name/id resolution; this layer owns page identity and
  * routes every browser operation through the native operation gate.
  */
+let controlVersion = 0;
+
+/** Snapshot before native lookup so its result cannot cross a control boundary. */
+export function taskSpaceLookupVersion(): number {
+  return controlVersion;
+}
+
 export function createTaskSpaceHandle(
   descriptor: TaskSpaceDescriptor,
   overrides: Partial<PageModelServices> = {},
+  boundary: number | "verified" = controlVersion,
 ): TaskSpace {
   if (!descriptor || !Number.isInteger(descriptor.id)) {
     throw new TypeError("TaskSpace requires a numeric id");
@@ -1108,7 +1120,7 @@ export function createTaskSpaceHandle(
   if (!Number.isInteger(services.pageBudget) || services.pageBudget < 1) {
     throw new TypeError("pageBudget must be a positive integer");
   }
-  return new TaskSpace(descriptor, services);
+  return new TaskSpace(descriptor, services, boundary);
 }
 
 /**
@@ -1159,12 +1171,15 @@ class TaskSpace {
   readonly #legacyLabels = new Map<string, string>();
   #stopBrowserEvents?: () => void;
   #backgroundDiscoveryInitialized = false;
-  readonly #authorities: Map<number, TaskAuthority>;
   readonly #authority: TaskAuthority;
   readonly #lifetime: TaskLifetime;
   #control: AbortSignal;
 
-  constructor(descriptor: TaskSpaceDescriptor, services: PageModelServices) {
+  constructor(
+    descriptor: TaskSpaceDescriptor,
+    services: PageModelServices,
+    boundary: number | "verified",
+  ) {
     this.taskId = descriptor.taskId;
     this.id = descriptor.id;
     this.name = descriptor.name;
@@ -1175,13 +1190,20 @@ class TaskSpace {
     let authorities = taskAuthorities.get(services.gate);
     if (!authorities)
       taskAuthorities.set(services.gate, (authorities = new Map()));
-    this.#authorities = authorities;
     let authority = authorities.get(this.id);
     if (!authority) {
-      authority = { lifetime: newTaskLifetime() };
+      authority = { lifetime: newTaskLifetime(), version: 0 };
       authorities.set(this.id, authority);
-    } else if (authority.lifetime.operations.signal.aborted) {
+    } else if (boundary !== "verified" && authority.version > boundary) {
+      throw new Error(
+        `task space ${this.id} changed control during lookup; resolve it again`,
+      );
+    } else if (
+      boundary === "verified" &&
+      authority.lifetime.operations.signal.aborted
+    ) {
       authority.lifetime = newTaskLifetime();
+      authority.version = ++controlVersion;
     }
     this.#authority = authority;
     this.#lifetime = authority.lifetime;
@@ -1229,6 +1251,10 @@ class TaskSpace {
 
   get [taskFileChoosersToken](): Set<FileChooserInterception> {
     return this.#lifetime.fileChoosers;
+  }
+
+  get [taskDownloadsToken](): Set<DownloadInterception> {
+    return this.#lifetime.downloads;
   }
 
   get [taskControlSignalToken](): AbortSignal {
@@ -1399,45 +1425,49 @@ class TaskSpace {
         "the user-page boundary is captured automatically by claim/takeover",
       );
     }
+    await this.#withOpenSpace(() => this.#captureUserBoundary());
+  }
+
+  async #captureUserBoundary(onReconciled?: () => void): Promise<void> {
     // Control came back to the agent: an earlier terminal status is stale.
     forgetRoundSpaceStatus(this.id);
     this[touchRoundToken]();
-    await this.#withOpenSpace(async () => {
-      await this.#repairTerminalLedger();
-      const tabs = await this.#services.listTabs();
-      if (tabs.length === 0) {
-        this.#userPage = undefined;
-        return;
-      }
-      let ledger = await this.#services.ledger.reconcile(
-        this.id,
-        tabs.map((tab) => tab.targetId),
-        {
-          assignLabels: this.ownership === "agent",
-          afterUserControl: true,
-          blankTargetIds: blankTabIds(tabs),
-        },
-      );
-      const active = tabs.find((tab) => tab.active);
-      // The user left the SDK's blank anchor in front: make it an agent Page
-      // so userPage() can be navigated like any other Page.
-      if (
-        active &&
-        this.ownership === "agent" &&
-        ledger.unmanagedTargets[active.targetId] === "agent" &&
-        !labelForTarget(ledger, active.targetId)
-      ) {
-        await this.#services.ledger.addPage(this.id, active.targetId, {
-          openedBy: "agent",
-        });
-        ledger = await this.#services.ledger.read(this.id);
-      }
-      this.#userPage = active
-        ? tabInventory(this, this.#services, ledger, tabs).find(
-            (item) => item.targetId === active.targetId,
-          )?.page
-        : undefined;
-    });
+    await this.#repairTerminalLedger();
+    const tabs = await this.#services.listTabs();
+    if (tabs.length === 0) {
+      onReconciled?.();
+      this.#userPage = undefined;
+      return;
+    }
+    let ledger = await this.#services.ledger.reconcile(
+      this.id,
+      tabs.map((tab) => tab.targetId),
+      {
+        assignLabels: this.ownership === "agent",
+        afterUserControl: true,
+        blankTargetIds: blankTabIds(tabs),
+      },
+    );
+    const active = tabs.find((tab) => tab.active);
+    // The user left the SDK's blank anchor in front: make it an agent Page
+    // so userPage() can be navigated like any other Page.
+    if (
+      active &&
+      this.ownership === "agent" &&
+      ledger.unmanagedTargets[active.targetId] === "agent" &&
+      !labelForTarget(ledger, active.targetId)
+    ) {
+      await this.#services.ledger.addPage(this.id, active.targetId, {
+        openedBy: "agent",
+      });
+      ledger = await this.#services.ledger.read(this.id);
+    }
+    onReconciled?.();
+    this.#userPage = active
+      ? tabInventory(this, this.#services, ledger, tabs).find(
+          (item) => item.targetId === active.targetId,
+        )?.page
+      : undefined;
   }
 
   /**
@@ -1486,14 +1516,15 @@ class TaskSpace {
           this.#assertUnfinished();
           if (this.#control.aborted) {
             const restartDiscovery = this.#backgroundDiscoveryInitialized;
-            this.#control = this.#lifetime.control.signal;
-            this.#userPage = undefined;
+            await this.#captureUserBoundary(() => {
+              this.#control = this.#lifetime.control.signal;
+            });
             this.#backgroundDiscoveryInitialized = false;
             if (restartDiscovery) return "restart-discovery";
           }
           return true;
         },
-        { ...SHARED, signal: this[taskSignalToken] },
+        { signal: this[taskSignalToken] },
       );
       if (available) {
         this[taskControlSignalToken].throwIfAborted();
@@ -1520,7 +1551,7 @@ class TaskSpace {
   async handOff(): Promise<void> {
     await this.#withOpenSpace(async () => {
       await this.#reconcilePages();
-      await this.#disposeFileChoosers();
+      await this.#disposeInterceptions();
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
         await this.#services.handOffTaskSpace();
@@ -1531,6 +1562,7 @@ class TaskSpace {
           ),
         );
         this.#lifetime.control = new AbortController();
+        this.#authority.version = ++controlVersion;
       } catch (error) {
         await this.#services.ledger.cancelUserControl(this.spaceId);
         throw error;
@@ -1599,7 +1631,7 @@ class TaskSpace {
 
       const nothingLeft =
         keepsNothing || Object.keys(ledger.pages).length === 0;
-      await this.#disposeFileChoosers();
+      await this.#disposeInterceptions();
       if (nothingLeft && protectedTabCount === 0) {
         await this.#services.closeTaskSpace();
         recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
@@ -1693,6 +1725,7 @@ class TaskSpace {
     options: { retain?: boolean } = {},
   ): Promise<void> {
     this.#authority.repair = options.retain ? "retain" : "discard";
+    this.#authority.version = ++controlVersion;
     this.#lifetime.operations.abort(
       new Error(`task space ${taskSpaceLocatorText(this)} already finished`),
     );
@@ -1710,12 +1743,6 @@ class TaskSpace {
         this.#services.hostNavigationTimeouts,
         this.spaceId,
       );
-      if (
-        !this.#authority.repair &&
-        this.#authority.lifetime === this.#lifetime
-      ) {
-        this.#authorities.delete(this.id);
-      }
     }
   }
 
@@ -1728,9 +1755,13 @@ class TaskSpace {
     this.#authority.repair = undefined;
   }
 
-  async #disposeFileChoosers(): Promise<void> {
-    const interceptors = [...this[taskFileChoosersToken]];
+  async #disposeInterceptions(): Promise<void> {
+    const interceptors = [
+      ...this[taskFileChoosersToken],
+      ...this[taskDownloadsToken],
+    ];
     this[taskFileChoosersToken].clear();
+    this[taskDownloadsToken].clear();
     await Promise.all(
       interceptors.map((interception) =>
         interception.dispose(new Error("task control ended")),
@@ -2203,6 +2234,7 @@ type PendingFileChooser = {
 type ArmedDownload = {
   page: PageTarget;
   interception: DownloadInterception;
+  release(reason?: Error): Promise<void>;
 };
 
 type PendingDownload = {
@@ -2662,11 +2694,37 @@ class Page {
   ): Promise<void> {
     validatePublicApiOptions("Page.waitForURL", options);
     const page = await this.#resolve();
-    return this.#sharedPage(page, ({ sessionId }) =>
-      waitForURLInPage(this.#services, sessionId, expected, options, {
+    // Lease each read, not the whole wait: queued popup discovery must be
+    // able to commit its label before the next iteration checks for notices.
+    return waitForURLInPage(
+      this.#services,
+      async (remainingMs) => {
+        const signal = AbortSignal.timeout(Math.ceil(remainingMs));
+        try {
+          return await this.#leasePage(
+            page,
+            async ({ sessionId }) => {
+              const response = await this.#services.cdp(
+                "Runtime.evaluate",
+                { expression: "location.href", returnByValue: true },
+                sessionId,
+                Math.min(1_000, remainingMs),
+              );
+              return response?.result?.value;
+            },
+            { ...SHARED, signal, sessionTimeoutMs: remainingMs },
+          );
+        } catch (error) {
+          if (signal.aborted && error === signal.reason) return undefined;
+          throw error;
+        }
+      },
+      expected,
+      options,
+      {
         interrupt: (lastUrl, matches) =>
           matchingPopupWaitError(this.spaceId, this.label, lastUrl, matches),
-      }),
+      },
     );
   }
 
@@ -2747,11 +2805,17 @@ class Page {
           const interception = this.#services.prepareDownload(page.targetId, {
             timeoutMs,
           });
+          const interceptors = this.#task[taskDownloadsToken];
+          interceptors.add(interception);
+          const release = async (reason?: Error) => {
+            if (interceptors.delete(interception))
+              await interception.dispose(reason);
+          };
           try {
             await interception.ready(sessionId);
-            return { page, interception };
+            return { page, interception, release };
           } catch (error) {
-            await interception.dispose(asError(error));
+            await release(asError(error));
             throw error;
           }
         });
@@ -2763,7 +2827,10 @@ class Page {
       try {
         armed = await pending.arm;
         const artifact = await armed.interception.event;
+        this.#control.throwIfAborted();
+        const interception = armed.interception;
         const active = artifact.finished.finally(() => {
+          this.#task[taskDownloadsToken].delete(interception);
           if (this.#activeDownload === active) {
             this.#activeDownload = undefined;
           }
@@ -2772,7 +2839,7 @@ class Page {
         void active.catch(() => {});
         return new Download(this, artifact);
       } catch (error) {
-        if (armed) await armed.interception.dispose(asError(error));
+        if (armed) await armed.release(asError(error));
         throw error;
       } finally {
         if (this.#pendingDownload === pending) {
@@ -4093,34 +4160,34 @@ class Page {
     operation: (context: PageExecutionContext) => T | Promise<T>,
     options: WithPageOptions = {},
   ): Promise<T> {
-    let activeSessionId: string | undefined;
-    try {
-      return await this.#leasePage(
-        page,
-        (context) => {
-          activeSessionId = context.sessionId;
-          return operation(context);
-        },
-        options,
-      );
-    } catch (error) {
-      if (
-        !isCdpRequestTimeoutError(error) ||
-        isPageUnresponsiveError(error) ||
-        isBrowserLevelMethod(error.method)
-      ) {
-        throw error;
-      }
-      throw await this.#describeUnresponsivePage(
-        new PageUnresponsiveError(
-          error.method,
-          error.timeoutMs,
-          page.targetId,
-          error.sessionId ?? activeSessionId,
-        ),
-        page,
-      );
-    }
+    return this.#leasePage(
+      page,
+      async (context) => {
+        try {
+          return await operation(context);
+        } catch (error) {
+          if (
+            !isCdpRequestTimeoutError(error) ||
+            isPageUnresponsiveError(error) ||
+            isBrowserLevelMethod(error.method)
+          ) {
+            throw error;
+          }
+          // Keep the original Page lease until recovery ends, so another
+          // operation cannot start navigating this Page before stopLoading.
+          throw await this.#describeUnresponsivePage(
+            new PageUnresponsiveError(
+              error.method,
+              error.timeoutMs,
+              page.targetId,
+              error.sessionId ?? context.sessionId,
+            ),
+            page,
+          );
+        }
+      },
+      options,
+    );
   }
 
   async #frameSessions(

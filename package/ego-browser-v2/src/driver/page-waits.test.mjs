@@ -505,7 +505,7 @@ test("waitForURLInPage recovers from a transient execution-context change", asyn
     },
   };
 
-  await waitForURLInPage(services, "session:page", /\/ready$/g, {
+  await waitForURLInPage(services, locationReader(services), /\/ready$/g, {
     timeout: 500,
   });
 
@@ -544,7 +544,7 @@ test("waitForURLInPage supports Playwright-style URL globs", async () => {
 
   await waitForURLInPage(
     services,
-    "session:page",
+    locationReader(services),
     "**/releases/{draft,ready}/*?channel=*",
     { timeout: 500 },
   );
@@ -573,7 +573,7 @@ test("waitForURLInPage passes a URL object to a synchronous predicate", async ()
 
   await waitForURLInPage(
     services,
-    "session:page",
+    locationReader(services),
     (url) => {
       assert(url instanceof URL);
       seen.push(url.href);
@@ -587,6 +587,18 @@ test("waitForURLInPage passes a URL object to a synchronous predicate", async ()
     "https://example.test/jobs?id=42",
   ]);
 });
+
+function locationReader(services) {
+  return async (budget) => {
+    const response = await services.cdp(
+      "Runtime.evaluate",
+      { expression: "location.href", returnByValue: true },
+      "session:page",
+      Math.min(1_000, budget),
+    );
+    return response.result?.value;
+  };
+}
 
 test("document load waits do not sleep past the budget after a slow probe", async () => {
   let now = 0;

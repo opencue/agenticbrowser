@@ -21,6 +21,9 @@ function fakes({
       calls.push("handOff");
       this.ownership = "agentDelegatedToUser";
     },
+    async waitForControl() {
+      calls.push("resume");
+    },
   };
   const ego = {
     showUserAction: async (o) => (
@@ -84,6 +87,7 @@ describe("task.requestUserAction", () => {
       ["notify", null],
       "wait",
       ["clear", "k"],
+      "resume",
     ]);
   });
 

@@ -302,9 +302,8 @@ every tab as `{ label?, page, targetId, title, url, active, openedBy }`.
 
 ### When the user must act
 
-Set site permissions in advance as in "Browser permission requests"; the user
-handles permission prompts that are already showing, device choosers, and other
-prompts the browser itself shows.
+The user handles site permission prompts, device choosers, and other prompts
+the browser itself shows.
 
 For a login without credentials from the user, a CAPTCHA, human verification,
 two-factor authentication, or another manual step, call `await task.handOff()`,

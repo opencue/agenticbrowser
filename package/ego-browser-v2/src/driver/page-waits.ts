@@ -269,8 +269,8 @@ function isRetryableSelectorWaitError(
 
 /** Wait until one Page URL matches an exact string, glob, RegExp, or predicate. */
 export async function waitForURLInPage(
-  services: PageWaitServices,
-  sessionId: string,
+  services: Pick<PageWaitServices, "now" | "sleep">,
+  readLocation: (timeoutMs: number) => Promise<string | undefined>,
   expected: PageURLMatcher,
   options: PageWaitForURLOptions = {},
   hooks: PageWaitForURLHooks = {},
@@ -281,14 +281,9 @@ export async function waitForURLInPage(
   let lastUrl = "";
   while (services.now() <= deadline) {
     const remaining = Math.max(1, deadline - services.now());
-    let response;
+    let url: string | undefined;
     try {
-      response = await services.cdp(
-        "Runtime.evaluate",
-        { expression: "location.href", returnByValue: true },
-        sessionId,
-        Math.min(1_000, remaining),
-      );
+      url = await readLocation(remaining);
     } catch (error) {
       if (isRuntimeEvaluateTimeout(error)) {
         if (services.now() >= deadline) break;
@@ -296,8 +291,8 @@ export async function waitForURLInPage(
         throw error;
       }
     }
-    if (typeof response?.result?.value === "string") {
-      lastUrl = response.result.value;
+    if (typeof url === "string") {
+      lastUrl = url;
       if (matcher.matches(lastUrl)) return;
     }
     const interruption = hooks.interrupt?.(lastUrl, matcher.matches);
