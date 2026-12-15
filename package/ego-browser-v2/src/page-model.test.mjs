@@ -1261,6 +1261,7 @@ test("tab reconciliation reports a late page without requiring an explicit wait"
     resetPageNotices();
     const task = taskForRound(fixture, "round-a");
     const source = await openTestPage(task, "https://example.test/source");
+    await task.tabs(); // Establish the baseline before the popup opens.
     fixture.addExternalTab("target-delayed", "https://example.test/delayed", {
       openerId: source.targetId,
     });
@@ -2555,6 +2556,7 @@ test("an unhandled popup is reported in the status line instead of a separate bl
     const task = taskForRound(fixture, "round-a");
     await initializeTaskSpaceHandle(task);
     const source = await openTestPage(task, "https://example.test/source");
+    await task.tabs();
     fixture.addExternalTab("target-popup", "https://example.test/popup", {
       openerId: source.targetId,
     });
@@ -9222,6 +9224,7 @@ test("tabs automatically manages a tab created during agent control", async () =
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
     await openTestPage(task, "https://example.test/managed");
+    await task.tabs();
     fixture.tabs.set("target-popup", {
       targetId: "target-popup",
       url: "https://example.test/popup",
