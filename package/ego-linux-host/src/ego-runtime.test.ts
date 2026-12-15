@@ -39,9 +39,13 @@ function makeFakeCdp(initial: CdpPageTarget[] = []): FakeCdp {
       }
       if (method === "Target.getTargetInfo") {
         const { targetId } = params as { targetId: string };
-        return {
-          targetInfo: fake.targets.find((tab) => tab.targetId === targetId),
-        };
+        const targetInfo = fake.targets.find((tab) => tab.targetId === targetId);
+        if (!targetInfo) {
+          throw new Error(
+            "CDP error for Target.getTargetInfo: No target with given id found",
+          );
+        }
+        return { targetInfo };
       }
       if (method === "Accessibility.enable") return {};
       if (method === "Browser.getWindowForTarget") return { windowId: 7 };
@@ -259,11 +263,12 @@ test("repeated partial lists do not erase a tab from the verified scope", async 
   const space = sm.createAgentSpace("partial");
   sm.use(space.id);
   const page = await runtime.handle("createTab", { url: "about:blank" });
-  const [hidden] = fakeCdp.targets.splice(0, 1);
+  const originalList = fakeCdp.listPageTargets;
+  fakeCdp.listPageTargets = async () => [];
   assert.equal((await runtime.handle("listTabs")).verifiedScope, false);
   assert.equal((await runtime.handle("listTabs")).verifiedScope, false);
   assert.deepEqual(sm.targetsForSelected(), [page.targetId]);
-  fakeCdp.targets.push(hidden);
+  fakeCdp.listPageTargets = originalList;
   assert.equal((await runtime.handle("listTabs")).verifiedScope, true);
 });
 
@@ -411,6 +416,39 @@ test("closeTaskSpace removes agent space and closes targets", async () => {
   );
   assert.deepEqual(fakeCdp.closedTargets, ["t-close"]);
 });
+
+for (const guarded of [true, false]) {
+  test(`${guarded ? "guarded finish" : "explicit close"} keeps a pending hidden tab registered`, async () => {
+    const { sm, fakeCdp, runtime } = setup();
+    const space = sm.createAgentSpace("pending-close");
+    sm.use(space.id);
+    const { targetId } = await runtime.handle("createTab");
+    const guard = { spaceId: space.id, targetIds: [targetId], blankTargetIds: [] };
+    const close = () =>
+      guarded
+        ? runtime.handle("closeTaskSpaceIfUnchanged", guard)
+        : runtime.handle("closeTaskSpace");
+    const { send, listPageTargets } = fakeCdp;
+    let hidden = false;
+    fakeCdp.send = async (method, ...args) => {
+      if (method !== "Target.closeTarget") return send(method, ...args);
+      hidden = true;
+      return { success: true };
+    };
+    fakeCdp.listPageTargets = () =>
+      hidden ? Promise.resolve([]) : listPageTargets();
+
+    if (guarded) assert.deepEqual(await close(), { closed: false });
+    else await assert.rejects(close, /could not be closed/);
+    await runtime.handle("listTaskSpaces");
+    assert.deepEqual(sm.selected()?.targetIds, [targetId]);
+    assert.equal(fakeCdp.targets[0].targetId, targetId);
+    fakeCdp.send = send;
+    hidden = false;
+    assert.deepEqual(await close(), guarded ? { closed: true } : { done: true });
+    assert.equal(sm.list().some(({ id }) => id === space.id), false);
+  });
+}
 
 test("guarded finish refuses an unlisted target and never closes another space", async () => {
   const { sm, fakeCdp, runtime } = setup({

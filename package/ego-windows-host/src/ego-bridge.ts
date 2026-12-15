@@ -295,11 +295,21 @@ export function createEgoBridge(options: BridgeOptions) {
       if (!space) {
         return NOT_SELECTED;
       }
-      for (const targetId of [...space.targetIds]) {
-        if (space.targetIds.includes(targetId))
-          await closeTrackedTarget(targetId);
+      const owner = space.ownership;
+      const unchanged = () =>
+        registry.current() === space && space.ownership === owner;
+      const remaining = new Set(space.targetIds);
+      for (const targetId of remaining) {
+        if (
+          !unchanged() ||
+          space.targetIds.length !== remaining.size ||
+          !space.targetIds.every((id) => remaining.has(id)) ||
+          !(await closeTrackedTarget(targetId))
+        )
+          break;
+        remaining.delete(targetId);
       }
-      if (space.targetIds.length > 0) {
+      if (!unchanged() || remaining.size > 0 || space.targetIds.length > 0) {
         return {
           error: "Some task space tabs could not be closed. Try again.",
         };
@@ -343,12 +353,13 @@ export function createEgoBridge(options: BridgeOptions) {
         }
         const space = current();
         if (
-          !space?.targetIds.includes(targetId) ||
+          space?.targetIds.length !== expected.size ||
           !space.targetIds.every((id) => expected.has(id))
         ) {
           return { closed: false };
         }
         if (!(await closeTrackedTarget(targetId))) return { closed: false };
+        expected.delete(targetId);
       }
       const after = current();
       if (!after || after.targetIds.length !== 0) return { closed: false };

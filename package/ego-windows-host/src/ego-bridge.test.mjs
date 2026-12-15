@@ -439,6 +439,55 @@ test("guarded finish does not close an anchor moved to another space during veri
   });
 });
 
+test("guarded finish does not close an anchor when another guarded tab moves", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const space = await selectFreshSpace(ego);
+    const other = await ego.createTaskSpace("other");
+    const [anchor] = registry.get(space.id).targetIds;
+    const { targetId: moved } = await ego.createTab("https://a.example");
+    const request = hostConnection.request;
+    hostConnection.request = async (method, ...args) => {
+      const result = await request(method, ...args);
+      if (method === "Target.getTargetInfo" && args[0].targetId === anchor) {
+        registry.untrackTarget(moved);
+        registry.trackTarget(moved, other.id);
+      }
+      return result;
+    };
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: space.id,
+        targetIds: [anchor, moved],
+        blankTargetIds: [anchor],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(registry.get(space.id).targetIds, [anchor]);
+    assert.ok(registry.get(other.id).targetIds.includes(moved));
+    assert.ok(
+      !hostConnection.requests.some(
+        ({ method }) => method === "Target.closeTarget",
+      ),
+    );
+  });
+});
+
+test("explicit close stops after a handoff while the first tab closes", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const space = await selectFreshSpace(ego);
+    const { targetId: remaining } = await ego.createTab("https://a.example");
+    const request = hostConnection.request;
+    hostConnection.request = async (method, ...args) => {
+      const result = await request(method, ...args);
+      if (method === "Target.closeTarget") await ego.handOffTaskSpace();
+      return result;
+    };
+    assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
+    assert.equal(registry.get(space.id).ownership, "agentDelegatedToUser");
+    assert.deepEqual(registry.get(space.id).targetIds, [remaining]);
+  });
+});
+
 test("completeTaskSpace keeps the tabs and hands the space to the user", async () => {
   await withBridge(async ({ ego, registry, hostConnection }) => {
     const created = await selectFreshSpace(ego);
