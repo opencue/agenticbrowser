@@ -70,6 +70,7 @@ install() (
   [ -f "$pkg/dist/out/index.js" ] || die "build produced no dist/out/index.js"
 
   local sdk_stage="" skill_stage="" backup="" committed=false
+  local -a changed_links=()
   # Stage next to each destination so moving the finished copy into place
   # never falls back to a potentially partial cross-filesystem copy.
   restore_stage() {
@@ -88,8 +89,23 @@ install() (
     rm -rf "$stage"
   }
   finish_install() {
-    local status=$?
+    local status=$? link
     trap - EXIT
+    if [ "$committed" = false ]; then
+      for link in ${changed_links[@]+"${changed_links[@]}"}; do
+        # A failed ln may leave no link. Don't replace a custom destination
+        # if another process changed it during the install.
+        if { [ ! -e "$link" ] && [ ! -L "$link" ]; } ||
+          { [ -L "$link" ] && [ "$(readlink "$link")" = "$DEV_ENTRY" ]; }; then
+          ln -sfn "$APP_ENTRY" "$link" ||
+            { echo "Could not restore Skill link: $link" >&2; status=1; }
+        fi
+      done
+      if [ -n "$backup" ] && [ -e "$backup" ] && [ ! -e "$sdk_stage/old" ]; then
+        mv "$backup" "$sdk_stage/old" ||
+          { echo "Recovery copy retained at $backup" >&2; status=1; }
+      fi
+    fi
     restore_stage "$skill_stage" "$DEV_ENTRY" ||
       { echo "Recovery copy retained at $skill_stage" >&2; status=1; }
     restore_stage "$sdk_stage" "$DEBUG_DIR" ||
@@ -125,13 +141,6 @@ install() (
   if [ -e "$DEV_ENTRY" ]; then mv "$DEV_ENTRY" "$skill_stage/old"; fi
   mv "$sdk_stage/new" "$DEBUG_DIR"
   mv "$skill_stage/new" "$DEV_ENTRY"
-  if [ -n "$backup" ]; then
-    mv "$sdk_stage/old" "$backup"
-  fi
-  committed=true
-  [ -z "$backup" ] || echo "Moved the existing debug SDK to $backup"
-  echo "Installed SDK and usage guide from $branch@$commit$dirty"
-
   # The app's entry Skill lives inside the signed app bundle, so the agents'
   # links are pointed at a copy instead of writing into the bundle.
   for link in "${AGENT_LINKS[@]}"; do
@@ -140,11 +149,20 @@ install() (
       continue
     fi
     case "$(readlink "$link")" in
-      "$APP_ENTRY") ln -sfn "$DEV_ENTRY" "$link" ;;
+      "$APP_ENTRY")
+        changed_links+=("$link")
+        ln -sfn "$DEV_ENTRY" "$link"
+        ;;
       "$DEV_ENTRY") ;;
       *) echo "  skip $link: custom Skill link" ;;
     esac
   done
+  if [ -n "$backup" ]; then
+    mv "$sdk_stage/old" "$backup"
+  fi
+  committed=true
+  [ -z "$backup" ] || echo "Moved the existing debug SDK to $backup"
+  echo "Installed SDK and usage guide from $branch@$commit$dirty"
   echo "Development entry Skill: $DEV_ENTRY"
 
   echo "ego-browser skill now prints:"

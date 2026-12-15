@@ -82,6 +82,8 @@ export function parseOnlyCases(configured, availableCaseNames) {
 }
 
 export async function runRealBrowserE2e() {
+  const resultsPath = process.env.EGO_BROWSER_REAL_E2E_RESULTS;
+  if (resultsPath) await rm(resultsPath, { force: true });
   const egoBrowserCli = resolveEgoBrowserCli();
   const keepTaskSpace = isTruthyFlag(process.env.EGO_BROWSER_REAL_E2E_KEEP);
   const forceRun = isTruthyFlag(process.env.EGO_BROWSER_REAL_E2E_FORCE);
@@ -303,7 +305,7 @@ export async function runRealBrowserE2e() {
       cliPath: egoBrowserCli,
     });
     const isFullRun = onlyCases.size === 0;
-    if (isFullRun && !forceRun) {
+    if (isFullRun && !forceRun && !resultsPath) {
       const lastPass = await readLastPass(lastPassRecordPath);
       if (lastPass?.fingerprint === fingerprint) {
         console.log(
@@ -355,6 +357,15 @@ export async function runRealBrowserE2e() {
 
     passed = caseResults.every((r) => r.status !== "fail");
     printSummary(caseResults, Date.now() - totalStartedAt);
+
+    // Publish only after all selected cases returned, including failures.
+    if (resultsPath) {
+      await writeFile(
+        resultsPath,
+        JSON.stringify({ cases: caseResults }, null, 2),
+        "utf8",
+      );
+    }
 
     if (!passed) {
       process.exitCode = 1;

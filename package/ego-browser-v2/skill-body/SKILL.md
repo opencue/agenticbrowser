@@ -67,12 +67,12 @@ EOF
 `createTaskSpace()` creates the space with Page `p1`; navigate that Page instead
 of opening another.
 
-When the output shows the goal is done, start a new round, open the space by the
-same name, and finish it:
+When the output shows the goal is done, start a new round and finish the space
+using its numeric ID from the previous round status (7 in this example):
 
 ```bash
 ego-browser nodejs <<'EOF'
-const task = await useTaskSpace("inspect example page");
+const task = await useTaskSpace(7);
 await task.finish({ keep: [] });
 EOF
 ```
@@ -324,10 +324,11 @@ come back. To claim other spaces, see "Space names and resuming".
 
 ### Finishing when done
 
-Wait for `finish()` to complete before reporting to the user:
+Resume by the verified numeric ID, then wait for `finish()` to complete before
+reporting to the user:
 
 ```js
-const task = await useTaskSpace("trip");
+const task = await useTaskSpace(7); // use the actual ID from the earlier round
 await task.finish({ keep: [] }); // Close your Pages, including ones kept earlier.
 ```
 
