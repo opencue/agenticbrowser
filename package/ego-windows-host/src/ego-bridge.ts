@@ -73,8 +73,9 @@ export function createEgoBridge(options: BridgeOptions) {
   // mapped to the space that sent them: the selection can change before the
   // reply arrives.
   const sniffedCreates = new Map<number, number>();
+  const creatingTabs = new Map<number, number>();
   const hasOutstandingCreate = (spaceId: number) =>
-    [...sniffedCreates.values()].includes(spaceId);
+    creatingTabs.has(spaceId) || [...sniffedCreates.values()].includes(spaceId);
 
   async function targetIsGone(targetId: string): Promise<boolean> {
     try {
@@ -209,12 +210,19 @@ export function createEgoBridge(options: BridgeOptions) {
       if (space.ownership !== "agent") {
         return USER_IN_CONTROL;
       }
-      const created = await hostConnection.request("Target.createTarget", {
-        url,
-      });
-      registry.trackTarget(created.targetId, space.id);
-      registry.setActive(created.targetId, space.id);
-      return { targetId: created.targetId, created: true };
+      creatingTabs.set(space.id, (creatingTabs.get(space.id) ?? 0) + 1);
+      try {
+        const created = await hostConnection.request("Target.createTarget", {
+          url,
+        });
+        registry.trackTarget(created.targetId, space.id);
+        registry.setActive(created.targetId, space.id);
+        return { targetId: created.targetId, created: true };
+      } finally {
+        const remaining = (creatingTabs.get(space.id) ?? 1) - 1;
+        if (remaining > 0) creatingTabs.set(space.id, remaining);
+        else creatingTabs.delete(space.id);
+      }
     },
 
     async listTaskSpaces() {
@@ -362,12 +370,18 @@ export function createEgoBridge(options: BridgeOptions) {
       )
         return { closed: false };
 
+      const isBlank = async (targetId: string) => {
+        const info = await hostConnection
+          .request("Target.getTargetInfo", { targetId })
+          .catch(() => undefined);
+        return info?.targetInfo?.url === "about:blank";
+      };
+      for (const targetId of blanks) {
+        if (!(await isBlank(targetId))) return { closed: false };
+      }
       for (const targetId of expected) {
-        if (blanks.has(targetId)) {
-          const info = await hostConnection
-            .request("Target.getTargetInfo", { targetId })
-            .catch(() => undefined);
-          if (info?.targetInfo?.url !== "about:blank") return { closed: false };
+        if (blanks.has(targetId) && !(await isBlank(targetId))) {
+          return { closed: false };
         }
         const space = current();
         if (

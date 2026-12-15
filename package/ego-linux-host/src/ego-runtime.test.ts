@@ -471,6 +471,30 @@ for (const guarded of [true, false]) {
   });
 }
 
+test("guarded finish refuses a live untracked popup from a work tab", async () => {
+  const { sm, fakeCdp, runtime } = setup();
+  const space = sm.createAgentSpace("work");
+  sm.use(space.id);
+  const { targetId } = await runtime.handle("createTab");
+  fakeCdp.targets.push({
+    targetId: "popup",
+    title: "Work in a new tab",
+    url: "https://example.test/work",
+    type: "page",
+    openerId: targetId,
+  });
+  assert.deepEqual(
+    await runtime.handle("closeTaskSpaceIfUnchanged", {
+      spaceId: space.id,
+      targetIds: [targetId],
+      blankTargetIds: [],
+    }),
+    { closed: false },
+  );
+  assert.deepEqual(fakeCdp.closedTargets, []);
+  assert.equal(sm.selected()?.id, space.id);
+});
+
 test("guarded finish refuses an unlisted target and never closes another space", async () => {
   const { sm, fakeCdp, runtime } = setup({
     targets: [

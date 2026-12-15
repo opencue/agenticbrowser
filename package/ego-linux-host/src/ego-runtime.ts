@@ -383,9 +383,10 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   ): Promise<boolean> {
     const initial = deps.spaceManager.get(id);
     if (!initial) return false;
+    const owner = initial.ownership;
     const current = () => {
       const space = deps.spaceManager.get(id);
-      return space?.ownership === initial.ownership && eligible() ? space : null;
+      return space?.ownership === owner && eligible() ? space : null;
     };
     if (reason) {
       // Reconcile just before pruning this candidate. An unlisted but still
@@ -414,15 +415,21 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     expected: Set<string>,
     blanks: Set<string>,
     current: () => Space | null,
+    inventoryUnchanged?: () => Promise<boolean>,
   ): Promise<boolean> {
     const cdp = deps.getCdp();
+    const isBlank = async (targetId: string) => {
+      const info = await cdp
+        .send("Target.getTargetInfo", { targetId })
+        .catch(() => undefined);
+      return info?.targetInfo?.url === "about:blank";
+    };
+    for (const targetId of blanks) {
+      if (!(await isBlank(targetId))) return false;
+    }
     for (const targetId of expected) {
-      if (blanks.has(targetId)) {
-        const info = await cdp
-          .send("Target.getTargetInfo", { targetId })
-          .catch(() => undefined);
-        if (info?.targetInfo?.url !== "about:blank") return false;
-      }
+      if (inventoryUnchanged && !(await inventoryUnchanged())) return false;
+      if (blanks.has(targetId) && !(await isBlank(targetId))) return false;
       const space = current();
       if (
         space?.targetIds.length !== expected.size ||
@@ -453,6 +460,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     }
     const expected = new Set(guard.targetIds);
     const blanks = new Set(guard.blankTargetIds);
+    const originalTargets = new Set(expected);
     const current = () => {
       const selected = deps.spaceManager.selected();
       return selected?.ownership === "agent" && selected.id === guard.spaceId
@@ -460,12 +468,17 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         : null;
     };
     const cdp = deps.getCdp();
+    const openedByWorkTab = (tab: { targetId: string; openerId?: string }) =>
+      tab.openerId !== undefined &&
+      originalTargets.has(tab.openerId) &&
+      !originalTargets.has(tab.targetId);
     const live = new Map(
       (await cdp.listPageTargets()).map((tab) => [tab.targetId, tab]),
     );
     const before = current();
     if (
       !before ||
+      [...live.values()].some(openedByWorkTab) ||
       before.targetIds.length !== expected.size ||
       !before.targetIds.every((id) => expected.has(id) && live.has(id)) ||
       ![...blanks].every(
@@ -474,7 +487,12 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     ) {
       return notClosed;
     }
-    if (!(await closeTargets(expected, blanks, current))) return notClosed;
+    const inventoryUnchanged = async () =>
+      !(await cdp.listPageTargets()).some(openedByWorkTab);
+    if (!(await closeTargets(expected, blanks, current, inventoryUnchanged))) {
+      return notClosed;
+    }
+    if (!(await inventoryUnchanged())) return notClosed;
     if (current()?.targetIds.length !== 0) return notClosed;
     deps.spaceManager.close(guard.spaceId);
     return { closed: true };

@@ -161,6 +161,75 @@ for (const guarded of [false, true]) {
   });
 }
 
+test("direct tab creation protects the space until every creation settles", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const { id } = await selectFreshSpace(ego);
+    const request = hostConnection.request;
+    const resume = [];
+    hostConnection.request = async (method, ...args) => {
+      if (method === "Target.createTarget") {
+        await new Promise((resolve) => resume.push(resolve));
+      }
+      return request(method, ...args);
+    };
+    const first = ego.createTab();
+    const second = ego.createTab();
+    assert.equal(resume.length, 2);
+    const assertDeferred = async () => {
+      assert.deepEqual(
+        await ego.closeTaskSpaceIfUnchanged({
+          spaceId: id,
+          targetIds: [...registry.get(id).targetIds],
+          blankTargetIds: [],
+        }),
+        { closed: false },
+      );
+      assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
+      assert.equal(
+        hostConnection.requests.some(
+          ({ method }) => method === "Target.closeTarget",
+        ),
+        false,
+      );
+    };
+    await assertDeferred();
+    resume[0]();
+    await first;
+    await assertDeferred();
+    resume[1]();
+    await second;
+    assert.deepEqual(await ego.closeTaskSpace(), {});
+    assert.equal(registry.get(id), undefined);
+  });
+});
+
+test("guarded finish checks a late anchor before closing an earlier work tab", async () => {
+  await withBridge(async ({ ego, registry, hostConnection }) => {
+    const { id } = await selectFreshSpace(ego);
+    const [work] = registry.get(id).targetIds;
+    const { targetId: anchor } = await ego.createTab();
+    const request = hostConnection.request;
+    hostConnection.request = async (method, ...args) =>
+      method === "Target.getTargetInfo" && args[0].targetId === anchor
+        ? {
+            targetInfo: {
+              targetId: anchor,
+              url: "https://example.test/unsaved",
+            },
+          }
+        : request(method, ...args);
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: id,
+        targetIds: [work, anchor],
+        blankTargetIds: [anchor],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(registry.get(id).targetIds, [work, anchor]);
+  });
+});
+
 test("a synchronous send failure does not leave a pending raw creation", async () => {
   await withBridge(async ({ ego, registry, agentConnection }) => {
     const { id } = await selectFreshSpace(ego);
