@@ -145,6 +145,10 @@ function createFixture(rootDir) {
     gate,
     pageRefs: new PageRefRegistry(),
     hostNavigationTimeouts: new Map(),
+    async taskSpaceOwnership(spaceId) {
+      assert.equal(spaceId, 7);
+      return "agent";
+    },
     async createTab(url) {
       assert.equal(selectedSpace, 7);
       const targetId = `target-${nextTarget++}`;
@@ -1679,6 +1683,19 @@ function finishFixtureTask(fixture, lifecycleCalls) {
   return { ledger, task };
 }
 
+test("a second TaskSpace finish cannot close a Page kept for the user", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls);
+    const kept = await openTestPage(task, "https://example.test/keep");
+    const first = task.finish({ keep: [kept.label] });
+    const second = assert.rejects(() => task.finish({ keep: [] }), /finished/i);
+    await first;
+    await second;
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
 test("TaskSpace finish closes the space after the only Page was closed", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];
@@ -1996,6 +2013,32 @@ test("the round status checks ownership before reading tabs", async () => {
     await task.tabs();
     ownership = null;
     assert.equal(await roundStatusLine(), '[7 "research" closed]');
+  });
+});
+
+test("the round status does not read tabs when live ownership cannot be verified", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    let checksFail = false;
+    let tabLists = 0;
+    const task = taskForRound(fixture, "round-a", {
+      async taskSpaceOwnership() {
+        if (checksFail) throw new Error("ownership probe unavailable");
+        return "agent";
+      },
+      async listTabs() {
+        tabLists += 1;
+        return fixture.services.listTabs();
+      },
+    });
+    await openTestPage(task, "https://example.test/private-after-handoff");
+    checksFail = true;
+    tabLists = 0;
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" unknown (status check failed, check listTaskSpaces())]',
+    );
+    assert.equal(tabLists, 0);
   });
 });
 
@@ -6459,6 +6502,37 @@ test("Page and TaskSpace CDP commands preserve their intended scope", async () =
   });
 });
 
+test("TaskSpace CDP mutations wait for other Page work to finish", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/active");
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const working = fixture.services.gate.withPage(
+      { spaceId: 7, targetId: page.targetId },
+      async () => {
+        entered.resolve();
+        await release.promise;
+      },
+      { mode: "shared" },
+    );
+    await entered.promise;
+    const mutating = task.cdp("Target.closeTarget", {
+      targetId: page.targetId,
+    });
+    const wasSent = () =>
+      fixture.calls.some(([, method]) => method === "Target.closeTarget");
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(wasSent(), false);
+    } finally {
+      release.resolve();
+      await Promise.all([working, mutating]);
+    }
+    assert.equal(wasSent(), true);
+  });
+});
+
 test("Page and TaskSpace CDP reject a sessionId they would not honour", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
@@ -9247,7 +9321,7 @@ test("a screenshot of a committed Page that has not rendered yet does not stop i
         assert.equal(error.currentUrl, undefined);
         assert.match(
           error.message,
-          /^Page p1 .*did not answer Page\.captureScreenshot within 15000ms, but it still answers JavaScript \(document\.readyState is "interactive"\), so no navigation is pending and nothing was stopped\./,
+          /^Page p1 .*did not answer Page\.captureScreenshot within 15000ms, but it still answers JavaScript \(document\.readyState is "interactive"\)\. Nothing was stopped\./,
         );
         assert.match(error.message, /has not rendered one yet/);
         assert.match(error.message, /render-blocking resources/);
@@ -9307,6 +9381,40 @@ test("a screenshot still stops the navigation when the renderer probe also goes 
       },
     );
     assert.equal(stops.length, 1);
+  });
+});
+
+test("a failed renderer probe does not stop loading unless it timed out", async () => {
+  await withFixture(async (fixture) => {
+    let stops = 0;
+    let captureFailed = false;
+    const task = taskForRound(fixture, "round-a", {
+      async screenshot(path, options, sessionId) {
+        captureFailed = true;
+        throw new CdpRequestTimeoutError(
+          "Page.captureScreenshot",
+          15_000,
+          sessionId,
+        );
+      },
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Runtime.evaluate" && captureFailed) {
+          throw new Error("Execution context was destroyed");
+        }
+        if (method === "Page.stopLoading") stops += 1;
+        return fixture.services.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/context");
+    await assert.rejects(
+      () => page.screenshot(),
+      (error) => {
+        assert.equal(error.code, "EGO_PAGE_UNRESPONSIVE");
+        assert.equal(error.stopped, false);
+        return true;
+      },
+    );
+    assert.equal(stops, 0);
   });
 });
 

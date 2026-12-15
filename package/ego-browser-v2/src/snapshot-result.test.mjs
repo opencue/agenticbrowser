@@ -155,11 +155,14 @@ test("snapshot compaction omits unusable locator statuses from refs", () => {
   assert.equal(result.refs[2].loc, "css:#save");
 });
 
-test("Page snapshots pass native stable locators through without CDP calls", async () => {
+test("Page snapshots drop a native locator with no matching node", async () => {
   const calls = [];
   const services = {
-    async cdp(method) {
+    async cdp(method, params) {
       calls.push(method);
+      if (method === "Runtime.evaluate" && params.returnByValue) {
+        return { result: { value: [0, 0] } };
+      }
       return {};
     },
   };
@@ -177,10 +180,10 @@ test("Page snapshots pass native stable locators through without CDP calls", asy
 
   await preparePageSnapshotResult(services, "session:page", new Map(), result);
 
-  assert.equal(result.content, content);
-  assert.equal(result.refs[0].loc, "css:#a");
-  assert.equal(result.refs[1].loc, "css:#b");
-  assert.deepEqual(calls, []);
+  assert.equal(result.content, "button A [ref=10]\nbutton B [ref=11]");
+  assert.equal(result.refs[0].loc, undefined);
+  assert.equal(result.refs[1].loc, undefined);
+  assert.ok(calls.includes("Runtime.evaluate"));
 });
 
 test("locator validation batches DOM queries and object cleanup", async () => {

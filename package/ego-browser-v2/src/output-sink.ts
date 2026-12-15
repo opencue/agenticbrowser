@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { writeSync } from "node:fs";
 
 import { formatCliLogValue } from "./format.js";
@@ -32,7 +33,7 @@ let hardStopMessage: string | null = null;
 let flushed = false;
 let lifecycleHooked = false;
 let finalizing = false;
-let hardStopsSuppressed = 0;
+const refreshingStatus = new AsyncLocalStorage<boolean>();
 
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 export function bufferOutput(chunk: string): void {
@@ -61,7 +62,7 @@ export function createRoundConsole(
  * the guidance exactly once.
  */
 export function markHardStop(message: string): void {
-  if (hardStopsSuppressed > 0) return;
+  if (refreshingStatus.getStore()) return;
   if (hardStopMessage === null) {
     hardStopMessage = message;
   }
@@ -109,12 +110,7 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
  */
 export async function finalizeRoundStatus(): Promise<void> {
   if (hardStopMessage !== null) return;
-  hardStopsSuppressed += 1;
-  try {
-    await refreshRoundStatus();
-  } finally {
-    hardStopsSuppressed -= 1;
-  }
+  await refreshingStatus.run(true, refreshRoundStatus);
 }
 
 /** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */

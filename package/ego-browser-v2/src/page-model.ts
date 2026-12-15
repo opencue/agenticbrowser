@@ -1193,13 +1193,15 @@ class TaskSpace {
    */
   async #roundStatus(signal: AbortSignal): Promise<RoundSpaceStatus> {
     const ownership = this.#services.taskSpaceOwnership
-      ? await this.#services.taskSpaceOwnership(this.id).catch(() => undefined)
-      : undefined;
+      ? await this.#services.taskSpaceOwnership(this.id)
+      : this.ownership;
     if (ownership === null) return { state: "closed", pages: [] };
     if (ownership === "agentDelegatedToUser") {
       return { state: "user_control", pages: null };
     }
     if (ownership === "user") return { state: "finished", pages: null };
+    if (ownership !== "agent")
+      throw new Error("could not verify space ownership");
     signal.throwIfAborted();
     return this.#services.gate.withSpace(
       this.id,
@@ -1409,6 +1411,7 @@ class TaskSpace {
   async handOff(): Promise<void> {
     this[touchRoundToken]();
     await this.#services.gate.withSpace(this.spaceId, async () => {
+      this.#assertUnfinished();
       await this.#reconcilePages();
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
@@ -1430,8 +1433,9 @@ class TaskSpace {
         "task.finish requires the keep option. Expected: await task.finish({ keep })",
       );
     }
-    this[touchRoundToken]();
     return this.#services.gate.withSpace(this.spaceId, async () => {
+      this.#assertUnfinished();
+      this[touchRoundToken]();
       const { ledger, tabs } = await this.#reconcilePages();
       const keepLabels =
         options.keep === "all"
@@ -1590,6 +1594,14 @@ class TaskSpace {
     );
   }
 
+  #assertUnfinished(): void {
+    if (this.#finished) {
+      throw new Error(
+        `task space ${taskSpaceLocatorText(this)} already finished`,
+      );
+    }
+  }
+
   /**
    * Explain an unknown Page label in task-lifecycle terms: the same ledger miss
    * means "never created" during a task but "already ended" after finish().
@@ -1638,8 +1650,14 @@ class TaskSpace {
         "task.cdp only supports Target. and Browser. commands",
       );
     }
-    return this.#sharedSpace(() =>
-      this.#services.cdp(method, params, undefined, options.timeout),
+    const observational =
+      method === "Target.getTargets" ||
+      method === "Target.getTargetInfo" ||
+      method === "Browser.getVersion";
+    return this.#services.gate.withSpace(
+      this.id,
+      () => this.#services.cdp(method, params, undefined, options.timeout),
+      observational ? SHARED : undefined,
     );
   }
 
@@ -3904,13 +3922,9 @@ class Page {
 
   /**
    * Replace the runtime's generic "did not answer" error with one that names
-   * this Page and what happened next. A renderer that still answers
-   * JavaScript has no pending navigation (a screenshot of a Page that has not
-   * rendered yet, for example), so nothing is stopped. Otherwise the wait that
-   * just ran out was this call's whole budget, so a main-frame navigation that
-   * did not commit in it is stopped here, as goto does at its own timeout: the Page then answers
-   * again instead of costing every later call another full wait. Thrown from
-   * here so the stack shows the public call instead of a transport timer.
+   * this Page and what happened next. Only try to stop loading when the
+   * renderer also times out, not when it responds or the probe fails for
+   * another reason. Thrown here so the stack shows the public call.
    */
   async #describeUnresponsivePage(
     error: PageUnresponsiveError,
@@ -3939,24 +3953,23 @@ class Page {
       error.sessionId,
     );
     const head = `Page ${this.label}${url ? ` (${url})` : ""} did not answer ${error.method} within ${error.waitedMs}ms`;
-    // A renderer that still runs JavaScript has committed its document, so
-    // there is no pending navigation to stop. Page.stopLoading would instead
-    // abort the resources the document is still loading, such as the
-    // render-blocking stylesheet a screenshot is waiting for.
-    const readyState = error.sessionId
+    // A responsive renderer may still be loading resources the screenshot
+    // needs. A readyState sample alone cannot prove navigation state.
+    const probe = error.sessionId
       ? await probeRendererReadyState(this.#services, error.sessionId)
       : undefined;
-    if (readyState !== undefined) {
+    if (probe && probe !== "timeout") {
       described.message =
-        `${head}, but it still answers JavaScript (document.readyState is "${readyState}"), so no navigation is pending and nothing was stopped. ` +
+        `${head}, but it still answers JavaScript (document.readyState is "${probe.readyState}"). Nothing was stopped. ` +
         (error.method === "Page.captureScreenshot"
           ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry at most once; page.snapshot() and page.evaluate() work meanwhile, and page.evaluate() can read a canvas through canvas.toDataURL('image/png')."
           : "Retry the call once the Page has finished loading (page.waitForLoadState()), use page.snapshot() or page.evaluate() meanwhile, or continue on a new Page from task.newPage().");
       return described;
     }
-    const recovered = error.sessionId
-      ? await this.#stopPendingNavigation(error.sessionId)
-      : "unknown";
+    const recovered =
+      probe === "timeout" && error.sessionId
+        ? await this.#stopPendingNavigation(error.sessionId)
+        : "unknown";
     if (recovered === "hung") {
       described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung or blocked by an open JavaScript dialog. If a dialog may be open from an earlier step, call page.acceptDialog() or page.dismissDialog(); otherwise continue on a new Page from task.newPage(), or close this Page and open it again.`;
     } else if (recovered === "unknown") {
@@ -4546,14 +4559,12 @@ async function stopPendingNavigationInSession(
 }
 
 /**
- * Ask the renderer for document.readyState within a short budget. Returns the
- * state when the renderer answered, or undefined when it did not (a pending
- * main-frame navigation or a hung renderer) or the answer was unusable.
+ * Distinguish an unanswered request from an unusable reply or a protocol error.
  */
 async function probeRendererReadyState(
   services: PageModelServices,
   sessionId: string,
-): Promise<string | undefined> {
+): Promise<{ readyState: string } | "timeout" | undefined> {
   try {
     const response = await services.cdp(
       "Runtime.evaluate",
@@ -4566,9 +4577,11 @@ async function probeRendererReadyState(
       PAGE_UNRESPONSIVE_PROBE_TIMEOUT_MS,
     );
     const value = response?.result?.value ?? response?.result?.result?.value;
-    return typeof value === "string" && value.length > 0 ? value : undefined;
-  } catch {
-    return undefined;
+    return typeof value === "string" && value.length > 0
+      ? { readyState: value }
+      : undefined;
+  } catch (error) {
+    return isRuntimeEvaluateTransportTimeout(error) ? "timeout" : undefined;
   }
 }
 
