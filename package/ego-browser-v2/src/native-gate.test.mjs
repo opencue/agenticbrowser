@@ -265,6 +265,32 @@ test("shared operations in one space run together and select it once", async () 
   ]);
 });
 
+test("queued shared work retries after a failed shared selection", async () => {
+  const firstSelection = deferred();
+  let attempts = 0;
+  const gate = new NativeOperationGate({
+    async selectSpace() {
+      if (++attempts === 1) {
+        await firstSelection.promise;
+        throw new Error("first selection failed");
+      }
+    },
+    async ensureSession(targetId) {
+      return `session:${targetId}`;
+    },
+  });
+  const run = (targetId) =>
+    gate.withPage({ spaceId: 1, targetId }, () => targetId, { mode: "shared" });
+  const first = assert.rejects(run("a"), /first selection failed/);
+  const other = assert.rejects(run("b"), /first selection failed/);
+  const retry = run("a");
+  await turn();
+  firstSelection.resolve();
+  await Promise.all([first, other, assert.doesNotReject(retry)]);
+  assert.equal(await retry, "a");
+  assert.equal(attempts, 2);
+});
+
 test("switching spaces waits for every shared holder, and later shared work waits its turn", async () => {
   const log = [];
   const gate = recordingGate(log);

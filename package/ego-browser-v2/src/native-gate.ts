@@ -55,6 +55,7 @@ type Lease = {
   holders: number;
   /** Pages with an operation in progress under this lease. */
   busyPages: Map<string, number>;
+  failed: boolean;
   /** Settles once the space is selected for this lease. */
   ready: Promise<void>;
 };
@@ -278,6 +279,7 @@ export class NativeOperationGate {
     const lease = this.#lease;
     if (!lease) return true;
     return (
+      !lease.failed &&
       mode === "shared" &&
       lease.mode === "shared" &&
       lease.spaceId === spaceId &&
@@ -291,13 +293,26 @@ export class NativeOperationGate {
     targetId: string | undefined,
   ): Lease {
     if (!this.#lease) {
-      const ready = Promise.resolve().then(async () => {
-        if (spaceId !== undefined) await this.#services.selectSpace(spaceId);
-      });
+      const lease: Lease = {
+        spaceId,
+        mode,
+        holders: 0,
+        busyPages: new Map(),
+        failed: false,
+        ready: Promise.resolve()
+          .then(async () => {
+            if (spaceId !== undefined)
+              await this.#services.selectSpace(spaceId);
+          })
+          .catch((error) => {
+            lease.failed = true;
+            throw error;
+          }),
+      };
       // Each holder awaits `ready` itself; this only keeps a failed selection
       // from also surfacing as an unhandled rejection.
-      ready.catch(() => {});
-      this.#lease = { spaceId, mode, holders: 0, busyPages: new Map(), ready };
+      lease.ready.catch(() => {});
+      this.#lease = lease;
     }
     const lease = this.#lease;
     lease.holders += 1;

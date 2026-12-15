@@ -143,6 +143,25 @@ describe("a space swept for never being used says so", () => {
     assert.ok(recorded.spaces[1].lastContentAt);
   });
 
+  it("records visible content even when another tracked page is unobserved", async () => {
+    await seed(5 * SECOND);
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    const work = state.spaces[1];
+    delete work.lastContentAt;
+    work.targetIds.push("temporarily-missing");
+    work.urls.push("https://example.com/remembered");
+    await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
+
+    const recorded = (await sweep(createTaskSpacesApi(fakeCdp()))).spaces[1];
+    assert.ok(recorded.lastContentAt, "one visible work page proves prior use");
+    assert.deepEqual(recorded.targetIds, work.targetIds);
+    assert.deepEqual(
+      recorded.urls,
+      work.urls,
+      "preserve the complete restore record",
+    );
+  });
+
   it("closes it and records why", async () => {
     delete process.env.EGO_LINUX_SPACE_ABANDONED_SEC;
     await seed(5 * 60 * SECOND);

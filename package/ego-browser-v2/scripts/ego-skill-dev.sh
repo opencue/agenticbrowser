@@ -124,8 +124,10 @@ install() (
     die "build produced an incomplete SDK or entry Skill"
 
   if [ -e "$DEBUG_DIR" ] && [ ! -f "$DEBUG_DIR/$MARKER" ]; then
-    backup="$DEBUG_DIR.bak-$(date +%Y%m%d-%H%M%S)"
-    [ ! -e "$backup" ] && [ ! -L "$backup" ] || die "backup already exists: $backup"
+    local backup_candidate="$DEBUG_DIR.bak-$(date +%Y%m%d-%H%M%S)"
+    [ ! -e "$backup_candidate" ] && [ ! -L "$backup_candidate" ] ||
+      die "backup already exists: $backup_candidate"
+    backup="$backup_candidate"
   fi
   local branch commit
   branch=$(git -C "$repo" branch --show-current)

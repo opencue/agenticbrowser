@@ -733,17 +733,20 @@ export function createTaskSpacesApi(
           changed = true;
         }
       }
-      // Remembered while the pages are alive, so a restart has something to
-      // match them back by.
+      // One observed work page is enough to rule out an unused space.
+      if (
+        !space.lastContentAt &&
+        kept.some((id) => {
+          const url = live.get(id)?.url;
+          return url && url !== "about:blank";
+        })
+      ) {
+        space.lastContentAt = Date.now();
+        changed = true;
+      }
+      // Only replace the restore record with a complete observation.
       if (kept.length > 0 && kept.every((id) => live.has(id))) {
         const urls = kept.map((id) => live.get(id).url).filter(Boolean);
-        // A space that has ever held a real page is never "opened and never
-        // used", however blank it looks right now — a tab is momentarily
-        // about:blank on every navigation.
-        if (!space.lastContentAt && urls.some((url) => url !== "about:blank")) {
-          space.lastContentAt = Date.now();
-          changed = true;
-        }
         if (urls.join("\n") !== (space.urls || []).join("\n")) {
           space.urls = urls;
           changed = true;

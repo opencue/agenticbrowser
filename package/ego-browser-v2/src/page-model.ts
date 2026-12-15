@@ -951,6 +951,7 @@ const legacyHandoffToken = Symbol("legacyHandoff");
 const legacyFinishToken = Symbol("legacyFinish");
 const closePageWithPolicyToken = Symbol("closePageWithPolicy");
 const describeMissingPageToken = Symbol("describeMissingPage");
+const assertPageTaskOpenToken = Symbol("assertPageTaskOpen");
 const finishedTaskToken = Symbol("finishedTask");
 const taskSignalToken = Symbol("taskSignal");
 const taskInterceptionsToken = Symbol("taskInterceptions");
@@ -2274,10 +2275,10 @@ class TaskSpace {
     }
     return this.#withOpenSpace(async () => {
       const { ledger, tabs } = await this.#reconcilePages();
+      if (page instanceof Page) page[assertPageTaskOpenToken]();
       const targetId =
-        page instanceof Page
-          ? (ledger.pages[page.label]?.targetId ?? page.targetId)
-          : page.targetId;
+        page.targetId ??
+        (page instanceof Page ? ledger.pages[page.label]?.targetId : undefined);
       if (!targetId || !tabs.some((tab) => tab.targetId === targetId)) {
         throw new Error(
           `page ${targetId ?? (page as Page).label} is no longer open`,
@@ -3877,7 +3878,7 @@ class Page {
     return this.#services.gate.withSpace(
       this.spaceId,
       async () => {
-        this.#assertTaskOpen();
+        this[assertPageTaskOpenToken]();
         const tabs = await this.#services.listTabs();
         if (tabs.verifiedScope === false) {
           throw new Error(
@@ -3953,7 +3954,7 @@ class Page {
     );
   }
 
-  #assertTaskOpen(): void {
+  [assertPageTaskOpenToken](): void {
     if (this.#task[finishedTaskToken]) {
       throw new Error(
         `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
@@ -3963,7 +3964,7 @@ class Page {
   }
 
   async #resolve(): Promise<PageTarget> {
-    this.#assertTaskOpen();
+    this[assertPageTaskOpenToken]();
     this.#task[touchRoundToken]();
     const entry = await this.#services.ledger
       .getPage(this.spaceId, this.label)
@@ -4602,7 +4603,7 @@ class Page {
       page,
       (context) => {
         // The operation may have queued while finish was ending this handle.
-        this.#assertTaskOpen();
+        this[assertPageTaskOpenToken]();
         return operation(context);
       },
       {

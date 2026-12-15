@@ -161,6 +161,53 @@ for (const guarded of [false, true]) {
   });
 }
 
+test("flattened sessions with the same CDP ID keep their own pending creations", async () => {
+  await withBridge(async ({ ego, registry, agentConnection, targets }) => {
+    const first = await selectFreshSpace(ego, "first");
+    const [original] = registry.get(first.id).targetIds;
+    const send = (sessionId) =>
+      ego.sendCDPMessage(
+        JSON.stringify({
+          id: 7,
+          sessionId,
+          method: "Target.createTarget",
+          params: { url: "about:blank" },
+        }),
+      );
+    send("first-session");
+    const second = await selectFreshSpace(ego, "second");
+    const [other] = registry.get(second.id).targetIds;
+    send("second-session");
+    agentConnection.emit(
+      JSON.stringify({
+        id: 7,
+        sessionId: "second-session",
+        error: { code: -32000, message: "Failed to create target" },
+      }),
+    );
+    await ego.useTaskSpace(first.id);
+    assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
+    targets.push({
+      targetId: "first-result",
+      type: "page",
+      url: "about:blank",
+    });
+    agentConnection.emit(
+      JSON.stringify({
+        id: 7,
+        sessionId: "first-session",
+        result: { targetId: "first-result" },
+      }),
+    );
+    assert.deepEqual(registry.get(first.id).targetIds, [
+      original,
+      "first-result",
+    ]);
+    assert.deepEqual(registry.get(second.id).targetIds, [other]);
+    assert.deepEqual(await ego.closeTaskSpace(), {});
+  });
+});
+
 test("direct tab creation protects the space until every creation settles", async () => {
   await withBridge(async ({ ego, registry, hostConnection }) => {
     const { id } = await selectFreshSpace(ego);

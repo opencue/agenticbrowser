@@ -66,13 +66,19 @@ type FinishCloseGuard = {
   blankTargetIds: string[];
 };
 
+function cdpRequestKey(message: { id?: unknown; sessionId?: unknown } | null) {
+  return typeof message?.id === "number"
+    ? JSON.stringify([message.sessionId ?? null, message.id])
+    : undefined;
+}
+
 export function createEgoBridge(options: BridgeOptions) {
   const { hostConnection, agentConnection, registry } = options;
   // Runtime requests worth reacting to on their response (Target.createTarget
   // returns the new targetId asynchronously, under the runtime's own id),
   // mapped to the space that sent them: the selection can change before the
   // reply arrives.
-  const sniffedCreates = new Map<number, number>();
+  const sniffedCreates = new Map<string, number>();
   const creatingTabs = new Map<number, number>();
   const hasOutstandingCreate = (spaceId: number) =>
     creatingTabs.has(spaceId) || [...sniffedCreates.values()].includes(spaceId);
@@ -134,23 +140,22 @@ export function createEgoBridge(options: BridgeOptions) {
       } catch {
         parsed = null;
       }
-      const createId =
-        parsed?.method === "Target.createTarget" &&
-        typeof parsed.id === "number"
-          ? parsed.id
+      const createKey =
+        parsed?.method === "Target.createTarget"
+          ? cdpRequestKey(parsed)
           : undefined;
       if (
         parsed?.method === "Target.activateTarget" &&
         parsed.params?.targetId
       ) {
         registry.setActive(parsed.params.targetId);
-      } else if (createId !== undefined) {
-        sniffedCreates.set(createId, space.id);
+      } else if (createKey !== undefined) {
+        sniffedCreates.set(createKey, space.id);
       }
       try {
         agentConnection.sendRaw(payload);
       } catch (error) {
-        if (createId !== undefined) sniffedCreates.delete(createId);
+        if (createKey !== undefined) sniffedCreates.delete(createKey);
         throw error;
       }
     },
@@ -488,9 +493,10 @@ export function createEgoBridge(options: BridgeOptions) {
     ) {
       registry.untrackTarget(data.params.targetId);
     }
-    if (typeof data?.id === "number" && sniffedCreates.has(data.id)) {
-      const spaceId = sniffedCreates.get(data.id);
-      sniffedCreates.delete(data.id);
+    const key = cdpRequestKey(data);
+    const spaceId = key === undefined ? undefined : sniffedCreates.get(key);
+    if (key !== undefined && spaceId !== undefined) {
+      sniffedCreates.delete(key);
       const targetId = data.result?.targetId;
       if (targetId) {
         registry.trackTarget(targetId, spaceId);

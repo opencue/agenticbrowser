@@ -1943,6 +1943,7 @@ test("externally completing a space permanently revokes its previous handles", a
       "https://example.test/one",
     );
     await assert.rejects(() => page.url(), /already finished/);
+    await assert.rejects(() => claimed.adopt(page), /already finished/);
     await assert.rejects(() => sibling.tabs(), /already finished/);
     await assert.rejects(() => task.waitForControl(), /already finished/);
   });
