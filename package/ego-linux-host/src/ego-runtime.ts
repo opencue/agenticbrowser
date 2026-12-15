@@ -80,6 +80,7 @@ function publicSpace(space: {
 export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   const eventHandlers = new Set<(ev: RpcEvent) => void>();
   const pendingTabCreates = new Map<number, number>();
+  const closingOpeners = new Map<string, number>();
   let detachCdp: (() => void) | undefined;
 
   function emit(ev: RpcEvent): void {
@@ -149,8 +150,7 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   }
 
   function trackPopups(
-    targets: CdpPageTarget[],
-    closing?: { id: number; openerIds: Set<string> },
+    targets: Pick<CdpPageTarget, "targetId" | "openerId">[],
   ): void {
     const pending = targets.filter((tab) => tab.openerId !== undefined);
     // CDP does not promise that an opener precedes its child in the list.
@@ -162,12 +162,19 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
           continue;
         const owner =
           deps.spaceManager.spaceIdForTarget(openerId) ??
-          (closing?.openerIds.has(openerId) ? closing.id : null);
-        if (owner !== null && deps.spaceManager.get(owner)) {
+          closingOpeners.get(openerId);
+        if (owner !== undefined && deps.spaceManager.get(owner)) {
           deps.spaceManager.trackPopup(targetId, owner);
           updated = true;
         }
       }
+    }
+  }
+
+  function removeClosedSpace(id: number, reason?: PrunedSpace["reason"]) {
+    deps.spaceManager.close(id, reason);
+    for (const [targetId, spaceId] of closingOpeners) {
+      if (spaceId === id) closingOpeners.delete(targetId);
     }
   }
 
@@ -451,26 +458,20 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     const expected = new Set(space.targetIds);
     const blanks =
       reason === "abandoned" ? new Set(expected) : new Set<string>();
-    if (!(await closeTargets(id, expected, blanks, current))) {
-      return false;
-    }
-    // The await above yields; validate one last time before deleting.
-    if (current()?.targetIds.length !== 0) return false;
-    deps.spaceManager.close(id, reason);
-    return true;
+    return closeSpaceTargets(id, expected, blanks, current, reason);
   }
 
-  async function closeTargets(
+  async function closeSpaceTargets(
     spaceId: number,
     expected: Set<string>,
     blanks: Set<string>,
     current: () => Space | null,
+    reason?: PrunedSpace["reason"],
   ): Promise<boolean> {
     const cdp = deps.getCdp();
-    const closing = { id: spaceId, openerIds: new Set(expected) };
     const inventoryMatches = async () => {
       const all = await cdp.listPageTargets();
-      trackPopups(all, closing);
+      trackPopups(all);
       const live = new Map(all.map((tab) => [tab.targetId, tab]));
       return [...expected].every(
         (id) =>
@@ -491,25 +492,45 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         .catch(() => undefined);
       return info?.targetInfo?.url === "about:blank";
     };
-    if (!scopeMatches() || !(await inventoryMatches()) || !scopeMatches())
-      return false;
-    for (const targetId of blanks) {
-      if (!(await isBlank(targetId))) return false;
-    }
-    for (const targetId of expected) {
-      if (blanks.has(targetId) && !(await isBlank(targetId))) return false;
+    if (!scopeMatches()) return false;
+    const stopWatching = cdp.onEvent((msg) => {
+      if (
+        msg.method !== "Target.targetCreated" &&
+        msg.method !== "Target.targetInfoChanged"
+      )
+        return;
+      const tab = msg.params?.targetInfo;
+      if (tab?.type === "page" && typeof tab.targetId === "string")
+        trackPopups([tab]);
+    });
+    try {
+      // Observe a popup even if a concurrent bulk list is incomplete.
+      await cdp.send("Target.setDiscoverTargets", { discover: true });
       if (!(await inventoryMatches()) || !scopeMatches()) return false;
-      await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
-      // An acknowledgement or a missing entry in a bulk list isn't proof.
-      const deadline = Date.now() + 500;
-      while (!(await targetIsGone(cdp, targetId))) {
-        if (Date.now() >= deadline) return false;
-        await new Promise((resolve) => setTimeout(resolve, 25));
+      for (const targetId of blanks) {
+        if (!(await isBlank(targetId))) return false;
       }
-      deps.spaceManager.untrackTarget(targetId);
-      expected.delete(targetId);
+      for (const targetId of expected) {
+        if (blanks.has(targetId) && !(await isBlank(targetId))) return false;
+        if (!(await inventoryMatches()) || !scopeMatches()) return false;
+        // Keep attribution across failed or partial inventories and retries.
+        closingOpeners.set(targetId, spaceId);
+        await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+        // An acknowledgement or a missing entry in a bulk list isn't proof.
+        const deadline = Date.now() + 500;
+        while (!(await targetIsGone(cdp, targetId))) {
+          if (Date.now() >= deadline) return false;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        deps.spaceManager.untrackTarget(targetId);
+        expected.delete(targetId);
+      }
+      if (!(await inventoryMatches()) || !scopeMatches()) return false;
+      removeClosedSpace(spaceId, reason);
+      return true;
+    } finally {
+      stopWatching();
     }
-    return (await inventoryMatches()) && scopeMatches();
   }
 
   async function closeTaskSpaceIfUnchanged(guard: FinishCloseGuard) {
@@ -531,12 +552,9 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         : null;
     };
     if (![...blanks].every((id) => expected.has(id))) return notClosed;
-    if (!(await closeTargets(guard.spaceId, expected, blanks, current))) {
-      return notClosed;
-    }
-    if (current()?.targetIds.length !== 0) return notClosed;
-    deps.spaceManager.close(guard.spaceId);
-    return { closed: true };
+    return {
+      closed: await closeSpaceTargets(guard.spaceId, expected, blanks, current),
+    };
   }
 
   async function presentTaskSpace(params: { id?: number } = {}): Promise<{

@@ -652,6 +652,55 @@ test("guarded finish does not act on a later partial inventory", async () => {
   assert.deepEqual(sm.get(space.id)?.targetIds, [targetId]);
 });
 
+for (const outcome of ["partial", "failed"] as const) {
+  test(`close protects a popup when its final inventory is ${outcome}`, async () => {
+    const { sm, fakeCdp, runtime } = setup();
+    const space = sm.createAgentSpace("late-popup-inventory");
+    sm.use(space.id);
+    const { targetId } = await runtime.handle("createTab");
+    const finish = (targetIds: string[]) =>
+      runtime.handle("closeTaskSpaceIfUnchanged", {
+        spaceId: space.id,
+        targetIds,
+        blankTargetIds: [],
+      });
+    const { listPageTargets, send } = fakeCdp;
+    let closing = false;
+    fakeCdp.send = async (method, ...args) => {
+      const result = await send(method, ...args);
+      if (method === "Target.closeTarget") {
+        closing = true;
+        const targetInfo = {
+          targetId: "late-popup",
+          title: "",
+          url: "https://example.test/work",
+          type: "page",
+          openerId: targetId,
+        };
+        fakeCdp.targets.push(targetInfo);
+        if (outcome === "partial") {
+          fakeCdp.deliverMessage({
+            method: "Target.targetCreated",
+            params: { targetInfo },
+          });
+        }
+      }
+      return result;
+    };
+    fakeCdp.listPageTargets = async () => {
+      if (!closing) return listPageTargets();
+      if (outcome === "failed") throw new Error("inventory disconnected");
+      return [];
+    };
+    if (outcome === "failed")
+      await assert.rejects(() => finish([targetId]), /inventory disconnected/);
+    else assert.deepEqual(await finish([targetId]), { closed: false });
+    fakeCdp.listPageTargets = listPageTargets;
+    assert.deepEqual(await finish([]), { closed: false });
+    assert.deepEqual(sm.get(space.id)?.targetIds, ["late-popup"]);
+  });
+}
+
 for (const mode of ["guarded", "explicit", "prune"] as const) {
   test(`${mode} close keeps a late popup registered across retries`, async () => {
     const { sm, fakeCdp, runtime } = setup();
