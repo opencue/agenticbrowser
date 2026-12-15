@@ -28,6 +28,27 @@ test("create assigns increasing numeric ids and agent ownership", async () => {
   });
 });
 
+test("unsettled browser creations survive a CLI restart until they are proven settled", async () => {
+  await withRegistry((dir) => {
+    const registry = new TaskSpaceRegistry(dir, "/devtools/browser/one");
+    const space = registry.create("research");
+    const settleFirst = registry.beginCreation(space.id);
+    const settleSecond = registry.beginCreation(space.id);
+    const reopened = new TaskSpaceRegistry(dir, "/devtools/browser/one");
+    assert.equal(reopened.hasPendingCreations(space.id), true);
+    assert.equal(reopened.hasPendingCreations(space.id + 1), false);
+    const restartedBrowser = new TaskSpaceRegistry(
+      dir,
+      "/devtools/browser/two",
+    );
+    assert.equal(restartedBrowser.hasPendingCreations(space.id), false);
+    settleFirst();
+    assert.equal(reopened.hasPendingCreations(space.id), true);
+    settleSecond();
+    assert.equal(reopened.hasPendingCreations(space.id), false);
+  });
+});
+
 test("select tracks the current space; unknown ids return null", async () => {
   await withRegistry((dir) => {
     const registry = new TaskSpaceRegistry(dir);
@@ -133,9 +154,7 @@ test("save leaves no orphan temp file on success", async () => {
     assert.ok(Array.isArray(parsed.spaces), "spaces array present");
     assert.equal(parsed.spaces.length, 1);
     // No leftover scratch files.
-    const allFiles = await (
-      await import("node:fs/promises")
-    ).readdir(dir);
+    const allFiles = await (await import("node:fs/promises")).readdir(dir);
     const temps = allFiles.filter((f) => f.endsWith(".tmp"));
     assert.deepEqual(temps, [], "no .tmp files remain after save");
   });

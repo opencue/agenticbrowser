@@ -76,13 +76,22 @@ export function createEgoBridge(options: BridgeOptions) {
   const { hostConnection, agentConnection, registry } = options;
   // Reserve every wire request ID until its reply; even a non-create can
   // collide with a creation in either order. Only creations carry an owner.
-  const rawRequests = new Map<string, number | null>();
-  const creatingTabs = new Map<number, number>();
-  const uncertainCreates = new Set<number>();
+  const rawRequestKeys = new Set<string>();
+  const rawRequests = new Map<
+    number,
+    {
+      key: string;
+      originalId: number;
+      sessionId: string | null;
+      spaceId: number | null;
+      settleCreate?: () => void;
+    }
+  >();
+  // Chromium omits the session ID when the specified session no longer
+  // exists. In-flight wire IDs must be unique across flattened sessions.
+  let alternateRawId = 1_000_000_000;
   const hasOutstandingCreate = (spaceId: number) =>
-    creatingTabs.has(spaceId) ||
-    uncertainCreates.has(spaceId) ||
-    [...rawRequests.values()].includes(spaceId);
+    registry.hasPendingCreations(spaceId);
 
   async function targetIsGone(targetId: string): Promise<boolean> {
     try {
@@ -101,11 +110,8 @@ export function createEgoBridge(options: BridgeOptions) {
     return false;
   }
 
-  async function closeTrackedTarget(targetId: string): Promise<boolean> {
-    // Target.closeTarget can acknowledge the request while the tab is alive.
-    await hostConnection
-      .request("Target.closeTarget", { targetId })
-      .catch(() => {});
+  async function confirmTargetClosed(targetId: string): Promise<boolean> {
+    // Both close paths can return before the tab is gone.
     const deadline = Date.now() + 500;
     while (!(await targetIsGone(targetId))) {
       if (Date.now() >= deadline) return false;
@@ -113,6 +119,101 @@ export function createEgoBridge(options: BridgeOptions) {
     }
     registry.untrackTarget(targetId);
     return true;
+  }
+
+  async function closeTrackedTarget(targetId: string): Promise<boolean> {
+    await hostConnection
+      .request("Target.closeTarget", { targetId })
+      .catch(() => {});
+    return confirmTargetClosed(targetId);
+  }
+
+  async function closeBlankTarget(
+    targetId: string,
+    scopeMatches: () => boolean,
+  ): Promise<boolean> {
+    const attached = await hostConnection
+      .request("Target.attachToTarget", { targetId, flatten: true })
+      .catch(() => undefined);
+    if (!attached?.sessionId) return false;
+    const { sessionId } = attached;
+    try {
+      const { frameTree } = await hostConnection.request(
+        "Page.getFrameTree",
+        {},
+        sessionId,
+      );
+      const { executionContextId } = await hostConnection.request(
+        "Page.createIsolatedWorld",
+        { frameId: frameTree.frame.id, worldName: "ego.finish.guard" },
+        sessionId,
+      );
+      if (!Number.isSafeInteger(executionContextId) || !scopeMatches()) {
+        return false;
+      }
+      // Check and close in one renderer task. A separate URL probe can race
+      // navigation, and the isolated world uses the native window.close.
+      const reply = await hostConnection
+        .request(
+          "Runtime.evaluate",
+          {
+            contextId: executionContextId,
+            expression:
+              'location.href === "about:blank" && (window.close(), window.closed)',
+            returnByValue: true,
+          },
+          sessionId,
+        )
+        .catch(() => undefined);
+      if (reply?.result?.value === false) return false;
+      return await confirmTargetClosed(targetId);
+    } catch {
+      return false;
+    } finally {
+      // Closing the tab may already have detached this session.
+      await hostConnection
+        .request("Target.detachFromTarget", { sessionId })
+        .catch(() => {});
+    }
+  }
+
+  async function createTrackedTab(
+    space: TaskSpace,
+    url: string,
+  ): Promise<string> {
+    const release = registry.beginCreation(space.id);
+    const track = (created: { targetId?: unknown } | undefined) => {
+      if (typeof created?.targetId !== "string" || !created.targetId) {
+        throw new Error("Target.createTarget returned no target ID");
+      }
+      registry.trackTarget(created.targetId, space.id);
+      registry.setActive(created.targetId, space.id);
+      return created.targetId;
+    };
+    try {
+      const created = await hostConnection.request(
+        "Target.createTarget",
+        { url },
+        undefined,
+        undefined,
+        (outcome) => {
+          try {
+            if ("result" in outcome) track(outcome.result);
+            release();
+          } catch {
+            // Invalid late success or registry write failure is still
+            // uncertain; do not authorize a close.
+          }
+        },
+      );
+      const targetId = track(created);
+      release();
+      return targetId;
+    } catch (error) {
+      // A timeout is not a rejection; only its own late reply can release it.
+      if (error instanceof CdpCommandError) release();
+      throw error;
+    }
   }
 
   const bridge: Record<string, any> = {
@@ -142,17 +243,34 @@ export function createEgoBridge(options: BridgeOptions) {
         parsed = null;
       }
       const requestKey = cdpRequestKey(parsed);
+      let wireId: number | undefined;
       if (requestKey !== undefined) {
-        if (rawRequests.has(requestKey)) {
+        if (rawRequestKeys.has(requestKey)) {
           throw egoError({
             error: "CDP request ID is already in use.",
             error_code: "EGO_INVALID_ARGUMENT",
           });
         }
-        rawRequests.set(
-          requestKey,
-          parsed.method === "Target.createTarget" ? space.id : null,
-        );
+        const originalId: number = parsed.id;
+        wireId = originalId;
+        if (rawRequests.has(originalId)) {
+          while (rawRequests.has(alternateRawId)) alternateRawId++;
+          wireId = alternateRawId++;
+        }
+        const isCreate = parsed.method === "Target.createTarget";
+        const settleCreate = isCreate
+          ? registry.beginCreation(space.id)
+          : undefined;
+        rawRequestKeys.add(requestKey);
+        rawRequests.set(wireId, {
+          key: requestKey,
+          originalId,
+          sessionId: parsed.sessionId ?? null,
+          spaceId: isCreate ? space.id : null,
+          settleCreate,
+        });
+        if (wireId !== originalId)
+          payload = JSON.stringify({ ...parsed, id: wireId });
       }
       if (
         parsed?.method === "Target.activateTarget" &&
@@ -163,7 +281,11 @@ export function createEgoBridge(options: BridgeOptions) {
       try {
         agentConnection.sendRaw(payload);
       } catch (error) {
-        if (requestKey !== undefined) rawRequests.delete(requestKey);
+        if (wireId !== undefined && requestKey !== undefined) {
+          rawRequests.get(wireId)?.settleCreate?.();
+          rawRequests.delete(wireId);
+          rawRequestKeys.delete(requestKey);
+        }
         throw error;
       }
     },
@@ -225,27 +347,7 @@ export function createEgoBridge(options: BridgeOptions) {
       if (space.ownership !== "agent") {
         return USER_IN_CONTROL;
       }
-      creatingTabs.set(space.id, (creatingTabs.get(space.id) ?? 0) + 1);
-      try {
-        const created = await hostConnection.request("Target.createTarget", {
-          url,
-        });
-        if (typeof created?.targetId !== "string" || !created.targetId) {
-          throw new Error("Target.createTarget returned no target ID");
-        }
-        registry.trackTarget(created.targetId, space.id);
-        registry.setActive(created.targetId, space.id);
-        return { targetId: created.targetId, created: true };
-      } catch (error) {
-        // A timeout or disconnect cannot prove that Chrome did not open a
-        // tab. Do not remove the space while the result is unattributed.
-        if (!(error instanceof CdpCommandError)) uncertainCreates.add(space.id);
-        throw error;
-      } finally {
-        const remaining = (creatingTabs.get(space.id) ?? 1) - 1;
-        if (remaining > 0) creatingTabs.set(space.id, remaining);
-        else creatingTabs.delete(space.id);
-      }
+      return { targetId: await createTrackedTab(space, url), created: true };
     },
 
     async listTaskSpaces() {
@@ -262,24 +364,14 @@ export function createEgoBridge(options: BridgeOptions) {
       const space = registry.create(name);
       // A fresh space starts with one blank tab so the runtime always has a
       // target to attach its session to.
-      let created: { targetId: string };
       try {
-        created = await hostConnection.request("Target.createTarget", {
-          url: "about:blank",
-        });
+        await createTrackedTab(space, "about:blank");
       } catch (error) {
-        // The space was persisted before the CDP call. Remove it so a failed
-        // createTaskSpace does not leave an empty zombie space in the registry.
-        try {
-          registry.remove(space.id);
-        } catch {
-          // Keep the CDP failure as the reported cause.
-        }
+        // A timed-out seed may still appear; retain its registry and marker.
+        if (error instanceof CdpCommandError) registry.remove(space.id);
         throw error;
       }
-      registry.trackTarget(created.targetId, space.id);
-      registry.setActive(created.targetId, space.id);
-      return shapeSpace(registry.get(space.id));
+      return shapeSpace(space);
     },
 
     async useTaskSpace(id: number) {
@@ -369,6 +461,13 @@ export function createEgoBridge(options: BridgeOptions) {
     },
 
     async closeTaskSpaceIfUnchanged(guard: FinishCloseGuard) {
+      if (
+        !Number.isSafeInteger(guard?.spaceId) ||
+        !Array.isArray(guard?.targetIds) ||
+        !Array.isArray(guard?.blankTargetIds)
+      ) {
+        return { closed: false };
+      }
       const expected = new Set(guard.targetIds);
       const blanks = new Set(guard.blankTargetIds);
       const current = () => {
@@ -415,13 +514,19 @@ export function createEgoBridge(options: BridgeOptions) {
       for (const targetId of blanks) {
         if (!(await isBlank(targetId))) return { closed: false };
       }
-      for (const targetId of expected) {
+      for (const targetId of [
+        ...blanks,
+        ...[...expected].filter((id) => !blanks.has(id)),
+      ]) {
         if (!(await inventoryMatches())) return { closed: false };
         if (blanks.has(targetId) && !(await isBlank(targetId))) {
           return { closed: false };
         }
         if (!scopeMatches()) return { closed: false };
-        if (!(await closeTrackedTarget(targetId))) return { closed: false };
+        const closed = blanks.has(targetId)
+          ? await closeBlankTarget(targetId, scopeMatches)
+          : await closeTrackedTarget(targetId);
+        if (!closed) return { closed: false };
         expected.delete(targetId);
       }
       const after = current();
@@ -519,17 +624,31 @@ export function createEgoBridge(options: BridgeOptions) {
     ) {
       registry.untrackTarget(data.params.targetId);
     }
-    const key = cdpRequestKey(data);
-    if (key !== undefined) {
-      const spaceId = rawRequests.get(key);
-      rawRequests.delete(key);
-      if (typeof spaceId === "number") {
+    const request = rawRequests.get(data?.id);
+    if (request) {
+      const missingSession =
+        data.sessionId == null &&
+        request.sessionId !== null &&
+        data.error?.code === -32001;
+      if (missingSession || request.sessionId === (data.sessionId ?? null)) {
+        const { originalId, sessionId, spaceId } = request;
         const targetId = data.result?.targetId;
-        if (typeof targetId === "string" && targetId) {
+        const created = typeof targetId === "string" && targetId;
+        if (spaceId !== null && created && !data.error) {
           registry.trackTarget(targetId, spaceId);
           registry.setActive(targetId, spaceId);
-        } else if (!data.error) {
-          uncertainCreates.add(spaceId);
+        }
+        if (spaceId === null || created || data.error) {
+          request.settleCreate?.();
+          rawRequests.delete(data.id);
+          rawRequestKeys.delete(request.key);
+        }
+        if (originalId !== data.id || missingSession) {
+          raw = JSON.stringify({
+            ...data,
+            id: originalId,
+            ...(sessionId !== null ? { sessionId } : {}),
+          });
         }
       }
     }

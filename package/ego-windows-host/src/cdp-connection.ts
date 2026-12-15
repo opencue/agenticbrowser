@@ -8,6 +8,8 @@ const FIRST_HOST_ID = 1_000_000;
 /** A rejection by Chromium, not an indeterminate transport failure. */
 export class CdpCommandError extends Error {}
 
+export type CdpSettlement = { result: any } | { error: CdpCommandError };
+
 type SocketLike = {
   send(payload: string): void;
   close(): void;
@@ -74,6 +76,8 @@ export class CdpConnection {
     params: any = {},
     sessionId: string | undefined = undefined,
     timeoutMs = REQUEST_TIMEOUT_MS,
+    // Keep an opt-in request correlated until the still-live socket replies.
+    onLateSettlement?: (outcome: CdpSettlement) => void,
   ) {
     const id = this.nextId++;
     const payload = JSON.stringify({
@@ -83,18 +87,23 @@ export class CdpConnection {
       ...(sessionId ? { sessionId } : {}),
     });
     return new Promise<any>((resolve, reject) => {
+      let timedOut = false;
       const timer = setTimeout(() => {
-        this.pending.delete(id);
+        timedOut = true;
+        if (!onLateSettlement) this.pending.delete(id);
         reject(new Error(`CDP request timed out: ${method}`));
       }, timeoutMs);
       this.pending.set(id, {
         resolve: (value) => {
           clearTimeout(timer);
-          resolve(value);
+          if (timedOut) onLateSettlement?.({ result: value });
+          else resolve(value);
         },
         reject: (error) => {
           clearTimeout(timer);
-          reject(error);
+          if (!timedOut) reject(error);
+          else if (error instanceof CdpCommandError)
+            onLateSettlement?.({ error });
         },
       });
       try {

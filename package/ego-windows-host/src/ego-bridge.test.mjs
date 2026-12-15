@@ -36,6 +36,7 @@ function fakeConnection(handler = async () => ({})) {
 
 let targetCounter = 0;
 function hostHandler(targets = []) {
+  const sessions = new Map();
   return async (method, params, sessionId) => {
     if (method === "Target.getTargets") {
       return { targetInfos: targets };
@@ -58,7 +59,32 @@ function hostHandler(targets = []) {
       return { success: index >= 0 };
     }
     if (method === "Target.attachToTarget") {
-      return { sessionId: "host-sess-1" };
+      const sessionId = `host-${params.targetId}`;
+      sessions.set(sessionId, params.targetId);
+      return { sessionId };
+    }
+    if (method === "Page.getFrameTree") {
+      return { frameTree: { frame: { id: sessions.get(sessionId) } } };
+    }
+    if (method === "Page.createIsolatedWorld") {
+      assert.equal(params.frameId, sessions.get(sessionId));
+      return { executionContextId: 1 };
+    }
+    if (method === "Runtime.evaluate") {
+      assert.match(
+        params.expression,
+        /location.href === "about:blank" && \(window.close\(\), window.closed\)/,
+      );
+      const index = targets.findIndex(
+        (t) => t.targetId === sessions.get(sessionId),
+      );
+      const closed = index !== -1 && targets[index].url === "about:blank";
+      if (closed) targets.splice(index, 1);
+      return { result: { value: closed } };
+    }
+    if (method === "Target.detachFromTarget") {
+      sessions.delete(params.sessionId);
+      return {};
     }
     if (method === "Accessibility.getFullAXTree") {
       return {
@@ -162,7 +188,7 @@ for (const guarded of [false, true]) {
   });
 }
 
-test("flattened sessions with the same CDP ID keep their own pending creations", async () => {
+test("a session-not-found reply without a session ID settles only the matching creation", async () => {
   await withBridge(async ({ ego, registry, agentConnection, targets }) => {
     const first = await selectFreshSpace(ego, "first");
     const [original] = registry.get(first.id).targetIds;
@@ -179,13 +205,21 @@ test("flattened sessions with the same CDP ID keep their own pending creations",
     const second = await selectFreshSpace(ego, "second");
     const [other] = registry.get(second.id).targetIds;
     send("second-session");
+    const [firstRequest, secondRequest] = agentConnection.sentRaw.map(
+      JSON.parse,
+    );
+    assert.notEqual(firstRequest.id, secondRequest.id);
+    const forwarded = [];
+    ego.onCDPMessage = (raw) => forwarded.push(JSON.parse(raw));
     agentConnection.emit(
       JSON.stringify({
-        id: 7,
-        sessionId: "second-session",
-        error: { code: -32000, message: "Failed to create target" },
+        id: secondRequest.id,
+        error: { code: -32001, message: "Session with given id not found." },
       }),
     );
+    assert.equal((await ego.listTabs()).verifiedScope, true);
+    assert.equal(forwarded[0].id, 7);
+    assert.equal(forwarded[0].sessionId, "second-session");
     await ego.useTaskSpace(first.id);
     assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
     targets.push({
@@ -195,7 +229,7 @@ test("flattened sessions with the same CDP ID keep their own pending creations",
     });
     agentConnection.emit(
       JSON.stringify({
-        id: 7,
+        id: firstRequest.id,
         sessionId: "first-session",
         result: { targetId: "first-result" },
       }),
@@ -334,6 +368,63 @@ test("guarded finish rechecks a blank anchor after a stale inventory reply", asy
       }),
       { closed: false },
     );
+    assert.equal(
+      hostConnection.requests.some(
+        ({ method }) => method === "Target.closeTarget",
+      ),
+      false,
+    );
+  });
+});
+
+test("guarded finish cannot close an anchor after a stale direct URL reply", async () => {
+  await withBridge(async ({ ego, hostConnection, registry, targets }) => {
+    const { id } = await selectFreshSpace(ego);
+    const [anchor] = registry.get(id).targetIds;
+    const request = hostConnection.request;
+    let directReads = 0;
+    hostConnection.request = async (method, ...args) => {
+      const reply = await request(method, ...args);
+      if (method === "Target.getTargetInfo" && ++directReads === 2) {
+        const stale = { ...reply.targetInfo };
+        targets[0].url = "https://example.test/unsaved";
+        return { targetInfo: stale };
+      }
+      return reply;
+    };
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({
+        spaceId: id,
+        targetIds: [anchor],
+        blankTargetIds: [anchor],
+      }),
+      { closed: false },
+    );
+    assert.equal(targets[0].url, "https://example.test/unsaved");
+    assert.deepEqual(registry.get(id).targetIds, [anchor]);
+  });
+});
+
+test("malformed finish guards cannot close tabs or remove an empty space", async () => {
+  await withBridge(async ({ ego, hostConnection, registry }) => {
+    const { id } = await selectFreshSpace(ego);
+    const targetIds = registry.get(id).targetIds;
+    for (const blankTargetIds of [undefined, null, ""]) {
+      assert.deepEqual(
+        await ego.closeTaskSpaceIfUnchanged({
+          spaceId: id,
+          targetIds,
+          blankTargetIds,
+        }),
+        { closed: false },
+      );
+    }
+    registry.untrackTarget(targetIds[0]);
+    assert.deepEqual(
+      await ego.closeTaskSpaceIfUnchanged({ spaceId: id, blankTargetIds: [] }),
+      { closed: false },
+    );
+    assert.ok(registry.get(id));
     assert.equal(
       hostConnection.requests.some(
         ({ method }) => method === "Target.closeTarget",
@@ -635,6 +726,40 @@ for (const definite of [true, false]) {
         assert.match((await ego.closeTaskSpace()).error, /could not be closed/);
         assert.equal(registry.get(id).targetIds.length, 1);
       }
+    });
+  });
+}
+
+for (const rejected of [false, true]) {
+  test(`an exact late ${rejected ? "rejection" : "result"} unblocks only its own creation`, async () => {
+    await withBridge(async ({ ego, hostConnection, registry, targets }) => {
+      const { id } = await selectFreshSpace(ego);
+      const request = hostConnection.request;
+      const settle = [];
+      hostConnection.request = async (method, ...args) => {
+        if (method === "Target.createTarget") {
+          settle.push(args[3]);
+          throw new Error("creation timed out");
+        }
+        return request(method, ...args);
+      };
+      await assert.rejects(() => ego.createTab(), /timed out/);
+      await assert.rejects(() => ego.createTab(), /timed out/);
+      assert.equal((await ego.listTabs()).verifiedScope, false);
+      settle[0]({ error: new CdpCommandError("creation rejected") });
+      assert.equal((await ego.listTabs()).verifiedScope, false);
+      if (rejected) {
+        settle[1]({ error: new CdpCommandError("creation rejected") });
+      } else {
+        targets.push({
+          targetId: "late-target",
+          type: "page",
+          url: "about:blank",
+        });
+        settle[1]({ result: { targetId: "late-target" } });
+        assert.ok(registry.get(id).targetIds.includes("late-target"));
+      }
+      assert.equal((await ego.listTabs()).verifiedScope, true);
     });
   });
 }
@@ -1101,12 +1226,12 @@ test("the bridge covers the rest of the v2 runtime's ego contract", async () => 
   });
 });
 
-test("createTaskSpace removes the zombie space when Target.createTarget fails", async () => {
+test("createTaskSpace removes an empty space only after Chromium rejects its seed", async () => {
   // registry.create() persists the space before the CDP call. If CDP rejects,
   // the space must be removed so subsequent listTaskSpaces does not surface it.
   const dir = await mkdtemp(join(tmpdir(), "ego-host-bridge-zombie-"));
   try {
-    const cdpError = new Error("CDP connection refused");
+    const cdpError = new CdpCommandError("Chromium rejected creation");
     const hostConnection = fakeConnection(async (method) => {
       if (method === "Target.createTarget") throw cdpError;
       return {};
@@ -1128,6 +1253,34 @@ test("createTaskSpace removes the zombie space when Target.createTarget fails", 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a late seed remains attributable even when creating a space timed out", async () => {
+  await withBridge(async ({ ego, hostConnection, registry, targets }) => {
+    let settle;
+    hostConnection.request = async (
+      _method,
+      _params,
+      _session,
+      _timeout,
+      onLate,
+    ) => {
+      settle = onLate;
+      throw new Error("seed timed out");
+    };
+    await assert.rejects(
+      () => ego.createTaskSpace("slow seed"),
+      /seed timed out/,
+    );
+    const [space] = registry.list();
+    assert.ok(
+      new TaskSpaceRegistry(registry.stateDir).hasPendingCreations(space.id),
+    );
+    targets.push({ targetId: "late-seed", url: "about:blank", type: "page" });
+    settle({ result: { targetId: "late-seed" } });
+    assert.deepEqual(registry.get(space.id).targetIds, ["late-seed"]);
+    assert.equal(registry.hasPendingCreations(space.id), false);
+  });
 });
 
 // --- finding 47: snapshot() wraps CDP errors in EGO_SNAPSHOT_FAILED ---

@@ -1,5 +1,7 @@
+import { createHash, randomUUID } from "node:crypto";
 import {
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -50,10 +52,15 @@ export class TaskSpaceRegistry {
   nextId: number;
   currentId: number | null;
   spaces: Map<number, TaskSpace>;
+  private readonly pendingCreationsDir: string;
 
-  constructor(stateDir: string) {
+  constructor(stateDir: string, browserInstanceId = "unknown-browser") {
     this.stateDir = stateDir;
     this.statePath = join(stateDir, "spaces.json");
+    const browserKey = createHash("sha256")
+      .update(browserInstanceId)
+      .digest("hex");
+    this.pendingCreationsDir = join(stateDir, "pending-creations", browserKey);
     this.nextId = 1;
     this.currentId = null;
     this.spaces = new Map();
@@ -73,6 +80,28 @@ export class TaskSpaceRegistry {
       return null;
     }
     return this.spaces.get(this.currentId) ?? null;
+  }
+
+  beginCreation(spaceId: number): () => void {
+    // One file per request: distinct CLI processes cannot overwrite each
+    // other's outstanding creates, and closing a socket is not settlement.
+    const directory = join(this.pendingCreationsDir, String(spaceId));
+    mkdirSync(directory, { recursive: true });
+    const marker = join(directory, randomUUID());
+    writeFileSync(marker, "", { flag: "wx" });
+    return () => rmSync(marker, { force: true });
+  }
+
+  hasPendingCreations(spaceId: number): boolean {
+    try {
+      return (
+        readdirSync(join(this.pendingCreationsDir, String(spaceId))).length > 0
+      );
+    } catch (error) {
+      // Only a missing directory proves there are no outstanding requests.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
   }
 
   create(name: string): TaskSpace {
