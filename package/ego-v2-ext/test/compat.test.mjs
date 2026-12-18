@@ -955,27 +955,33 @@ describe("review regressions", () => {
   });
 
   it("PRELUDE runs with and without the optional helpers in scope", async () => {
-    const { PRELUDE } = await import("../src/index.mjs");
-    const seen = [];
-    globalThis.__egoV2Ext = {
-      wrap: (f) => f,
-      installCompat: (p) => seen.push(p),
-    };
-    const names = [
-      "taskSpace",
-      "claimTaskSpace",
-      "takeOverTaskSpace",
-      "listTaskSpaces",
-    ];
-    new Function(...names, "siteSkills", `"use strict";${PRELUDE}`)(
-      1,
-      2,
-      3,
-      4,
-      () => {},
-    );
-    delete globalThis.__egoV2Ext;
-    assert.equal(typeof seen[0].siteSkills, "function");
-    assert.equal(seen[0].serverFetch, undefined);
+    const { PRELUDE, TASK_FACTORIES } = await import("../src/index.mjs");
+    const names = [...TASK_FACTORIES, "listTaskSpaces"];
+    const optional = ["createTaskSpace", "useTaskSpace", "siteSkills"];
+    for (const withOptional of [false, true]) {
+      const inputs = withOptional
+        ? [...names, "siteSkills"]
+        : names.filter((name) => !optional.includes(name));
+      const wrapped = [];
+      let seen;
+      new Function("globalThis", ...inputs, `"use strict";${PRELUDE}`)(
+        {
+          __egoV2Ext: {
+            wrap: (f) => (wrapped.push(f.name), f),
+            installCompat: (helpers) => (seen = helpers),
+          },
+        },
+        ...inputs.map((name) => ({ [name]() {} })[name]),
+      );
+      assert.deepEqual(
+        wrapped,
+        TASK_FACTORIES.filter((name) => inputs.includes(name)),
+      );
+      assert.equal(
+        typeof seen.siteSkills,
+        withOptional ? "function" : "undefined",
+      );
+      assert.equal(seen.serverFetch, undefined);
+    }
   });
 });

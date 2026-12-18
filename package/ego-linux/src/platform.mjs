@@ -342,7 +342,10 @@ export async function browserExecutableVersion(
     ];
   }
 
-  const result = await run(command, args, { timeoutMs: 5000 });
+  // A cold PowerShell startup can take longer than the POSIX --version probe.
+  const result = await run(command, args, {
+    timeoutMs: platform === "win32" ? 15_000 : 5_000,
+  });
   if (!result.ok) {
     const detail = String(result.stderr || result.reason || "").trim();
     throw new Error(

@@ -104,3 +104,81 @@ describe("headless agent tabs", () => {
     assert.notEqual(create.params.background, true);
   });
 });
+
+it("keeps an unverified isolated inventory scoped when every tracked tab is missing", async () => {
+  const targets = [
+    {
+      type: "page",
+      targetId: "isolated",
+      browserContextId: "context",
+      url: "about:blank",
+    },
+    { type: "page", targetId: "unrelated", url: "https://example.test/user" },
+  ];
+  const tabs = createTabsApi(
+    {
+      async call() {
+        return { targetInfos: targets };
+      },
+    },
+    {
+      getScope: async () => ({
+        browserContextId: "context",
+        targetIds: new Set(["isolated"]),
+      }),
+    },
+  );
+  const scoped = await tabs.listTabs();
+  assert.equal(scoped.verifiedScope, true);
+  assert.deepEqual(
+    scoped.tabs.map((tab) => tab.targetId),
+    ["isolated"],
+  );
+
+  targets.shift();
+  const partial = await tabs.listTabs();
+  assert.equal(partial.verifiedScope, false);
+  assert.deepEqual(partial.tabs, []);
+  assert.equal(partial.retainLastTab, true);
+});
+
+it("verifies shared-profile inventory when every tracked tab is visible or confirmed closed", async () => {
+  let confirmedClosed = false;
+  const targets = [
+    { type: "page", targetId: "first", url: "about:blank" },
+    { type: "page", targetId: "second", url: "about:blank" },
+    { type: "page", targetId: "unrelated", url: "https://example.test/user" },
+  ];
+  const tabs = createTabsApi(
+    {
+      async call(method) {
+        if (method === "Target.getTargetInfo" && confirmedClosed) {
+          throw new Error("No target with given id found");
+        }
+        return { targetInfos: targets };
+      },
+    },
+    { getScope: async () => ({ targetIds: new Set(["first", "second"]) }) },
+  );
+  const scoped = await tabs.listTabs();
+  assert.equal(scoped.verifiedScope, true);
+  assert.equal(scoped.retainLastTab, undefined);
+  assert.deepEqual(
+    scoped.tabs.map((tab) => tab.targetId),
+    ["first", "second"],
+  );
+
+  targets.shift();
+  const partial = await tabs.listTabs();
+  assert.equal(partial.verifiedScope, false);
+  assert.deepEqual(
+    partial.tabs.map((tab) => tab.targetId),
+    ["second"],
+  );
+  targets.shift();
+  const missing = await tabs.listTabs();
+  assert.equal(missing.verifiedScope, false);
+  assert.deepEqual(missing.tabs, []);
+  confirmedClosed = true;
+  assert.equal((await tabs.listTabs()).verifiedScope, true);
+});

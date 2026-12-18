@@ -113,6 +113,13 @@ test("the embedded SDK prints help() through the host cliLog and returns the tex
   assert.deepEqual(lines, [text]);
 });
 
+test("the embedded SDK initializes the Linux learning namespace", async () => {
+  const { installEgoSdk } = await import("../dist/src/index.js");
+  const target = { ego: {} };
+  installEgoSdk(target, { cliLog() {} });
+  assert.deepEqual(target.ego.learnings, {});
+});
+
 test("round console methods share the buffered output channel", async () => {
   const result = await runScript(`
     console.log("plain", { value: 1 });
@@ -186,7 +193,8 @@ test("a swallowed 1.3 skill mismatch discards business output and explains recov
   assert.equal(result.exitCode, 0);
   assert.match(result.stdout, /\[ego-browser:skill-stale\]/);
   assert.match(result.stdout, /Run `ego-browser skill`/);
-  assert.match(result.stdout, /taskSpace\(nameOrId\)/);
+  assert.match(result.stdout, /createTaskSpace\(name\)/);
+  assert.match(result.stdout, /useTaskSpace\(nameOrId\)/);
   assert.doesNotMatch(result.stdout, /before stale|caught:|after stale/);
   assert.equal(result.stdout.match(/\[ego-browser:skill-stale\]/g).length, 1);
 });

@@ -18,11 +18,18 @@ import {
   PageUnresponsiveError,
 } from "../dist/src/browser-runtime.js";
 import { PageLedgerStore } from "../dist/src/page-ledger.js";
-import { flushSink, resetSink } from "../dist/src/output-sink.js";
+import {
+  finalizeRoundStatus,
+  flushSink,
+  resetSink,
+} from "../dist/src/output-sink.js";
+import { refreshRoundStatus } from "../dist/src/round-status.js";
 import {
   captureTaskSpaceUserBoundary,
   createTaskSpaceHandle,
   initializeTaskSpaceHandle,
+  taskSpaceLookupVersion,
+  touchTaskSpaceForRound,
 } from "../dist/src/page-model.js";
 import { PageRefRegistry } from "../dist/src/page-ref-registry.js";
 import {
@@ -101,20 +108,27 @@ function createFixture(rootDir) {
     for (const listener of [...browserEventListeners]) listener(event);
   }
 
-  function openPendingPopup() {
+  function openPendingPopup(sessionId) {
     if (!popupOnNextClick) return;
     const targetId = `target-${nextTarget++}`;
+    const openerId = targetForSession(sessionId);
     tabs.set(targetId, {
       targetId,
       url: popupOnNextClick,
       title: "Popup",
       active: false,
+      openerId,
     });
     popupOnNextClick = null;
     dispatchBrowserEvent({
       method: "Target.targetCreated",
       params: {
-        targetInfo: { targetId, type: "page", url: tabs.get(targetId).url },
+        targetInfo: {
+          targetId,
+          type: "page",
+          url: tabs.get(targetId).url,
+          openerId,
+        },
       },
     });
   }
@@ -136,22 +150,36 @@ function createFixture(rootDir) {
     ensureSession: ensureTargetSession,
   });
   const services = {
+    async browserTabIds() {
+      return new Set(tabs.keys());
+    },
+    async browserTargetClosed(targetId) {
+      return !tabs.has(targetId);
+    },
     gate,
     pageRefs: new PageRefRegistry(),
+    hostNavigationTimeouts: new Map(),
+    async taskSpaceOwnership(spaceId) {
+      assert.equal(spaceId, 7);
+      return "agent";
+    },
     async createTab(url) {
       assert.equal(selectedSpace, 7);
       const targetId = `target-${nextTarget++}`;
       tabs.set(targetId, { targetId, url, title: url, active: true });
       activeTarget = targetId;
       calls.push(["createTab", url, targetId]);
-      return targetId;
+      return { targetId, created: true };
     },
     async listTabs() {
       assert.equal(selectedSpace, 7);
-      return [...tabs.values()].map((tab) => ({
-        ...tab,
-        active: tab.targetId === activeTarget,
-      }));
+      return Object.assign(
+        [...tabs.values()].map((tab) => ({
+          ...tab,
+          active: tab.targetId === activeTarget,
+        })),
+        { verifiedScope: true },
+      );
     },
     async cdp(method, params, sessionId, timeoutMs) {
       const call = ["cdp", method, params, sessionId];
@@ -341,6 +369,17 @@ function createFixture(rootDir) {
               value: {
                 url: tab.url,
                 readyState: documentReadyState,
+              },
+            },
+          };
+        }
+        if (params.expression.includes("__egoMatches")) {
+          return {
+            result: {
+              type: "object",
+              value: {
+                matched: elementPresent ? 1 : 0,
+                visible: elementPresent && elementVisible ? 1 : 0,
               },
             },
           };
@@ -599,7 +638,7 @@ function createFixture(rootDir) {
           return { result: { type: "boolean", value: true } };
         }
         if (params.functionDeclaration.includes("target.dispatchEvent")) {
-          openPendingPopup();
+          openPendingPopup(sessionId);
           return {
             result: {
               type: "object",
@@ -712,7 +751,7 @@ function createFixture(rootDir) {
             tabs.get(targetId).title = navigateOnNextClickUrl;
             navigateOnNextClickUrl = null;
           }
-          openPendingPopup();
+          openPendingPopup(sessionId);
         }
         return {};
       }
@@ -734,6 +773,7 @@ function createFixture(rootDir) {
         return { success: true };
       }
       if (method === "Target.detachFromTarget") return {};
+      if (method === "Page.screencastFrameAck") return {};
       throw new Error(`unexpected CDP method ${method}`);
     },
     async showAgentMousePosition(x, y) {
@@ -1027,14 +1067,19 @@ function createFixture(rootDir) {
   };
 }
 
-function taskForRound(fixture, roundId, overrides = {}) {
+function taskForRound(fixture, roundId, overrides = {}, boundary) {
   return createTaskSpaceHandle(
     { id: 7, name: "research", ownership: "agent" },
     {
       ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
       ...fixture.services,
+      async closeTaskSpaceIfUnchanged() {
+        await overrides.closeTaskSpace?.();
+        return true;
+      },
       ...overrides,
     },
+    boundary,
   );
 }
 
@@ -1055,7 +1100,7 @@ async function waitForLedgerTarget(ledger, spaceId, targetId) {
   throw new Error(`timed out waiting for ledger target ${targetId}`);
 }
 
-test("background discovery does not adopt the pre-existing tab baseline", async () => {
+test("the pre-existing tab baseline becomes an unknown-origin Page without a popup notice", async () => {
   await withFixture(async (fixture) => {
     resetPageNotices();
     fixture.addExternalTab("target-existing", "https://example.test/existing");
@@ -1065,9 +1110,10 @@ test("background discovery does not adopt the pre-existing tab baseline", async 
     await initializeTaskSpaceHandle(task);
     const page = await openTestPage(task, "https://example.test/managed");
 
-    assert.equal(page.label, "p1");
-    assert.deepEqual((await ledger.read(7)).unmanagedTargets, {
-      "target-existing": "unknown",
+    assert.equal(page.label, "p2");
+    assert.deepEqual((await ledger.read(7)).pages.p1, {
+      targetId: "target-existing",
+      openedBy: "unknown",
     });
     assert.deepEqual(consumeUnhandledPageNotices(), []);
   });
@@ -1145,7 +1191,48 @@ test("created-space initialization times out when no default tab appears", async
   });
 });
 
-test("background target discovery adopts a delayed popup and reports its opener", async () => {
+test("background discovery waits for verified tab scope before publishing a Page", async () => {
+  await withFixture(async (fixture) => {
+    resetPageNotices();
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    let verified = true;
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async listTabs() {
+        return Object.assign(await fixture.services.listTabs(), {
+          verifiedScope: verified,
+        });
+      },
+    });
+    await initializeTaskSpaceHandle(task);
+    const opener = await openTestPage(task, "https://example.test/source");
+    const targetInfo = {
+      targetId: "conditional-popup",
+      type: "page",
+      openerId: opener.targetId,
+      url: "https://example.test/popup",
+    };
+    fixture.addExternalTab(targetInfo.targetId, targetInfo.url, {
+      openerId: targetInfo.openerId,
+    });
+    async function discover() {
+      fixture.emitBrowserEvent("Target.targetCreated", { targetInfo });
+      await fixture.services.gate.withSpace(7, () => undefined);
+    }
+
+    verified = false;
+    await discover();
+    assert.deepEqual(Object.keys((await ledger.read(7)).pages), [opener.label]);
+    assert.deepEqual(consumeUnhandledPageNotices(), []);
+
+    verified = true;
+    await discover();
+    assert.ok(await waitForLedgerTarget(ledger, 7, targetInfo.targetId));
+    assert.equal(consumeUnhandledPageNotices().length, 1);
+  });
+});
+
+test("background target discovery waits for the lease that emits a popup event", async () => {
   await withFixture(async (fixture) => {
     resetPageNotices();
     const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
@@ -1156,19 +1243,41 @@ test("background target discovery adopts a delayed popup and reports its opener"
       openerId: source.targetId,
     });
 
-    fixture.emitBrowserEvent("Target.targetCreated", {
-      targetInfo: {
-        targetId: "target-delayed",
-        type: "page",
-        url: "https://example.test/delayed",
-        openerId: source.targetId,
+    const discoveryStarted = Promise.withResolvers();
+    const addPage = ledger.addPage.bind(ledger);
+    ledger.addPage = (...args) => {
+      discoveryStarted.resolve();
+      return addPage(...args);
+    };
+    await fixture.services.gate.withSpace(
+      7,
+      async () => {
+        fixture.emitBrowserEvent("Target.targetCreated", {
+          targetInfo: {
+            targetId: "target-delayed",
+            type: "page",
+            url: "https://example.test/delayed",
+            openerId: source.targetId,
+          },
+        });
+        const adoptedEarly = await Promise.race([
+          discoveryStarted.promise.then(() => true),
+          new Promise((resolve) => setTimeout(() => resolve(false), 20)),
+        ]);
+        assert.equal(
+          adoptedEarly,
+          false,
+          "popup adoption must not overlap the emitting lease",
+        );
       },
-    });
+      { mode: "shared" },
+    );
 
     // The ledger write can become visible before discovery publishes its notice.
     await fixture.services.gate.withSpace(7, () => undefined);
     const adopted = await waitForLedgerTarget(ledger, 7, "target-delayed");
     assert.equal(adopted.label, "p2");
+    assert.equal(adopted.openedBy, "unknown");
     assert.deepEqual(consumeUnhandledPageNotices(), [
       {
         spaceId: 7,
@@ -1209,11 +1318,12 @@ test("using a delayed popup suppresses its notice before round output", async ()
   });
 });
 
-test("tab reconciliation reports a late page without requiring an explicit wait", async () => {
+test("tab reconciliation exposes a late page without assigning ownership from its opener alone", async () => {
   await withFixture(async (fixture) => {
     resetPageNotices();
     const task = taskForRound(fixture, "round-a");
     const source = await openTestPage(task, "https://example.test/source");
+    await task.tabs(); // Establish the baseline before the popup opens.
     fixture.addExternalTab("target-delayed", "https://example.test/delayed", {
       openerId: source.targetId,
     });
@@ -1224,15 +1334,8 @@ test("tab reconciliation reports a late page without requiring an explicit wait"
     );
 
     assert.equal(adopted.label, "p2");
-    assert.deepEqual(consumeUnhandledPageNotices(), [
-      {
-        spaceId: 7,
-        targetId: "target-delayed",
-        label: "p2",
-        openerLabel: "p1",
-        url: "https://example.test/delayed",
-      },
-    ]);
+    assert.equal(adopted.openedBy, "unknown");
+    assert.deepEqual(consumeUnhandledPageNotices(), []);
   });
 });
 
@@ -1249,8 +1352,12 @@ test("TaskSpace.waitForControl polls in milliseconds without taking control", as
         probes += 1;
         return probes >= 3;
       },
+      supportsBackgroundPageDiscovery: () => false,
     });
 
+    await openTestPage(task, "https://example.test/one");
+    elapsedMs = 0;
+    fixture.calls.length = 0;
     await task.waitForControl({ interval: 25, timeout: 100 });
 
     assert.equal(probes, 3);
@@ -1537,10 +1644,11 @@ test("TaskSpace uses spaceId and finishes while keeping every managed Page", asy
 
     assert.equal(task.spaceId, 7);
     assert.equal(task.id, 7, "id remains a compatibility alias");
+    const page = await task.newPage();
     await task.handOff();
 
     const finishTask = taskForRound(fixture, "round-b", services);
-    const page = await finishTask.newPage();
+    await captureTaskSpaceUserBoundary(finishTask);
     const receipt = await finishTask.finish({ keep: "all" });
     assert.deepEqual(receipt, {
       spaceId: 7,
@@ -1549,7 +1657,11 @@ test("TaskSpace uses spaceId and finishes while keeping every managed Page", asy
       closedManagedLabels: [],
       preservedUnmanagedCount: 0,
     });
-    assert.deepEqual((await ledger.read(7)).pages, {});
+    const retained = await ledger.read(7);
+    assert.deepEqual(retained.pages, {
+      [page.label]: { targetId: page.targetId, openedBy: "agent" },
+    });
+    assert.equal(retained.userControlPending, true);
     assert.equal(fixture.tabs.has(page.targetId), true);
 
     assert.deepEqual(lifecycleCalls, ["handOff", "finish"]);
@@ -1578,17 +1690,14 @@ test("TaskSpace finish keeps named Pages and protects unknown-origin Pages", asy
     const p2 = await openTestPage(task, "https://example.test/two");
     const p3 = await openTestPage(task, "https://example.test/three");
     fixture.addExternalTab("target-user", "https://example.test/user");
-    await ledger.addPage(7, "target-user", {
-      as: "user-page",
-      openedBy: "unknown",
-    });
+    await ledger.addPage(7, "target-user", { openedBy: "unknown" });
 
     const receipt = await task.finish({ keep: ["p2"] });
 
     assert.deepEqual(receipt, {
       spaceId: 7,
       closedSpace: false,
-      keptManagedLabels: ["p2", "user-page"],
+      keptManagedLabels: ["p2", "p4"],
       closedManagedLabels: ["p1", "p3"],
       preservedUnmanagedCount: 0,
     });
@@ -1600,7 +1709,10 @@ test("TaskSpace finish keeps named Pages and protects unknown-origin Pages", asy
     ]);
     assert.equal(fixture.tabs.has(p1.targetId), false);
     assert.equal(fixture.tabs.has(p3.targetId), false);
-    assert.deepEqual((await ledger.read(7)).pages, {});
+    assert.deepEqual((await ledger.read(7)).pages, {
+      p2: { targetId: p2.targetId, openedBy: "agent" },
+      p4: { targetId: "target-user", openedBy: "unknown" },
+    });
   });
 });
 
@@ -1641,19 +1753,38 @@ test("TaskSpace finish closes the whole space when no Pages are retained", async
   });
 });
 
-function finishFixtureTask(fixture, lifecycleCalls) {
+function finishFixtureTask(fixture, lifecycleCalls, overrides = {}) {
   const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
-  const task = taskForRound(fixture, "round-a", {
-    ledger,
-    async completeTaskSpace() {
-      lifecycleCalls.push("finish");
+  const task = taskForRound(
+    fixture,
+    "round-a",
+    {
+      ledger,
+      async completeTaskSpace() {
+        lifecycleCalls.push("finish");
+      },
+      async closeTaskSpace() {
+        lifecycleCalls.push("close");
+      },
+      ...overrides,
     },
-    async closeTaskSpace() {
-      lifecycleCalls.push("close");
-    },
-  });
+    { verifiedAt: taskSpaceLookupVersion() },
+  );
   return { ledger, task };
 }
+
+test("a second TaskSpace finish cannot close a Page kept for the user", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls);
+    const kept = await openTestPage(task, "https://example.test/keep");
+    const first = task.finish({ keep: [kept.label] });
+    const second = assert.rejects(() => task.finish({ keep: [] }), /finished/i);
+    await first;
+    await second;
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
 
 test("TaskSpace finish closes the space after the only Page was closed", async () => {
   await withFixture(async (fixture) => {
@@ -1726,7 +1857,1149 @@ function capturedRoundOutput() {
   return output;
 }
 
-test("a claimed space closes when the agent closes task.pages() without adopting", async () => {
+/** The round's final status line, after the round-end refresh. */
+async function roundStatusLine() {
+  await finalizeRoundStatus();
+  const lines = capturedRoundOutput().trimEnd().split("\n");
+  return lines.at(-1);
+}
+
+test("the round status lists open Pages and follows newPage and close", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = taskForRound(fixture, "round-a");
+    const p1 = await openTestPage(task, "https://example.test/one");
+    await openTestPage(task, "https://example.test/two");
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" ready: p1 "https://example.test/one", p2 "https://example.test/two"]',
+    );
+
+    await p1.close();
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" ready: p2 "https://example.test/two"]',
+    );
+  });
+});
+
+test("the round status shows a bare ready when only the blank anchor is left", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = taskForRound(fixture, "round-a");
+    const p1 = await openTestPage(task, "https://example.test/one");
+    await p1.close();
+    assert.equal(await roundStatusLine(), '[7 "research" ready]');
+  });
+});
+
+test("a TaskSpace handle that was never operated is not listed", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = taskForRound(fixture, "round-a");
+    await initializeTaskSpaceHandle(task);
+    await finalizeRoundStatus();
+    assert.equal(capturedRoundOutput(), "");
+  });
+});
+
+test("the round status does not set the control baseline of a fresh ledger", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const task = taskForRound(fixture, "round-a", { ledger });
+    fixture.addExternalTab("target-existing", "https://example.test/existing");
+    task.userPage();
+
+    assert.equal(await roundStatusLine(), '[7 "research" ready]');
+    assert.equal(
+      (await ledger.read(7)).initialized,
+      false,
+      "tabs from before the first Page call keep their unknown origin",
+    );
+  });
+});
+
+test("the round status does not read a space handed off to the user", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = taskForRound(fixture, "round-a", {
+      async handOffTaskSpace() {},
+    });
+    await openTestPage(task, "https://example.test/one");
+    await task.handOff();
+    fixture.calls.length = 0;
+
+    assert.equal(await roundStatusLine(), '[7 "research" user_control]');
+    assert.equal(
+      fixture.calls.some(([name]) => name === "selectSpace"),
+      false,
+      "the user's tabs are not read",
+    );
+  });
+});
+
+test("the round status revokes Page handles when the browser starts a handoff", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    let ownership = "agent";
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async taskSpaceOwnership() {
+        return ownership;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    ownership = "agentDelegatedToUser";
+    assert.equal(await roundStatusLine(), '[7 "research" user_control]');
+    await assert.rejects(() => page.url(), /under user control/);
+    assert.equal((await ledger.read(7)).userControlPending, true);
+  });
+});
+
+test("externally completing a space permanently revokes its previous handles", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    let ownership = "agent";
+    const services = {
+      ledger,
+      async taskSpaceOwnership() {
+        return ownership;
+      },
+    };
+    const task = taskForRound(fixture, "round-a", services);
+    const sibling = taskForRound(fixture, "round-a", services);
+    const page = await openTestPage(task, "https://example.test/one");
+    ownership = "user";
+    assert.equal(await roundStatusLine(), '[7 "research" finished]');
+    ownership = "agent";
+    const claimed = taskForRound(fixture, "round-b", services, {
+      verifiedAt: taskSpaceLookupVersion(),
+    });
+    await captureTaskSpaceUserBoundary(claimed);
+    assert.equal(
+      await claimed.page(page.label).url(),
+      "https://example.test/one",
+    );
+    await assert.rejects(() => page.url(), /already finished/);
+    await assert.rejects(() => claimed.adopt(page), /already finished/);
+    await assert.rejects(() => sibling.tabs(), /already finished/);
+    await assert.rejects(() => task.waitForControl(), /already finished/);
+  });
+});
+
+for (const pending of [true, false]) {
+  test(`an empty inventory does not erase protected Pages with handback pending=${pending}`, async () => {
+    await withFixture(async (fixture) => {
+      resetSink();
+      const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+      const protectedPage = await ledger.addPage(7, "protected", {
+        openedBy: "unknown",
+      });
+      if (pending) await ledger.beginUserControl(7);
+      const resumed = taskForRound(fixture, "round-b", {
+        ledger,
+        async closeTaskSpace() {
+          assert.fail("finish must not close a space with unverified tabs");
+        },
+        async listTabs() {
+          return [];
+        },
+      });
+      await assert.rejects(
+        () => resumed.finish({ keep: [] }),
+        /did not expose tabs/,
+      );
+      assert.match(await roundStatusLine(), /unknown \(status check failed/);
+      assert.equal((await ledger.read(7)).userControlPending, pending);
+      assert.equal(
+        (await ledger.getPage(7, protectedPage.label)).openedBy,
+        "unknown",
+      );
+    });
+  });
+}
+
+test("finish refuses an empty first inventory and preserves later user tabs", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls);
+
+    assert.deepEqual(await task.tabs(), []);
+    await assert.rejects(
+      () => task.finish({ keep: [] }),
+      /did not expose tabs/,
+    );
+    fixture.addExternalTab("target-user", "https://example.test/user");
+    assert.equal((await task.tabs())[0].openedBy, "unknown");
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    assert.deepEqual(lifecycleCalls, ["finish"]);
+    assert.equal(fixture.tabs.has("target-user"), true);
+  });
+});
+
+test("finish retries after the last tab is confirmed closed in a verified empty space", async () => {
+  await withFixture(async (fixture) => {
+    let hide = false;
+    const guards = [];
+    const { task } = finishFixtureTask(fixture, [], {
+      async listTabs() {
+        return hide
+          ? Object.assign([], { verifiedScope: true })
+          : fixture.services.listTabs();
+      },
+      async closeTaskSpaceIfUnchanged(guard) {
+        guards.push(guard);
+        if (guards.length === 1) throw new Error("close confirmation pending");
+        return true;
+      },
+      async completeTaskSpace() {
+        assert.fail("retry must close the empty space, not hand it off");
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/last");
+    const finish = () => task.finish({ keep: [] });
+    await assert.rejects(finish, /close confirmation pending/);
+
+    hide = true;
+    await assert.rejects(finish, /did not expose tabs/);
+    assert.equal(guards.length, 1, "an omitted but live tab is not closed");
+    fixture.tabs.delete(page.targetId);
+
+    await assert.rejects(
+      () => task.finish({ keep: "all" }),
+      /did not expose tabs/,
+    );
+    assert.equal(
+      guards.length,
+      1,
+      "only an explicit keep: [] may remove an empty space",
+    );
+    const receipt = await finish();
+    assert.equal(receipt.closedSpace, true);
+    assert.deepEqual(receipt.closedManagedLabels, [page.label]);
+    assert.deepEqual(guards[1], {
+      spaceId: 7,
+      targetIds: [],
+      blankTargetIds: [],
+    });
+    assert.equal(
+      fixture.calls.some(
+        ([name, method]) =>
+          name === "cdp" &&
+          (method === "Target.closeTarget" || method === "Target.createTarget"),
+      ),
+      false,
+    );
+  });
+});
+
+test("matching unverified inventories cannot authorize whole-space closure", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return (await fixture.services.listTabs()).filter(
+          (tab) => tab.targetId !== "unseen-user",
+        );
+      },
+      async browserTabIds() {
+        return new Set(
+          [...fixture.tabs.keys()].filter((id) => id !== "unseen-user"),
+        );
+      },
+    });
+    await openTestPage(task, "https://example.test/agent");
+    fixture.addExternalTab("unseen-user", "https://example.test/user");
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.deepEqual(calls, ["finish"]);
+    assert.equal(fixture.tabs.has("unseen-user"), true);
+  });
+});
+
+test("creating a Page after an empty inventory does not classify an existing tab as agent-owned", async () => {
+  await withFixture(async (fixture) => {
+    let first = true;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        if (first) {
+          first = false;
+          return [];
+        }
+        return fixture.services.listTabs();
+      },
+    });
+    fixture.addExternalTab("target-user", "https://example.test/user");
+    const agent = await task.newPage();
+
+    const tabs = await task.tabs();
+    assert.equal(
+      tabs.find((tab) => tab.targetId === "target-user").openedBy,
+      "unknown",
+    );
+    assert.equal(
+      tabs.find((tab) => tab.targetId === agent.targetId).openedBy,
+      "agent",
+    );
+  });
+});
+
+test("finish does not close a space with a user Page missing from the inventory", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    let hideUser = false;
+    const { task, ledger } = finishFixtureTask(fixture, lifecycleCalls, {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        return hideUser
+          ? tabs.filter((tab) => tab.targetId !== "protected")
+          : tabs;
+      },
+    });
+    const agent = await openTestPage(task, "https://example.test/agent");
+    fixture.addExternalTab("protected", "https://example.test/user");
+    const user = await ledger.addPage(7, "protected", { openedBy: "unknown" });
+    hideUser = true;
+
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.deepEqual(receipt.keptManagedLabels, [user.label]);
+    assert.deepEqual(receipt.closedManagedLabels, [agent.label]);
+    assert.deepEqual(lifecycleCalls, ["finish"]);
+    assert.equal(fixture.tabs.has("protected"), true);
+  });
+});
+
+test("a partial handback inventory cannot classify an unseen user tab as agent-owned", async () => {
+  await withFixture(async (fixture) => {
+    let hideUser = false;
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        return hideUser
+          ? tabs.filter((tab) => tab.targetId !== "protected")
+          : tabs;
+      },
+    });
+    await openTestPage(task, "https://example.test/agent");
+    await task.tabs();
+    await ledger.beginUserControl(7);
+    fixture.addExternalTab("protected", "https://example.test/user");
+    hideUser = true;
+    await captureTaskSpaceUserBoundary(task);
+    hideUser = false;
+    assert.equal(
+      (await task.tabs()).find((tab) => tab.targetId === "protected").openedBy,
+      "unknown",
+    );
+  });
+});
+
+test("handback waits for the active tab from an authoritative inventory", async () => {
+  await withFixture(async (fixture) => {
+    let partial = false;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        if (!partial) return tabs;
+        partial = false;
+        return Object.assign([{ ...tabs[0], active: true }], {
+          verifiedScope: false,
+        });
+      },
+    });
+    await openTestPage(task, "https://example.test/first");
+    const active = await openTestPage(task, "https://example.test/active");
+    partial = true;
+    await captureTaskSpaceUserBoundary(task);
+    assert.equal(task.userPage().targetId, active.targetId);
+  });
+});
+
+test("Page.close cannot change tabs using an explicitly partial inventory", async () => {
+  await withFixture(async (fixture) => {
+    let partial = false;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        return partial ? Object.assign(tabs, { verifiedScope: false }) : tabs;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/agent");
+    partial = true;
+    await assert.rejects(() => page.close(), /incomplete tab inventory/);
+    assert.deepEqual([...fixture.tabs.keys()], [page.targetId]);
+    partial = false;
+    await page.close();
+    assert.equal(fixture.tabs.has(page.targetId), false);
+  });
+});
+
+test("duplicate entries do not count as a second live tab when closing a Page", async () => {
+  await withFixture(async (fixture) => {
+    let duplicate = false;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        if (duplicate && tabs.length === 1) tabs.push(tabs[0]);
+        return tabs;
+      },
+    });
+    const original = await openTestPage(task, "https://example.test/work");
+    duplicate = true;
+    await original.close();
+    assert.equal(fixture.tabs.has(original.targetId), false);
+    assert.equal(fixture.tabs.size, 1, "the native space keeps its anchor");
+  });
+});
+
+test("finish does not close an initialized space when a previously unseen tab is omitted", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async listTabs() {
+        return (await fixture.services.listTabs()).filter(
+          (tab) => tab.targetId !== "unseen-user",
+        );
+      },
+    });
+    const agent = await openTestPage(task, "https://example.test/agent");
+    await task.tabs();
+    fixture.addExternalTab("unseen-user", "https://example.test/unsaved");
+
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.deepEqual(receipt.keptManagedLabels, [agent.label]);
+    assert.equal(fixture.tabs.size, 2, "no blank replacement");
+    assert.deepEqual(lifecycleCalls, ["finish"]);
+    assert.equal(fixture.tabs.has("unseen-user"), true);
+  });
+});
+
+for (const verifiedScope of [false, undefined]) {
+  test(`matching partial inventories preserve a live protected tab (native scope=${verifiedScope})`, async () => {
+    await withFixture(async (fixture) => {
+      let hide = false;
+      const lifecycleCalls = [];
+      const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+        async listTabs() {
+          const tabs = await fixture.services.listTabs();
+          return hide
+            ? Object.assign(
+                tabs.filter((tab) => tab.targetId !== "protected"),
+                { verifiedScope },
+              )
+            : tabs;
+        },
+        async browserTabIds() {
+          return new Set(
+            [...fixture.tabs.keys()].filter(
+              (id) => !hide || id !== "protected",
+            ),
+          );
+        },
+      });
+      const own = await openTestPage(task, "https://example.test/agent");
+      fixture.addExternalTab("protected", "https://example.test/unsaved");
+      const protectedTab = (await task.tabs()).find(
+        (tab) => tab.targetId === "protected",
+      );
+      hide = true;
+
+      if (verifiedScope === false) {
+        await assert.rejects(
+          () => task.finish({ keep: [] }),
+          /inventory.*retry/,
+        );
+        assert.deepEqual(lifecycleCalls, []);
+        assert.ok(fixture.tabs.has(own.targetId));
+        assert.ok(fixture.tabs.has("protected"));
+        return;
+      }
+      const result = await task.finish({ keep: [] });
+      assert.equal(result.closedSpace, false);
+      assert.deepEqual(result.closedManagedLabels, [own.label]);
+      assert.deepEqual(result.keptManagedLabels, [protectedTab.label]);
+      assert.deepEqual(lifecycleCalls, ["finish"]);
+      assert.ok(fixture.tabs.has("protected"));
+    });
+  });
+}
+
+test("a protected Page confirmed gone by the browser no longer prevents finish", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls);
+    fixture.addExternalTab("protected", "https://example.test/user");
+    const user = (await task.tabs())[0];
+    assert.equal(user.openedBy, "unknown");
+    await openTestPage(task, "https://example.test/agent");
+    fixture.tabs.delete("protected");
+
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, true);
+    assert.deepEqual(receipt.keptManagedLabels, []);
+    assert.deepEqual(lifecycleCalls, ["close"]);
+  });
+});
+
+test("regaining control after handOff in the same round reports ready again", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = taskForRound(fixture, "round-a", {
+      async handOffTaskSpace() {},
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    await task.handOff();
+
+    const resumed = taskForRound(fixture, "round-a");
+    touchTaskSpaceForRound(resumed);
+    await assert.rejects(() => resumed.page(page.label).url(), /user control/);
+    await captureTaskSpaceUserBoundary(resumed);
+    // A Page operation alone, with no task.pages() call in between.
+    await resumed.page(page.label).url();
+
+    assert.match(await roundStatusLine(), /^\[7 "research" ready: /);
+    await assert.rejects(() => page.url(), /handed off/);
+    await resumed.page(page.label).close();
+  });
+});
+
+test("waitForControl after handOff reports the space ready again", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = taskForRound(fixture, "round-a", {
+      async handOffTaskSpace() {},
+      async probeAgentControl() {
+        return true;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    const sibling = taskForRound(fixture, "round-a");
+    await task.handOff();
+    fixture.calls.length = 0;
+    await assert.rejects(() => sibling.tabs(), /handed off/);
+    assert.deepEqual(fixture.calls, []);
+    fixture.addExternalTab("user-popup", "https://example.test/user-popup", {
+      active: true,
+      openerId: page.targetId,
+    });
+    await task.waitForControl();
+    await assert.rejects(() => page.url(), /handed off/);
+    await assert.rejects(() => sibling.page(page.label).url(), /handed off/);
+    assert.equal(await task.page(page.label).url(), "https://example.test/one");
+    assert.equal(task.userPage().targetId, "user-popup");
+    assert.equal(task.userPage().openedBy, "unknown");
+
+    assert.match(await roundStatusLine(), /^\[7 "research" ready: /);
+  });
+});
+
+test("a delegated handle waits for a usable inventory before resuming control", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const original = taskForRound(fixture, "round-a", {
+      ledger,
+      async handOffTaskSpace() {},
+    });
+    const page = await openTestPage(original, "https://example.test/one");
+    await original.handOff();
+    fixture.addExternalTab("user-popup", "https://example.test/user-popup", {
+      active: true,
+      openerId: page.targetId,
+    });
+    let attempts = 0;
+    let now = 0;
+    const delegated = createTaskSpaceHandle(
+      { id: 7, name: "research", ownership: "agentDelegatedToUser" },
+      {
+        ...fixture.services,
+        ledger,
+        async probeAgentControl() {
+          return true;
+        },
+        async listTabs() {
+          if (++attempts === 1) {
+            now += 1;
+            return [];
+          }
+          return fixture.services.listTabs();
+        },
+        now: () => now,
+        async sleep(ms) {
+          now += ms;
+        },
+      },
+    );
+    const stale = delegated.page(page.label);
+    await assert.rejects(() => stale.url(), /under user control/);
+    await assert.rejects(
+      () => delegated.waitForControl({ timeout: 1 }),
+      /timed out/,
+    );
+    assert.equal(delegated.ownership, "agentDelegatedToUser");
+    await delegated.waitForControl({ timeout: 100 });
+    assert.equal(delegated.ownership, "agent");
+    assert.equal(delegated.userPage().targetId, "user-popup");
+    assert.equal(delegated.userPage().openedBy, "unknown");
+    await assert.rejects(() => stale.url(), /under user control/);
+  });
+});
+
+test("a reused handle can capture a second handback after accepting the first", async () => {
+  await withFixture(async (fixture) => {
+    const services = {
+      ...fixture.services,
+      ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
+      async handOffTaskSpace() {},
+    };
+    const original = taskForRound(fixture, "round-a", services);
+    await openTestPage(original, "https://example.test/one");
+    await original.handOff();
+    const task = createTaskSpaceHandle(
+      { id: 7, name: "research", ownership: "agentDelegatedToUser" },
+      services,
+    );
+    await captureTaskSpaceUserBoundary(task);
+    const stale = task.userPage();
+    await task.handOff();
+    await captureTaskSpaceUserBoundary(task);
+    assert.equal(task.ownership, "agent");
+    assert.equal(await task.userPage().url(), "https://example.test/one");
+    await assert.rejects(() => stale.url(), /handed off/);
+  });
+});
+
+test("a delayed takeover cannot capture a later handback", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const services = { ledger, async handOffTaskSpace() {} };
+    const original = taskForRound(fixture, "round-a", services);
+    await openTestPage(original, "https://example.test/one");
+    await original.handOff();
+    const retrying = Promise.withResolvers();
+    const retry = Promise.withResolvers();
+    const delayed = createTaskSpaceHandle(
+      { id: 7, name: "research", ownership: "agentDelegatedToUser" },
+      {
+        ...fixture.services,
+        ...services,
+        async listTabs() {
+          return [];
+        },
+        async sleep() {
+          retrying.resolve();
+          await retry.promise;
+        },
+      },
+    );
+    const observed = assert.rejects(
+      captureTaskSpaceUserBoundary(delayed),
+      /task control changed again/,
+    );
+    await retrying.promise;
+    const active = taskForRound(fixture, "round-b", services);
+    await captureTaskSpaceUserBoundary(active);
+    await active.handOff();
+    retry.resolve();
+    await observed;
+  });
+});
+
+test("observing user control revokes old Pages and captures the handback only once", async () => {
+  await withFixture(async (fixture) => {
+    let ownsControl = false;
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const services = {
+      ledger,
+      supportsBackgroundPageDiscovery: () => false,
+      async probeAgentControl() {
+        return ownsControl;
+      },
+      async sleep() {
+        if (ownsControl) return;
+        fixture.addExternalTab("user-tab", "https://example.test/user-tab", {
+          active: true,
+        });
+        ownsControl = true;
+      },
+    };
+    const task = taskForRound(fixture, "round-a", services);
+    const sibling = taskForRound(fixture, "round-a", services);
+    const page = await task.newPage();
+    const stale = sibling.page(page.label);
+    await task.waitForControl({ timeout: 1_000 });
+    await assert.rejects(() => stale.url(), /under user control/);
+    assert.equal(task.userPage().targetId, "user-tab");
+    assert.equal(task.userPage().openedBy, "unknown");
+
+    fixture.addExternalTab("later-tab", "https://example.test/later");
+    await sibling.waitForControl();
+    assert.equal(sibling.userPage().targetId, "user-tab");
+    const inventory = await task.tabs();
+    assert.equal(
+      inventory.find((item) => item.targetId === "later-tab").openedBy,
+      "unknown",
+    );
+    assert.equal((await ledger.read(7)).userControlPending, false);
+  });
+});
+
+test("looking up a stale agent descriptor cannot renew a finished space", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a", {
+      async completeTaskSpace() {},
+    });
+    const lookupVersion = taskSpaceLookupVersion();
+    const page = await openTestPage(task, "https://example.test/one");
+    await task.finish({ keep: [page.label] });
+    await assert.rejects(
+      taskForRound(fixture, "unverified").tabs(),
+      /already finished/,
+    );
+    const claimed = taskForRound(
+      fixture,
+      "explicit-claim",
+      {},
+      {
+        verifiedAt: taskSpaceLookupVersion(),
+      },
+    );
+    assert.equal((await claimed.pages()).length, 1);
+    assert.throws(
+      () => taskForRound(fixture, "stale", {}, lookupVersion),
+      /changed control during lookup/,
+    );
+    assert.throws(
+      () =>
+        taskForRound(
+          fixture,
+          "stale-native-claim",
+          {},
+          {
+            verifiedAt: lookupVersion,
+          },
+        ),
+      /changed control during lookup/,
+    );
+  });
+});
+
+test("handoff cancels Page actions already queued on a sibling handle", async () => {
+  await withFixture(async (fixture) => {
+    const handingOff = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const task = taskForRound(fixture, "round-a", {
+      async handOffTaskSpace() {
+        handingOff.resolve();
+        await release.promise;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    const siblingPage = taskForRound(fixture, "round-a").page(page.label);
+    const handoff = task.handOff();
+    await handingOff.promise;
+    fixture.calls.length = 0;
+    const move = assert.rejects(
+      () => siblingPage.mouse.move(10, 10),
+      /handed off/,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    release.resolve();
+    await handoff;
+    await move;
+    assert.deepEqual(fixture.calls, []);
+  });
+});
+
+/**
+ * A ledger and task whose Nth ledger read (after arming) waits until released,
+ * counting tab lists and reconciles so a test can see work after a timeout.
+ */
+function delayedReadTask(fixture) {
+  const store = new PageLedgerStore({ rootDir: fixture.rootDir });
+  const probe = {
+    blockRead: 0,
+    release: () => {},
+    reading: Promise.withResolvers(),
+    reconciles: 0,
+    tabLists: 0,
+    ownership: "agent",
+  };
+  const ledger = new Proxy(store, {
+    get(target, name) {
+      const value = Reflect.get(target, name, target);
+      if (name === "read") {
+        return async (...args) => {
+          if (probe.blockRead > 0 && --probe.blockRead === 0) {
+            await new Promise((resolve) => {
+              probe.release = resolve;
+              probe.reading.resolve();
+            });
+          }
+          return value.apply(target, args);
+        };
+      }
+      if (name === "reconcile") {
+        return (...args) => {
+          probe.reconciles += 1;
+          return value.apply(target, args);
+        };
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const task = taskForRound(fixture, "round-a", {
+    ledger,
+    async taskSpaceOwnership() {
+      return probe.ownership;
+    },
+    async listTabs() {
+      probe.tabLists += 1;
+      return fixture.services.listTabs();
+    },
+  });
+  return { task, probe };
+}
+
+async function expireRefreshDuringRead(probe, nthRead) {
+  probe.blockRead = nthRead;
+  probe.reconciles = 0;
+  probe.tabLists = 0;
+  await refreshRoundStatus(20);
+  probe.release();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(probe.tabLists, 0, "no tab list after the deadline");
+  assert.equal(probe.reconciles, 0, "no ledger write after the deadline");
+  assert.equal(
+    await roundStatusLine(),
+    '[7 "research" unknown (round status deadline reached, check listTaskSpaces())]',
+  );
+}
+
+test("a timed-out round status refresh starts no browser call or ledger write", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const { task, probe } = delayedReadTask(fixture);
+    await openTestPage(task, "https://example.test/one");
+    await expireRefreshDuringRead(probe, 1);
+  });
+});
+
+test("the round status does not list tabs after ownership changes during a ledger read", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const { task, probe } = delayedReadTask(fixture);
+    await openTestPage(task, "https://example.test/one");
+    probe.blockRead = 1;
+    probe.tabLists = 0;
+    probe.reconciles = 0;
+    const status = roundStatusLine();
+    await probe.reading.promise;
+    probe.ownership = "agentDelegatedToUser";
+    probe.release();
+    assert.equal(await status, '[7 "research" user_control]');
+    assert.equal(probe.tabLists, 0);
+    assert.equal(probe.reconciles, 0);
+  });
+});
+
+test("a refresh queued behind a busy gate does not select the space after its deadline", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = taskForRound(fixture, "round-a");
+    await openTestPage(task, "https://example.test/one");
+    let releaseGate;
+    const busy = fixture.services.gate.withSpace(
+      7,
+      () =>
+        new Promise((resolve) => {
+          releaseGate = resolve;
+        }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    fixture.calls.length = 0;
+
+    await refreshRoundStatus(20);
+    releaseGate();
+    await busy;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(
+      fixture.calls.some(([name]) => name === "selectSpace"),
+      false,
+      "the expired refresh never selects the space",
+    );
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" unknown (round status deadline reached, check listTaskSpaces())]',
+    );
+  });
+});
+
+test("a timed-out refresh of a fresh ledger lists no tabs", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const { task, probe } = delayedReadTask(fixture);
+    task.userPage();
+    await expireRefreshDuringRead(probe, 1);
+  });
+});
+
+test("the round status checks ownership before reading tabs", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    let ownership = "agent";
+    const task = taskForRound(fixture, "round-a", {
+      async taskSpaceOwnership(spaceId) {
+        assert.equal(spaceId, 7);
+        return ownership;
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+    ownership = "agentDelegatedToUser";
+    assert.equal(await roundStatusLine(), '[7 "research" user_control]');
+
+    await assert.rejects(() => task.tabs(), /under user control/);
+    touchTaskSpaceForRound(task);
+    ownership = null;
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" unknown (status check failed, check listTaskSpaces())]',
+    );
+  });
+});
+
+test("an omitted space in the round-status listing retains its live Page handles", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    let listed = true;
+    const task = taskForRound(fixture, "round-a", {
+      async taskSpaceOwnership() {
+        return listed ? "agent" : null;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/work");
+    listed = false;
+    assert.match(await roundStatusLine(), /unknown \(status check failed/);
+    listed = true;
+    assert.equal(await page.url(), "https://example.test/work");
+  });
+});
+
+test("an explicitly unverified tab listing cannot assign labels or report ready", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    let verified = true;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        return Object.assign(await fixture.services.listTabs(), {
+          verifiedScope: verified,
+        });
+      },
+    });
+    await openTestPage(task, "https://example.test/work");
+    fixture.addExternalTab("unverified", "https://example.test/user");
+    verified = false;
+    const store = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const before = await store.read(7);
+    await assert.rejects(() => task.tabs(), /incomplete tab inventory/);
+    await assert.rejects(() => task.newPage(), /incomplete tab inventory/);
+    assert.match(await roundStatusLine(), /unknown \(status check failed/);
+    assert.deepEqual(await store.read(7), before);
+    assert.equal(fixture.tabs.size, 2);
+    verified = true;
+    assert.ok(
+      (await task.pages()).some((page) => page.targetId === "unverified"),
+    );
+  });
+});
+
+test("the round status does not read tabs when live ownership cannot be verified", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    let checksFail = false;
+    let tabLists = 0;
+    const task = taskForRound(fixture, "round-a", {
+      async taskSpaceOwnership() {
+        if (checksFail) throw new Error("ownership probe unavailable");
+        return "agent";
+      },
+      async listTabs() {
+        tabLists += 1;
+        return fixture.services.listTabs();
+      },
+    });
+    await openTestPage(task, "https://example.test/private-after-handoff");
+    checksFail = true;
+    tabLists = 0;
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" unknown (status check failed, check listTaskSpaces())]',
+    );
+    assert.equal(tabLists, 0);
+  });
+});
+
+test("the round status rechecks ownership after waiting for the space", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const checked = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let ownership = "agent";
+    let tabLists = 0;
+    const task = taskForRound(fixture, "round-a", {
+      async taskSpaceOwnership() {
+        checked.resolve();
+        return ownership;
+      },
+      async listTabs() {
+        tabLists += 1;
+        return fixture.services.listTabs();
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+    const busy = fixture.services.gate.withSpace(7, () => release.promise);
+    const status = roundStatusLine();
+    try {
+      await checked.promise;
+      ownership = "agentDelegatedToUser";
+      tabLists = 0;
+    } finally {
+      release.resolve();
+      await busy;
+    }
+    assert.equal(await status, '[7 "research" user_control]');
+    assert.equal(tabLists, 0);
+  });
+});
+
+test("the round status reports finish results without reading the space again", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls);
+    const p1 = await openTestPage(task, "https://example.test/one");
+    await openTestPage(task, "https://example.test/two");
+    await task.finish({ keep: [p1.label] });
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" finished: p1 "https://example.test/one" | kept p1 for the user; when the user is done with it, claim the space and call finish({ keep: [] })]',
+    );
+
+    const { task: claimed } = finishFixtureTask(fixture, lifecycleCalls);
+    fixture.addExternalTab("target-user", "https://example.test/user");
+    await claimed.pages();
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" ready: p1 "https://example.test/one", p3 "https://example.test/user" (user)]',
+      "kept labels continue after a claim and the user's tab is marked",
+    );
+
+    await claimed.finish({ keep: [] });
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" finished: p3 "https://example.test/user" (user)]',
+    );
+  });
+});
+
+test("the round status suggests reusing a Page once the task has five open", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls);
+    const kept = await openTestPage(task, "https://example.test/kept");
+    await task.finish({ keep: [kept.label] });
+
+    const { task: claimed } = finishFixtureTask(fixture, lifecycleCalls);
+    fixture.addExternalTab("target-user", "https://example.test/user");
+    const opened = [];
+    for (let index = 0; index < 4; index += 1) {
+      opened.push(await claimed.newPage());
+    }
+    assert.doesNotMatch(await roundStatusLine(), /you opened/);
+
+    opened.push(await claimed.newPage());
+    const labels = opened.map((page) => page.label).join(", ");
+    assert.match(
+      await roundStatusLine(),
+      new RegExp(
+        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); to save RAM, consider reusing ones you have already used with goto\\(\\) or closing them with page\\.close\\(\\)\\]$`,
+      ),
+      "the Page kept by finish() and the user's Page are not offered",
+    );
+
+    await opened[0].close();
+    assert.doesNotMatch(await roundStatusLine(), /you opened/);
+  });
+});
+
+test("a Page kept in a space the user created is not reported for closing", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = createTaskSpaceHandle(
+      { id: 7, name: "research", ownership: "agent", createdBy: "user" },
+      {
+        ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
+        ...fixture.services,
+        async completeTaskSpace() {},
+      },
+    );
+    const kept = await openTestPage(task, "https://example.test/one");
+    await task.finish({ keep: [kept.label] });
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" finished: p1 "https://example.test/one"]',
+    );
+  });
+});
+
+test("the round status reports a closed space", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const { task } = finishFixtureTask(fixture, []);
+    await openTestPage(task, "https://example.test/one");
+    await task.finish({ keep: [] });
+    assert.equal(await roundStatusLine(), '[7 "research" closed]');
+  });
+});
+
+test("an unhandled popup is reported in the status line instead of a separate block", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = taskForRound(fixture, "round-a");
+    await initializeTaskSpaceHandle(task);
+    const source = await openTestPage(task, "https://example.test/source");
+    await task.tabs();
+    fixture.addExternalTab("target-popup", "https://example.test/popup", {
+      openerId: source.targetId,
+    });
+    fixture.emitBrowserEvent("Target.targetCreated", {
+      targetInfo: {
+        targetId: "target-popup",
+        type: "page",
+        openerId: source.targetId,
+      },
+    });
+    await task.tabs();
+
+    await finalizeRoundStatus();
+    const output = capturedRoundOutput();
+    assert.doesNotMatch(output, /\[ego-browser:pages\]/);
+    assert.match(
+      output,
+      /\[7 "research" ready: p1 "https:\/\/example\.test\/source", p2 "https:\/\/example\.test\/popup" \(user, new from p1\)\]\n$/,
+    );
+  });
+});
+
+test("a claimed space continues with the kept Page label and closes with keep: []", async () => {
   await withFixture(async (fixture) => {
     resetSink();
     const lifecycleCalls = [];
@@ -1734,9 +3007,16 @@ test("a claimed space closes when the agent closes task.pages() without adopting
 
     const { task: claimed } = finishFixtureTask(fixture, lifecycleCalls);
     const pages = await claimed.pages();
-    assert.equal(pages.length, 0, "labels ended with the task");
-    for (const page of pages) await page.close();
-    assert.equal(fixture.tabs.has(keptTarget), true, "nothing was closed yet");
+    assert.deepEqual(
+      pages.map((page) => [page.label, page.targetId]),
+      [["p1", keptTarget]],
+      "the kept Page keeps its label after the claim",
+    );
+    assert.equal(
+      await claimed.page("p1").url(),
+      "https://example.test/kept",
+      "the label works without adopt",
+    );
 
     const receipt = await claimed.finish({ keep: [] });
 
@@ -1744,11 +3024,11 @@ test("a claimed space closes when the agent closes task.pages() without adopting
       spaceId: 7,
       closedSpace: true,
       keptManagedLabels: [],
-      closedManagedLabels: [],
+      closedManagedLabels: ["p1"],
       preservedUnmanagedCount: 0,
     });
     assert.deepEqual(lifecycleCalls, ["close"]);
-    assert.doesNotMatch(capturedRoundOutput(), /did not close/);
+    assert.doesNotMatch(capturedRoundOutput(), /left \d+ tab/);
   });
 });
 
@@ -1775,16 +3055,22 @@ test("a three-reply conversation closes the space it kept and claimed twice", as
     const keptTarget = await finishKeepingFirstPage(fixture, lifecycleCalls);
 
     const { task: followUp } = finishFixtureTask(fixture, lifecycleCalls);
-    const page = await followUp.adopt((await followUp.tabs())[0].page);
-    assert.equal(page.targetId, keptTarget);
+    const page = followUp.page("p1");
     await page.goto("https://example.test/follow-up");
+    assert.equal(page.targetId, keptTarget);
+    const second = await openTestPage(followUp, "https://example.test/second");
+    assert.equal(second.label, "p2", "label numbering continues after a claim");
     const kept = await followUp.finish({ keep: [page.label] });
     assert.equal(kept.closedSpace, false);
+    assert.deepEqual(kept.closedManagedLabels, ["p2"]);
     assert.deepEqual(lifecycleCalls, ["finish"]);
 
     lifecycleCalls.length = 0;
     const { task: summary } = finishFixtureTask(fixture, lifecycleCalls);
-    assert.equal((await summary.pages()).length, 0);
+    assert.deepEqual(
+      (await summary.pages()).map((item) => item.label),
+      ["p1"],
+    );
     const receipt = await summary.finish({ keep: [] });
 
     assert.equal(receipt.closedSpace, true);
@@ -1822,9 +3108,9 @@ test("a claim forgets a kept tab the user closed in the meantime", async () => {
 
     const { task: claimed } = finishFixtureTask(fixture, lifecycleCalls);
     assert.equal((await claimed.tabs()).length, 1);
-    assert.deepEqual((await ledger.read(7)).retainedTargets, [
-      stillOpen.targetId,
-    ]);
+    assert.deepEqual((await ledger.read(7)).pages, {
+      [stillOpen.label]: { targetId: stillOpen.targetId, openedBy: "agent" },
+    });
 
     const receipt = await claimed.finish({ keep: [] });
     assert.equal(receipt.closedSpace, true);
@@ -1864,11 +3150,13 @@ test("a kept tab of unknown origin stays protected after a claim", async () => {
     assert.deepEqual(lifecycleCalls, ["finish"]);
     assert.equal(fixture.tabs.has(agentPage.targetId), false);
     assert.equal(fixture.tabs.has("target-user"), true);
-    assert.match(capturedRoundOutput(), /did not close task space 7/);
+    // The status line replaces finish()'s own notice: the space stays open
+    // for the user with their Page marked.
+    assert.match(capturedRoundOutput(), / finished: p2 "[^"]*" \(user\)\]\n$/);
   });
 });
 
-test("finish reports an unclosed space only when it was asked to keep nothing", async () => {
+test("finish keep all reports every kept Page in the status line", async () => {
   await withFixture(async (fixture) => {
     resetSink();
     const lifecycleCalls = [];
@@ -1879,8 +3167,12 @@ test("finish reports an unclosed space only when it was asked to keep nothing", 
     const receipt = await claimed.finish({ keep: "all" });
 
     assert.equal(receipt.closedSpace, false);
-    assert.equal(receipt.preservedUnmanagedCount, 1);
-    assert.doesNotMatch(capturedRoundOutput(), /did not close/);
+    assert.deepEqual(receipt.keptManagedLabels, ["p1", "p2"]);
+    assert.equal(receipt.preservedUnmanagedCount, 0);
+    assert.match(
+      capturedRoundOutput(),
+      / finished: p1 "[^"]*", p2 "[^"]*" \(user\) \| kept p1 for the user; when the user is done with it, .*\]\n$/,
+    );
   });
 });
 
@@ -1899,22 +3191,30 @@ test("TaskSpace finish protects a tab opened while the user owned the space", as
       [keptTarget]: "agent",
       "target-user": "unknown",
     });
+    const userPage = (await claimed.pages()).find(
+      (page) => page.targetId === "target-user",
+    );
+    assert.equal(
+      userPage.label,
+      "p2",
+      "the user's tab is a Page after the claim",
+    );
+    assert.equal(await userPage.url(), "https://example.test/user");
     const receipt = await claimed.finish({ keep: [] });
 
     assert.equal(receipt.closedSpace, false);
-    assert.equal(receipt.preservedUnmanagedCount, 1);
+    assert.deepEqual(receipt.keptManagedLabels, ["p2"]);
+    assert.deepEqual(receipt.closedManagedLabels, ["p1"]);
+    assert.equal(receipt.preservedUnmanagedCount, 0);
     assert.deepEqual(lifecycleCalls, ["finish"]);
     assert.equal(fixture.tabs.has(keptTarget), false, "the kept tab is closed");
     assert.equal(fixture.tabs.has("target-user"), true, "the user tab remains");
-    assert.match(
-      capturedRoundOutput(),
-      /did not close task space 7: 1 tab\(s\) of user or unknown origin/,
-    );
+    assert.match(capturedRoundOutput(), / finished: p2 "[^"]*" \(user\)\]\n$/);
     resetSink();
   });
 });
 
-test("TaskSpace finish leaves earlier kept tabs open unless it keeps nothing", async () => {
+test("TaskSpace finish closes an earlier kept agent Page that keep does not name", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];
     const keptTarget = await finishKeepingFirstPage(fixture, lifecycleCalls);
@@ -1923,20 +3223,13 @@ test("TaskSpace finish leaves earlier kept tabs open unless it keeps nothing", a
     const secondPage = await openTestPage(second, "https://example.test/two");
     const receipt = await second.finish({ keep: [secondPage.label] });
     assert.equal(receipt.closedSpace, false);
-    assert.equal(
-      fixture.tabs.has(keptTarget),
-      true,
-      "named keep does not close it",
-    );
+    assert.deepEqual(receipt.closedManagedLabels, ["p1"]);
+    assert.equal(fixture.tabs.has(keptTarget), false, "keep names what stays");
 
     const { task: third } = finishFixtureTask(fixture, lifecycleCalls);
     const keepAll = await third.finish({ keep: "all" });
     assert.equal(keepAll.closedSpace, false);
-    assert.equal(
-      fixture.tabs.has(keptTarget),
-      true,
-      "keep all does not close it",
-    );
+    assert.deepEqual(keepAll.keptManagedLabels, [secondPage.label]);
 
     lifecycleCalls.length = 0;
     const { task: last } = finishFixtureTask(fixture, lifecycleCalls);
@@ -1994,6 +3287,35 @@ test("TaskSpace finish closes the SDK anchor tab when a Page is kept", async () 
   });
 });
 
+test("TaskSpace finish cannot close an anchor after its inventory loses verification", async () => {
+  await withFixture(async (fixture) => {
+    let remainingVerifiedReads = Infinity;
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        tabs.verifiedScope = remainingVerifiedReads-- > 0;
+        return tabs;
+      },
+    });
+    const p1 = await openTestPage(task, "https://example.test/one");
+    await p1.close();
+    const anchor = (await task.tabs())[0].targetId;
+    const p2 = await openTestPage(task, "https://example.test/two");
+    remainingVerifiedReads = 1;
+    await assert.rejects(
+      () => task.finish({ keep: [p2.label] }),
+      /incomplete tab inventory/,
+    );
+    assert.ok(
+      fixture.tabs.has(anchor),
+      "leave unchecked anchors open on retry",
+    );
+    assert.ok(fixture.tabs.has(p2.targetId));
+    assert.deepEqual(calls, []);
+  });
+});
+
 test("TaskSpace finish closes the SDK anchor tab but keeps user tabs", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];
@@ -2005,14 +3327,18 @@ test("TaskSpace finish closes the SDK anchor tab but keeps user tabs", async () 
     await ledger.keepUnmanaged(7, "target-user", "unknown");
     const p2 = await openTestPage(task, "https://example.test/two");
 
+    const userLabel = (await task.tabs()).find(
+      (tab) => tab.targetId === "target-user",
+    ).label;
+
     const receipt = await task.finish({ keep: [] });
 
     assert.deepEqual(receipt, {
       spaceId: 7,
       closedSpace: false,
-      keptManagedLabels: [],
-      closedManagedLabels: ["p2"],
-      preservedUnmanagedCount: 1,
+      keptManagedLabels: [userLabel],
+      closedManagedLabels: [p2.label],
+      preservedUnmanagedCount: 0,
     });
     assert.equal(
       fixture.tabs.has(p2.targetId),
@@ -2029,7 +3355,7 @@ test("TaskSpace finish closes the SDK anchor tab but keeps user tabs", async () 
   });
 });
 
-test("TaskSpace finish keeps an SDK anchor that is the last tab of a kept space", async () => {
+test("TaskSpace finish closes a space whose only tab is the SDK anchor, even with keep all", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];
     const { task } = finishFixtureTask(fixture, lifecycleCalls);
@@ -2041,21 +3367,17 @@ test("TaskSpace finish keeps an SDK anchor that is the last tab of a kept space"
 
     assert.deepEqual(receipt, {
       spaceId: 7,
-      closedSpace: false,
+      closedSpace: true,
       keptManagedLabels: [],
       closedManagedLabels: [],
       preservedUnmanagedCount: 0,
     });
-    assert.deepEqual(lifecycleCalls, ["finish"]);
-    assert.equal(
-      fixture.tabs.has(anchorTargetId),
-      true,
-      "closing the last tab would destroy the space the caller kept",
-    );
+    assert.deepEqual(lifecycleCalls, ["close"]);
+    assert.ok(anchorTargetId, "there was nothing to keep but the anchor");
   });
 });
 
-test("TaskSpace finish keeps protected unmanaged tabs even with an empty keep list", async () => {
+test("TaskSpace finish keeps unknown-origin Pages even with an empty keep list", async () => {
   await withFixture(async (fixture) => {
     const lifecycleCalls = [];
     const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
@@ -2077,9 +3399,9 @@ test("TaskSpace finish keeps protected unmanaged tabs even with an empty keep li
     assert.deepEqual(receipt, {
       spaceId: 7,
       closedSpace: false,
-      keptManagedLabels: [],
+      keptManagedLabels: ["p2"],
       closedManagedLabels: ["p1"],
-      preservedUnmanagedCount: 1,
+      preservedUnmanagedCount: 0,
     });
 
     assert.deepEqual(lifecycleCalls, ["finish"]);
@@ -2127,7 +3449,10 @@ test("Page reports existing labels when an Agent uses one it never created", asy
       () => guessed.url(),
       (error) => {
         assert.match(error.message, /^page label not found: p2\. /);
-        assert.match(error.message, /Managed Pages in task space 7: p1\./);
+        assert.match(
+          error.message,
+          /Managed Pages in task space "research": p1\./,
+        );
         assert.match(error.message, /await task\.newPage\(\)/);
         return true;
       },
@@ -2145,12 +3470,199 @@ test("Page reports a finished task when used after finish in the same round", as
 
     await assert.rejects(
       () => page.url(),
-      /^Error: page label not found: p1\. Task space 7 already finished/,
+      /^Error: page p1: task space "research" already finished; do not use Pages after task\.finish\(\)/,
     );
   });
 });
 
-test("Page reports user ownership when a later round reuses a finished task's label", async () => {
+test("a finished task handle cannot operate on its former space", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a", {
+      async completeTaskSpace() {},
+    });
+    const sibling = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/one");
+    await task.finish({ keep: [page.label] });
+    const reopened = taskForRound(
+      fixture,
+      "round-b",
+      {},
+      {
+        verifiedAt: taskSpaceLookupVersion(),
+      },
+    );
+    assert.equal((await reopened.pages()).length, 1);
+    fixture.calls.length = 0;
+    for (const use of [
+      () => task.newPage(),
+      () => task.tabs(),
+      () => task.adopt(page),
+      () => task.release(page.label),
+      () => task.cdp("Target.getTargets"),
+      () => sibling.cdp("Target.getTargets"),
+      () => sibling.page(page.label).url(),
+    ]) {
+      await assert.rejects(use, /already finished/);
+    }
+    assert.deepEqual(fixture.calls, []);
+  });
+});
+
+test("Page operations queued behind finish cannot act on kept tabs", async () => {
+  await withFixture(async (fixture) => {
+    const finishing = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const task = taskForRound(fixture, "round-a", {
+      async completeTaskSpace() {
+        finishing.resolve();
+        await release.promise;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    const finish = task.finish({ keep: [page.label] });
+    await finishing.promise;
+    fixture.calls.length = 0;
+    const queued = [
+      page.goto("https://example.test/other"),
+      page.click("#button"),
+      page.close(),
+    ].map((operation) => assert.rejects(operation, /already finished/));
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      release.resolve();
+      await Promise.all([finish, ...queued]);
+    }
+    assert(
+      !fixture.calls.some(
+        ([kind, method]) =>
+          kind === "selectSpace" ||
+          kind === "ensureSession" ||
+          (kind === "cdp" &&
+            /^(?:Input\.|Target\.closeTarget$|Page\.navigate$)/.test(method)),
+      ),
+    );
+    assert(fixture.tabs.has(page.targetId));
+  });
+});
+
+test("claim repairs a retained ledger after terminal persistence fails", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const retain = ledger.retainForUser.bind(ledger);
+    let attempts = 0;
+    ledger.retainForUser = async (id) => {
+      if (++attempts === 1) throw new Error("ledger temporarily unavailable");
+      await retain(id);
+    };
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async completeTaskSpace() {},
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    await assert.rejects(
+      task.finish({ keep: [page.label] }),
+      /Task finished, but its Page ledger/,
+    );
+    await assert.rejects(task.newPage(), /already finished/);
+
+    const reclaimed = taskForRound(
+      fixture,
+      "round-b",
+      { ledger },
+      { verifiedAt: taskSpaceLookupVersion() },
+    );
+    await captureTaskSpaceUserBoundary(reclaimed);
+    assert.equal(attempts, 2);
+    assert.equal(
+      (await ledger.getPage(7, page.label)).createdInTask,
+      undefined,
+    );
+  });
+});
+
+test("handback retry reuses a promoted blank anchor and counts it once", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      pageBudget: 1,
+      async handOffTaskSpace() {},
+    });
+    const page = await openTestPage(task, "https://example.test/work");
+    await page.close();
+    const [{ targetId: anchor }] = await task.tabs();
+    await task.handOff();
+
+    let promotions = 0;
+    let failRead = false;
+    const add = ledger.addPage.bind(ledger);
+    const read = ledger.read.bind(ledger);
+    ledger.addPage = async (...args) => {
+      const result = await add(...args);
+      promotions++;
+      failRead = true;
+      return result;
+    };
+    ledger.read = async (...args) => {
+      if (failRead) {
+        failRead = false;
+        throw new Error("read interrupted after promotion");
+      }
+      return read(...args);
+    };
+    await assert.rejects(
+      () => captureTaskSpaceUserBoundary(task),
+      /read interrupted after promotion/,
+    );
+    await captureTaskSpaceUserBoundary(task);
+    assert.equal(task.userPage().targetId, anchor);
+    const pages = Object.values((await ledger.read(7)).pages);
+    assert.equal(promotions, 1);
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].createdInTask, true);
+    await assert.rejects(() => task.newPage(), /page budget/i);
+  });
+});
+
+test("finish cancels background popup discovery before the user takes over", async () => {
+  await withFixture(async (fixture) => {
+    const completing = Promise.withResolvers();
+    const done = Promise.withResolvers();
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      async completeTaskSpace() {
+        completing.resolve();
+        await done.promise;
+      },
+    });
+    const sibling = taskForRound(fixture, "round-a", { ledger });
+    await initializeTaskSpaceHandle(sibling);
+    const opener = await openTestPage(task, "https://example.test/one");
+    const finish = task.finish({ keep: [opener.label] });
+    await completing.promise;
+    try {
+      fixture.addExternalTab("user-popup", "https://example.test/new", {
+        openerId: opener.targetId,
+      });
+      fixture.emitBrowserEvent("Target.targetCreated", {
+        targetInfo: {
+          targetId: "user-popup",
+          type: "page",
+          openerId: opener.targetId,
+        },
+      });
+    } finally {
+      done.resolve();
+      await finish;
+    }
+    await fixture.services.gate.withSpace(7, () => undefined);
+    assert.deepEqual(Object.keys((await ledger.read(7)).pages), [opener.label]);
+  });
+});
+
+test("a user-owned task rejects both known and unknown Page labels without a claim", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a", {
       async completeTaskSpace() {},
@@ -2163,16 +3675,25 @@ test("Page reports user ownership when a later round reuses a finished task's la
       {
         ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
         ...fixture.services,
+        gate: new NativeOperationGate({
+          selectSpace: () =>
+            assert.fail(
+              "looking up an unknown label must not select the user's space",
+            ),
+          ensureSession: fixture.services.ensureSession,
+        }),
       },
     );
-    await assert.rejects(
-      () => nextRound.page("p1").url(),
-      /^Error: page label not found: p1\. Task space 7 is owned by the user/,
-    );
+    for (const label of ["p1", "p9"]) {
+      await assert.rejects(
+        () => nextRound.page(label).url(),
+        /task space "research" is owned by the user; claim it with claimTaskSpace\(7\)/,
+      );
+    }
   });
 });
 
-test("handoff preserves user-created tabs as unknown and captures the active user page", async () => {
+test("takeover turns user-created tabs into unknown-origin Pages and captures the active user page", async () => {
   await withFixture(async (fixture) => {
     const firstRound = taskForRound(fixture, "round-a", {
       async handOffTaskSpace() {},
@@ -2193,18 +3714,136 @@ test("handoff preserves user-created tabs as unknown and captures the active use
     assert(userPage, "takeover captures the tab the user was viewing");
     assert.equal(userPage.targetId, "target-user");
     assert.equal(userPage.openedBy, "unknown");
+    assert.equal(userPage.label, "p2", "the user page is a Page right away");
+    assert.equal(await userPage.url(), "https://example.test/user-created");
 
     const inventory = await afterTakeover.tabs();
     const userItem = inventory.find((item) => item.targetId === "target-user");
-    assert.equal(userItem.label, undefined);
+    assert.equal(userItem.label, "p2");
     assert.equal(userItem.openedBy, "unknown");
 
     fixture.addExternalTab("target-popup", "https://example.test/agent-popup");
     const reconciled = await afterTakeover.tabs();
     assert.equal(
       reconciled.find((item) => item.targetId === "target-popup").openedBy,
-      "agent",
+      "unknown",
     );
+  });
+});
+
+for (const url of ["https://example.test/user-site", undefined]) {
+  test(`finish protects a handoff anchor with ${url ? "a navigated" : "an unavailable"} URL`, async () => {
+    await withFixture(async (fixture) => {
+      const lifecycleCalls = [];
+      const services = {
+        async handOffTaskSpace() {},
+        async completeTaskSpace() {
+          lifecycleCalls.push("finish");
+        },
+        async closeTaskSpace() {
+          lifecycleCalls.push("close");
+        },
+      };
+      const firstRound = taskForRound(fixture, "round-a", services);
+      const page = await openTestPage(firstRound, "https://example.test/agent");
+      await page.close();
+      const [anchor] = await firstRound.tabs();
+      assert.equal(anchor.label, undefined, "the anchor starts as an SDK tab");
+      await firstRound.handOff();
+      fixture.tabs.get(anchor.targetId).url = url;
+
+      const afterTakeover = taskForRound(fixture, "round-b", services);
+      await captureTaskSpaceUserBoundary(afterTakeover);
+      const pages = await afterTakeover.pages();
+      assert.equal(pages.length, 1);
+      assert.equal(pages[0].targetId, anchor.targetId);
+      assert.equal(pages[0].openedBy, "unknown");
+
+      const receipt = await afterTakeover.finish({ keep: [] });
+      assert.equal(receipt.closedSpace, false);
+      assert.deepEqual(receipt.keptManagedLabels, [pages[0].label]);
+      assert.deepEqual(lifecycleCalls, ["finish"]);
+      assert.equal(fixture.tabs.has(anchor.targetId), true);
+    });
+  });
+}
+
+test("takeover on the blank SDK anchor returns it as an operable userPage", async () => {
+  await withFixture(async (fixture) => {
+    const firstRound = taskForRound(fixture, "round-a", {
+      async handOffTaskSpace() {},
+    });
+    const page = await openTestPage(firstRound, "https://example.test/agent");
+    await page.close();
+    const [anchor] = await firstRound.tabs();
+    fixture.tabs.get(anchor.targetId).active = true;
+    await firstRound.handOff();
+
+    const afterTakeover = taskForRound(fixture, "round-b");
+    await captureTaskSpaceUserBoundary(afterTakeover);
+    const userPage = afterTakeover.userPage();
+    assert.equal(userPage.targetId, anchor.targetId);
+    assert.equal(typeof userPage.label, "string");
+    assert.equal(userPage.openedBy, "agent");
+    await userPage.goto("https://example.test/after-takeover");
+    assert.equal(await userPage.url(), "https://example.test/after-takeover");
+  });
+});
+
+test("finish keeps its last blank anchor when the other tab closes during cleanup", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let readsBeforeUserCloses;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        if (readsBeforeUserCloses === 0) fixture.tabs.delete("user");
+        if (readsBeforeUserCloses !== undefined) readsBeforeUserCloses--;
+        return fixture.services.listTabs();
+      },
+    });
+    const agent = await openTestPage(task, "https://example.test/agent");
+    await agent.close();
+    const [anchor] = await task.tabs();
+    fixture.addExternalTab("user", "https://example.test/user");
+    readsBeforeUserCloses = 2;
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    assert.deepEqual(calls, ["finish"]);
+    assert.equal(fixture.tabs.has(anchor.targetId), true);
+  });
+});
+
+test("finish keeps a navigated anchor omitted during the handback inventory", async () => {
+  await withFixture(async (fixture) => {
+    let hidden;
+    const lifecycleCalls = [];
+    const services = {
+      async handOffTaskSpace() {},
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        return hidden ? tabs.filter((tab) => tab.targetId !== hidden) : tabs;
+      },
+    };
+    const first = taskForRound(fixture, "round-a", services);
+    const temporary = await openTestPage(
+      first,
+      "https://example.test/temporary",
+    );
+    await temporary.close();
+    const [anchor] = await first.tabs();
+    const own = await openTestPage(first, "https://example.test/agent");
+    await first.handOff();
+    fixture.tabs.get(anchor.targetId).url = "https://example.test/unsaved";
+    hidden = anchor.targetId;
+    const { task } = finishFixtureTask(fixture, lifecycleCalls, services);
+    await captureTaskSpaceUserBoundary(task);
+    hidden = undefined;
+
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.deepEqual(receipt.closedManagedLabels, [own.label]);
+    assert.equal(receipt.keptManagedLabels.length, 1);
+    assert.deepEqual(lifecycleCalls, ["finish"]);
+    assert.ok(fixture.tabs.has(anchor.targetId));
   });
 });
 
@@ -2241,7 +3880,7 @@ test("TaskSpace keeps Page state when native finish fails", async () => {
     );
 
     assert.deepEqual((await ledger.read(7)).pages, {
-      p1: { targetId: "target-1", openedBy: "agent" },
+      p1: { targetId: "target-1", openedBy: "agent", createdInTask: true },
     });
   });
 });
@@ -2273,7 +3912,7 @@ test("a page label restores in a new round and goto reuses its target", async ()
     assert.deepEqual(receipt, {});
     assert.match(
       await restored.snapshot(),
-      /\[p1 .*space "research"\(7\).*\]\nsnapshot:https:\/\/example\.test\/second/,
+      /^\[p1 "https:\/\/example\.test\/second"\]\nsnapshot:https:\/\/example\.test\/second/,
     );
   });
 });
@@ -2522,7 +4161,8 @@ test("Page.goto stops a navigation that has not committed by its timeout", async
           /^page\.goto timed out after 100ms waiting for load; the navigation to "https:\/\/example\.test\/held" had not committed and was stopped, so the Page still shows its previous document\./,
         );
         assert.match(error.message, /Retry page\.goto\(url, \{ timeout \}\)/);
-        assert.match(error.message, /task\.newPage\(\)/);
+        // The Page works again, so the message must not send the Agent to a new one.
+        assert.doesNotMatch(error.message, /task\.newPage\(\)/);
         return true;
       },
     );
@@ -2648,6 +4288,8 @@ test("Page.goto reports a navigation that commits while it is being stopped", as
         assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
         assert.equal(error.committed, true);
         assert.equal(error.stopped, true);
+        assert.equal(error.url, "https://example.test/held");
+        assert.equal(error.timings.loadMs, undefined);
         assert.match(
           error.message,
           /navigation committed at "https:\/\/example\.test\/held".*but its loading was stopped at the deadline\. Call page\.reload\(\{ timeout \}\)/,
@@ -2656,6 +4298,7 @@ test("Page.goto reports a navigation that commits while it is being stopped", as
         return true;
       },
     );
+    assert.equal(await page.url(), "https://example.test/held");
   });
 });
 
@@ -2930,7 +4573,7 @@ test("snapshot activates the addressed page, not whichever tab was current", asy
     assert.equal(fixture.activeTarget(), "target-2");
     assert.match(
       await first.snapshot(),
-      /\[p1 .*space "research"\(7\).*\]\nsnapshot:https:\/\/example\.test\/first/,
+      /^\[p1 "https:\/\/example\.test\/first"\]\nsnapshot:https:\/\/example\.test\/first/,
     );
     assert.equal(fixture.activeTarget(), "target-1");
   });
@@ -2978,8 +4621,8 @@ test("snapshot defaults to the viewport, reports its source, and validates optio
       /page\.snapshot root is only supported when scope is subtree/,
     );
     await assert.rejects(
-      () => page.snapshot({ scope: "subtree", root: "css:#target" }),
-      /page\.snapshot root must be a snapshot ref such as @21/,
+      () => page.snapshot({ scope: "subtree", root: "   " }),
+      /page\.snapshot root must be a non-empty snapshot ref or locator/,
     );
     await assert.rejects(
       () => page.snapshot({ scope: "subtree", root: "@999" }),
@@ -3380,6 +5023,297 @@ test("a subtree snapshot inherits the root ref frame provenance", async () => {
   });
 });
 
+test("a subtree snapshot rooted in an iframe passes the root frameId to native snapshot", async () => {
+  await withFixture(async (fixture) => {
+    const nativeOptions = [];
+    const task = taskForRound(fixture, "round-a", {
+      async ensureFrameSessions() {
+        return new Map([["frame-child", "session:target-1"]]);
+      },
+      async snapshot(options) {
+        nativeOptions.push({ ...options });
+        if (options.scope === "full_page") {
+          return {
+            content: [
+              "root",
+              '  text "browsing context" [ref=8]',
+              '  iframe "Example" [ref=11]',
+              "    root",
+              '      button "Frame root" [ref=21]',
+            ].join("\n"),
+            refs: [
+              // backendNodeId is only unique per renderer, so the main
+              // document and the cross-origin frame can share one.
+              { refId: 8, backendNodeId: 8, role: "text" },
+              { refId: 11, backendNodeId: 11, role: "iframe" },
+              {
+                refId: 21,
+                backendNodeId: 8,
+                frameId: "frame-child",
+                role: "button",
+                name: "Frame root",
+              },
+            ],
+          };
+        }
+        return { content: "subtree", refs: [] };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/frame");
+    await page.snapshot({ scope: "full_page" });
+
+    await page.snapshot({ scope: "subtree", root: "@21" });
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 8,
+      frameId: "frame-child",
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+
+    await page.snapshot({ scope: "subtree", root: "@8" });
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 8,
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+  });
+});
+
+test("a subtree snapshot accepts unique locator and CSS roots without a prior snapshot", async () => {
+  await withFixture(async (fixture) => {
+    const nativeOptions = [];
+    const baseCdp = fixture.services.cdp;
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId) {
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              {
+                role: { value: "dialog" },
+                name: { value: "Filters" },
+                backendDOMNodeId: 61,
+              },
+              {
+                role: { value: "button" },
+                name: { value: "One" },
+                backendDOMNodeId: 71,
+              },
+              {
+                role: { value: "button" },
+                name: { value: "Two" },
+                backendDOMNodeId: 72,
+              },
+            ],
+          };
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes(".results")) {
+            return params.returnByValue
+              ? { result: { value: 1 } }
+              : { result: { objectId: "obj:results" } };
+          }
+          if (expr.includes("[role=")) {
+            return params.returnByValue
+              ? { result: { value: 1 } }
+              : { result: { objectId: "obj:raw-dialog" } };
+          }
+          if (expr.includes(".missing")) {
+            return { result: { value: 0 } };
+          }
+        }
+        if (method === "DOM.describeNode") {
+          const map = { "obj:results": 62, "obj:raw-dialog": 63 };
+          return { node: { backendNodeId: map[params.objectId] } };
+        }
+        if (method === "Runtime.releaseObject") return {};
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot(options) {
+        nativeOptions.push({ ...options });
+        return {
+          content: `subtree:${options.root}\n  button "Apply" [ref=1]`,
+          refs: [
+            { refId: 1, backendNodeId: 91, role: "button", name: "Apply" },
+          ],
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/locator-root");
+
+    const roleSnap = await page.snapshot({
+      scope: "subtree",
+      root: "loc=role:dialog",
+    });
+    assert.match(roleSnap, /subtree:61/);
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 61,
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+
+    const cssSnap = await page.snapshot({
+      scope: "subtree",
+      root: "loc=css:.results",
+    });
+    assert.match(cssSnap, /subtree:62/);
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 62,
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+
+    const rawSnap = await page.snapshot({
+      scope: "subtree",
+      root: '[role="dialog"]',
+    });
+    assert.match(rawSnap, /subtree:63/);
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 63,
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+
+    const callsBeforeErrors = nativeOptions.length;
+    await assert.rejects(
+      () => page.snapshot({ scope: "subtree", root: "loc=role:button" }),
+      (error) => {
+        assert.equal(error.kind, "permanent");
+        assert.match(error.message, /matched 2 elements/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => page.snapshot({ scope: "subtree", root: "loc=css:.missing" }),
+      (error) => {
+        assert.equal(error.kind, "transient");
+        assert.match(error.message, /matched 0 elements/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => page.snapshot({ scope: "subtree", root: "role=dialog" }),
+      (error) => {
+        assert.equal(error.kind, "permanent");
+        assert.match(error.message, /Invalid locator:/);
+        return true;
+      },
+    );
+    assert.equal(
+      nativeOptions.length,
+      callsBeforeErrors,
+      "rejected locator roots must not invoke native snapshot",
+    );
+  });
+});
+
+test("a subtree snapshot with a locator root inside an iframe passes frameId and frame provenance", async () => {
+  await withFixture(async (fixture) => {
+    const nativeOptions = [];
+    const baseCdp = fixture.services.cdp;
+    const task = taskForRound(fixture, "round-a", {
+      async ensureFrameSessions() {
+        return new Map([["frame-child", "session:target-1"]]);
+      },
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree") {
+          return {
+            frameTree: {
+              frame: { id: "main", loaderId: "loader-main" },
+              childFrames: [
+                { frame: { id: "frame-child", loaderId: "loader-child" } },
+              ],
+            },
+          };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes:
+              params.frameId === "frame-child"
+                ? [
+                    {
+                      role: { value: "dialog" },
+                      name: { value: "Embedded" },
+                      backendDOMNodeId: 8,
+                    },
+                  ]
+                : [],
+          };
+        }
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot(options) {
+        nativeOptions.push({ ...options });
+        return {
+          content: 'dialog "Embedded"\n  button "Confirm" [ref=1]',
+          refs: [
+            { refId: 1, backendNodeId: 33, role: "button", name: "Confirm" },
+          ],
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/frame-locator");
+
+    await page.snapshot({ scope: "subtree", root: "loc=role:dialog" });
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 8,
+      frameId: "frame-child",
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+
+    const stored = fixture.services.pageRefs.forTarget(page.targetId).get("1");
+    assert.equal(stored.frameId, "frame-child");
+    assert.equal(stored.frameProvenance, "frame");
+  });
+});
+
+test("a subtree snapshot with a locator root re-resolves when the document commits mid-capture", async () => {
+  await withFixture(async (fixture) => {
+    let loaderId = "before";
+    const requestedRoots = [];
+    const baseCdp = fixture.services.cdp;
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree") {
+          return { frameTree: { frame: { id: "main", loaderId } } };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              {
+                role: { value: "dialog" },
+                name: { value: loaderId },
+                backendDOMNodeId: loaderId === "before" ? 10 : 20,
+              },
+            ],
+          };
+        }
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot(options) {
+        requestedRoots.push(options.root);
+        if (requestedRoots.length === 1) loaderId = "after";
+        return { content: `subtree:${options.root}`, refs: [] };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/commit-retry");
+
+    const text = await page.snapshot({
+      scope: "subtree",
+      root: "loc=role:dialog",
+    });
+    assert.match(text, /subtree:20/);
+    assert.deepEqual(requestedRoots, [10, 20]);
+  });
+});
+
 for (const expression of ["document.title", () => document.title]) {
   test(`Page evaluate preserves snapshot refs for a read-only ${typeof expression}`, async () => {
     await withFixture(async (fixture) => {
@@ -3444,7 +5378,7 @@ test("subtree snapshot resolves its root in the addressed Page", async () => {
 
     assert.match(
       await first.snapshot({ scope: "subtree", root: "ref=21" }),
-      /\[p1 .*space "research"\(7\).*\]\nsnapshot:https:\/\/example\.test\/first/,
+      /^\[p1 "https:\/\/example\.test\/first"\]\nsnapshot:https:\/\/example\.test\/first/,
     );
     assert.equal(fixture.activeTarget(), "target-1");
     assert.deepEqual(fixture.snapshotOptions.at(-1), {
@@ -3762,6 +5696,7 @@ test("Page evaluate gives synchronous code an execution deadline", async () => {
         assert.equal(error.mayHaveLateEffects, true);
         assert.equal(error.pageResponsive, true);
         assert.match(error.message, /execution was stopped/i);
+        assert.match(error.message, /Reload or close the Page when/);
         return true;
       },
     );
@@ -3860,6 +5795,7 @@ test("Page evaluate terminates execution only after its health probe also times 
         assert.equal(error.mayHaveLateEffects, true);
         assert.equal(error.pageResponsive, true);
         assert.match(error.message, /renderer stopped responding/i);
+        assert.match(error.message, /Reload or close the Page when/);
         return true;
       },
     );
@@ -4058,9 +5994,9 @@ test("Page click fails closed when native mouse dispatch times out", async () =>
     );
     const inventory = await task.tabs();
     assert.equal(
-      inventory.find((item) => item.targetId === "target-user").label,
-      undefined,
-      "a tab that existed before the action must remain untracked",
+      inventory.find((item) => item.targetId === "target-user").openedBy,
+      "unknown",
+      "a tab that existed before the action keeps its unknown origin",
     );
     assert.equal(
       inventory.some((item) => item.targetId === "target-3"),
@@ -4396,6 +6332,81 @@ test("Page fill retries an appended value and accepts the transformed retry", as
   });
 });
 
+test("Page fill retries a contenteditable that prepended instead of replacing", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/editor");
+    // A code editor that ignores the DOM Range selection until a real
+    // pointer activation inserts at offset 0 on the first attempt.
+    fixture.configureFill({
+      kind: "contenteditable",
+      initialText: "const old = 1;",
+      transform: (text, current, attempt) =>
+        attempt === 1 ? text + current : text,
+    });
+    fixture.calls.length = 0;
+
+    assert.deepEqual(
+      await page.fill("[contenteditable]", "const next = 2;"),
+      {},
+    );
+    assert.equal(fixture.fillText(), "const next = 2;");
+    const cdpMethods = fixture.calls
+      .filter(([kind]) => kind === "cdp")
+      .map(([, method]) => method);
+    assert.equal(
+      cdpMethods.filter((method) => method === "Input.insertText").length,
+      2,
+    );
+    assert.ok(
+      cdpMethods.includes("Input.dispatchMouseEvent"),
+      "a prepended fill must retry after a real pointer activation",
+    );
+  });
+});
+
+test("Page fill retries a contenteditable that inserted at a middle caret", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/editor");
+    fixture.configureFill({
+      kind: "contenteditable",
+      initialText: "old text",
+      transform: (text, current, attempt) =>
+        attempt === 1 ? current.slice(0, 3) + text + current.slice(3) : text,
+    });
+
+    await page.fill("[contenteditable]", "new");
+    assert.equal(fixture.fillText(), "new");
+    assert.equal(
+      fixture.calls.filter(
+        ([kind, method]) => kind === "cdp" && method === "Input.insertText",
+      ).length,
+      2,
+    );
+  });
+});
+
+test("Page fill rejects a contenteditable that keeps inserting into the old text", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/editor");
+    fixture.configureFill({
+      kind: "contenteditable",
+      initialText: "old text",
+      transform: (text, current, attempt) =>
+        attempt === 1
+          ? text + current
+          : current.slice(0, 3) + text + current.slice(3),
+    });
+
+    await assert.rejects(
+      () => page.fill("[contenteditable]", "new"),
+      /did not accept the text.*click the editor and use page\.keyboard/i,
+    );
+  });
+});
+
 test("Page fill accepts a controlled component transformation", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
@@ -4633,7 +6644,7 @@ test("Page pointer methods dispatch through the addressed target session", async
   });
 });
 
-test("Page mouse movement updates the Ego Lite agent cursor", async () => {
+test("Page mouse movement updates the ego lite agent cursor", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
     const page = await openTestPage(task, "https://example.test/first");
@@ -4918,6 +6929,46 @@ test("Page focus and selector-scoped press resolve and focus one element", async
         params.code === "KeyA",
     );
     assert.equal(keyDown[2].modifiers, 4);
+  });
+});
+
+test("actions that show no label accept one and pass it nowhere", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a", { platform: "darwin" });
+    const label = "describe this action";
+
+    const form = await openTestPage(task, "https://example.test/form");
+    assert.deepEqual(await form.selectOption("#country", "nl", { label }), [
+      "nl",
+    ]);
+
+    const input = await openTestPage(task, "https://example.test/first");
+    assert.deepEqual(await input.fill("#text-input", "filled", { label }), {});
+
+    const editor = await openTestPage(task, "https://example.test/editor");
+    await editor.goto("https://example.test/editor", { label });
+    assert.deepEqual(await editor.focus("[contenteditable]", { label }), {});
+    // page.press hands its options on to keyboard.press, which checks them
+    // a second time.
+    assert.deepEqual(
+      await editor.press("[contenteditable]", "ControlOrMeta+A", { label }),
+      {},
+    );
+    await editor.keyboard.press("Enter", { label });
+    await editor.keyboard.type("hi", { label });
+    await editor.mouse.down({ label });
+    await editor.mouse.up({ label });
+
+    assert.equal(
+      JSON.stringify(fixture.calls).includes(label),
+      false,
+      "an ignored label reaches neither CDP nor the native bindings",
+    );
+    await assert.rejects(
+      editor.snapshot({ label }),
+      /page\.snapshot received unknown option: label/,
+      "methods that are not actions still reject it",
+    );
   });
 });
 
@@ -5539,6 +7590,34 @@ test("FileChooser.setFiles uses the current Page session after reconnect", async
   });
 });
 
+test("FileChooser.setFiles disposes its interception when session admission fails", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload");
+    fixture.openFileChooserOnNextClick({ backendNodeId: 92 });
+    const pending = page.waitForFileChooser();
+    await page.click("#open-upload");
+    const chooser = await pending;
+    const gate = fixture.services.gate;
+    const withPage = gate.withPage;
+    gate.withPage = async () => {
+      throw new Error("session attach failed");
+    };
+    try {
+      await assert.rejects(
+        () => chooser.setFiles("/tmp/one.txt"),
+        /session attach failed/,
+      );
+      assert.equal(
+        fixture.calls.filter(([kind]) => kind === "disposeFileChooser").length,
+        1,
+      );
+    } finally {
+      gate.withPage = withPage;
+    }
+  });
+});
+
 test("unhandled file choosers are cancelled before a system dialog appears", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
@@ -5560,6 +7639,30 @@ test("unhandled file choosers are cancelled before a system dialog appears", asy
     );
     assert.equal(prepared[2].cancel, true);
     assert.equal(fixture.systemFileChooserOpened(), false);
+  });
+});
+
+test("a failed popup baseline releases the file chooser guard before the next action", async () => {
+  await withFixture(async (fixture) => {
+    let fail = false;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        if (fail) throw new Error("tab inventory unavailable");
+        return fixture.services.listTabs();
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/upload");
+    const countDisposals = () =>
+      fixture.calls.filter(([kind]) => kind === "disposeFileChooser").length;
+    const before = countDisposals();
+    fail = true;
+    await assert.rejects(
+      () => page.click("#plain-button"),
+      /tab inventory unavailable/,
+    );
+    assert.equal(countDisposals(), before + 1);
+    fail = false;
+    assert.deepEqual(await page.click("#plain-button"), {});
   });
 });
 
@@ -5605,6 +7708,37 @@ test("Page and TaskSpace CDP commands preserve their intended scope", async () =
   });
 });
 
+test("TaskSpace CDP mutations wait for other Page work to finish", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/active");
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const working = fixture.services.gate.withPage(
+      { spaceId: 7, targetId: page.targetId },
+      async () => {
+        entered.resolve();
+        await release.promise;
+      },
+      { mode: "shared" },
+    );
+    await entered.promise;
+    const mutating = task.cdp("Target.closeTarget", {
+      targetId: page.targetId,
+    });
+    const wasSent = () =>
+      fixture.calls.some(([, method]) => method === "Target.closeTarget");
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(wasSent(), false);
+    } finally {
+      release.resolve();
+      await Promise.all([working, mutating]);
+    }
+    assert.equal(wasSent(), true);
+  });
+});
+
 test("Page and TaskSpace CDP reject a sessionId they would not honour", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
@@ -5645,6 +7779,18 @@ test("Page and TaskSpace CDP reject a sessionId they would not honour", async ()
           sessionId === undefined,
       ),
       "Target commands that define params.sessionId must still pass through",
+    );
+
+    await page.cdp("Page.screencastFrameAck", { sessionId: 7 });
+    assert(
+      fixture.calls.some(
+        ([kind, method, params, sessionId]) =>
+          kind === "cdp" &&
+          method === "Page.screencastFrameAck" &&
+          params.sessionId === 7 &&
+          sessionId === "session:target-1",
+      ),
+      "a screencast ack must reach the Page session with its frame number",
     );
   });
 });
@@ -5927,6 +8073,135 @@ test("Page.waitForEvent exposes a Playwright-style download object", async () =>
   });
 });
 
+test("TaskSpace stops an armed download waiter before handing off or finishing", async () => {
+  for (const boundary of ["handoff", "finish"]) {
+    await withFixture(async (fixture) => {
+      const event = Promise.withResolvers();
+      const armed = Promise.withResolvers();
+      let disposed = false;
+      const assertDisposed = () => assert.equal(disposed, true);
+      const task = taskForRound(fixture, "round-a", {
+        async handOffTaskSpace() {
+          assertDisposed();
+        },
+        async completeTaskSpace() {
+          assertDisposed();
+        },
+        prepareDownload() {
+          return {
+            async ready() {
+              armed.resolve();
+            },
+            event: event.promise,
+            async dispose(error) {
+              disposed = true;
+              event.reject(error);
+            },
+          };
+        },
+      });
+      const page = await openTestPage(task, "https://example.test/download");
+      const waiting = assert.rejects(
+        page.waitForEvent("download"),
+        /task control ended/,
+      );
+      await armed.promise;
+      if (boundary === "handoff") await task.handOff();
+      else await task.finish({ keep: "all" });
+      await waiting;
+    });
+  }
+});
+
+test("finish preserves a user tab added while interception cleanup awaits", async () => {
+  await withFixture(async (fixture) => {
+    const event = Promise.withResolvers();
+    const armed = Promise.withResolvers();
+    const lifecycle = [];
+    const { task } = finishFixtureTask(fixture, lifecycle, {
+      prepareDownload() {
+        return {
+          async ready() {
+            armed.resolve();
+          },
+          event: event.promise,
+          async dispose(error) {
+            fixture.addExternalTab("new-user", "https://example.test/user");
+            event.reject(error);
+          },
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/download");
+    const waiting = assert.rejects(
+      page.waitForEvent("download"),
+      /task control ended/,
+    );
+    await armed.promise;
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    await waiting;
+    assert.deepEqual(lifecycle, ["finish"]);
+    assert.equal(fixture.tabs.has("new-user"), true);
+  });
+});
+
+for (const nativeTakeover of [false, true]) {
+  test(`handoff can retry an interception cleanup failure (browser-initiated=${nativeTakeover})`, async () => {
+    await withFixture(async (fixture) => {
+      resetSink();
+      const event = Promise.withResolvers();
+      const armed = Promise.withResolvers();
+      let attempts = 0;
+      let handoffs = 0;
+      let ownership = "agent";
+      const task = taskForRound(fixture, "round-a", {
+        async taskSpaceOwnership() {
+          return ownership;
+        },
+        async probeAgentControl() {
+          return ownership === "agent";
+        },
+        async handOffTaskSpace() {
+          handoffs += 1;
+        },
+        prepareDownload() {
+          return {
+            async ready() {
+              armed.resolve();
+            },
+            event: event.promise,
+            async dispose(error) {
+              if (++attempts === 1)
+                throw new Error("temporary cleanup failure");
+              event.reject(error);
+            },
+          };
+        },
+      });
+      const page = await openTestPage(task, "https://example.test/download");
+      const waiting = assert.rejects(
+        page.waitForEvent("download"),
+        /task control ended/,
+      );
+      await armed.promise;
+      if (nativeTakeover) {
+        ownership = "agentDelegatedToUser";
+        assert.match(await roundStatusLine(), /unknown \(status check failed/);
+        assert.equal(attempts, 1);
+        ownership = "agent";
+        await task.waitForControl();
+      } else {
+        await assert.rejects(task.handOff(), /temporary cleanup failure/);
+        assert.equal(handoffs, 0);
+        await task.handOff();
+      }
+      await waiting;
+      assert.equal(attempts, 2);
+      assert.equal(handoffs, nativeTakeover ? 0 : 1);
+    });
+  });
+}
+
 test("Page reapplies download behavior after its CDP session reconnects", async () => {
   await withFixture(async (fixture) => {
     let markFirstReady;
@@ -6058,6 +8333,46 @@ test("Page.waitForURL immediately reports a matching popup opened by this Page",
   });
 });
 
+test("Page.waitForURL yields to popup discovery triggered during a URL probe", async () => {
+  await withFixture(async (fixture) => {
+    resetPageNotices();
+    const expected = "https://example.test/delayed-popup";
+    let emitPopup = false;
+    let opener;
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (
+          emitPopup &&
+          method === "Runtime.evaluate" &&
+          params.expression === "location.href"
+        ) {
+          emitPopup = false;
+          fixture.addExternalTab("target-popup", expected, {
+            openerId: opener,
+          });
+          fixture.emitBrowserEvent("Target.targetCreated", {
+            targetInfo: {
+              targetId: "target-popup",
+              type: "page",
+              openerId: opener,
+              url: expected,
+            },
+          });
+        }
+        return fixture.services.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    await initializeTaskSpaceHandle(task);
+    const source = await openTestPage(task, "https://example.test/source");
+    opener = source.targetId;
+    emitPopup = true;
+    await assert.rejects(source.waitForURL(expected, { timeout: 1_000 }), {
+      code: "EGO_URL_OPENED_IN_POPUP",
+      message: /popup p2 opened/,
+    });
+  });
+});
+
 test("Page.waitForURL still succeeds when the opener itself reaches the URL", async () => {
   await withFixture(async (fixture) => {
     resetPageNotices();
@@ -6117,6 +8432,48 @@ test("Page waitForURL retries a transient evaluation timeout", async () => {
 
     await page.waitForURL(expectedUrl, { timeout: 2_000 });
     assert.equal(await page.url(), expectedUrl);
+  });
+});
+
+test("Page waitForSelector bounds a multi-match role visibility check", async () => {
+  await withFixture(async (fixture) => {
+    let now = 0;
+    const calls = [];
+    const task = taskForRound(fixture, "round-a", {
+      now: () => now,
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [1, 2, 3].map((id) => ({
+              role: { value: "button" },
+              backendDOMNodeId: id,
+            })),
+          };
+        }
+        if (
+          method === "DOM.resolveNode" ||
+          method === "Runtime.callFunctionOn"
+        ) {
+          calls.push([method, timeoutMs]);
+          now += 7;
+          return { object: { objectId: "button" }, result: { value: false } };
+        }
+        return fixture.services.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const page = await task.newPage();
+    await assert.rejects(
+      () =>
+        page.waitForSelector("loc=role:button", {
+          state: "hidden",
+          timeout: 10,
+        }),
+      /waitForSelector timed out after 10ms/,
+    );
+    assert.deepEqual(calls, [
+      ["DOM.resolveNode", 10],
+      ["Runtime.callFunctionOn", 3],
+    ]);
   });
 });
 
@@ -6181,6 +8538,30 @@ test("Page wait methods reject invalid states and millisecond timeouts", async (
     await assert.rejects(
       () => page.waitForLoadState("commit"),
       /supports only "domcontentloaded", "load", and "networkidle"/,
+    );
+
+    // The state may also arrive inside the options object.
+    await page.waitForLoadState({ state: "domcontentloaded", timeout: 1 });
+    fixture.setDocumentLifecycle({
+      readyState: "complete",
+      domContentLoaded: true,
+    });
+    await page.waitForLoadState({ timeout: 10 });
+    fixture.setDocumentLifecycle({
+      readyState: "interactive",
+      domContentLoaded: true,
+    });
+    await assert.rejects(
+      () => page.waitForLoadState({ state: "load", timeout: 1 }),
+      /waitForLoadState\(load\) timed out after 1ms/,
+    );
+    await assert.rejects(
+      () => page.waitForLoadState({ state: "complete" }),
+      /supports only "domcontentloaded", "load", and "networkidle"/,
+    );
+    await assert.rejects(
+      () => page.waitForLoadState({ state: "load", waitUntil: "load" }),
+      /received unknown option: waitUntil/,
     );
     await assert.rejects(
       () => page.waitForSelector("#ready", { timeout: 0 }),
@@ -6601,6 +8982,46 @@ test("a navigation during snapshot capture is retried against the new document",
   });
 });
 
+test("a large full-page snapshot does not keep the page ledger large after navigating away", async () => {
+  await withFixture(async (fixture) => {
+    let loaderId = "big";
+    const refCount = () => (loaderId === "big" ? 9000 : 80);
+    const baseCdp = fixture.services.cdp;
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree")
+          return { frameTree: { frame: { id: "main", loaderId } } };
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot() {
+        const refs = Array.from({ length: refCount() }, (_, index) => ({
+          refId: index + 1,
+          backendNodeId: index + 1,
+          frameId: "main",
+        }));
+        return {
+          content: refs.map((ref) => `button [ref=${ref.refId}]`).join("\n"),
+          refs,
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/big");
+    await page.snapshot({ scope: "full_page" });
+    loaderId = "small";
+    await page.snapshot();
+
+    const stored = await new PageLedgerStore({
+      rootDir: fixture.rootDir,
+    }).getPage(7, page.label);
+    assert.equal(stored.refs.refs.filter((ref) => ref.active).length, 80);
+    assert.ok(
+      stored.refs.refs.length <= 80 + 500,
+      `the persisted ledger keeps ${stored.refs.refs.length} refs`,
+    );
+    await assert.rejects(() => page.click("@9000"), /Stale ref: @9000/);
+  });
+});
+
 test("a subtree snapshot whose root document commits away is stale, not retried with the old root", async () => {
   await withFixture(async (fixture) => {
     let loaderId = "before";
@@ -6647,6 +9068,60 @@ test("a subtree snapshot whose root document commits away is stale, not retried 
     assert.equal(
       fixture.services.pageRefs.isInvalidated(page.targetId, "21"),
       true,
+    );
+  });
+});
+
+test("a subtree root pruned with its superseded document is stale, not retried", async () => {
+  await withFixture(async (fixture) => {
+    let loaderId = "before";
+    const requestedRoots = [];
+    const baseCdp = fixture.services.cdp;
+    const bigRefs = () =>
+      Array.from({ length: 900 }, (_, index) => ({
+        refId: index + 1,
+        backendNodeId: index + 1,
+        frameId: "main",
+      }));
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree")
+          return { frameTree: { frame: { id: "main", loaderId } } };
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot(options) {
+        const refs = bigRefs();
+        if (options.scope === "subtree") {
+          requestedRoots.push(options.root);
+          // The navigation commits while the subtree capture is in flight.
+          loaderId = "after";
+        }
+        return {
+          content: refs.map((ref) => `button [ref=${ref.refId}]`).join("\n"),
+          refs,
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/big");
+    await page.snapshot({ scope: "full_page" });
+
+    await assert.rejects(
+      () => page.snapshot({ scope: "subtree", root: "@1" }),
+      (error) => {
+        assert.match(error.message, /Stale ref: @1; take a new snapshot/);
+        assert.equal(error.kind, "permanent");
+        return true;
+      },
+    );
+    assert.deepEqual(
+      requestedRoots,
+      [1],
+      "the pruned root's old backend id is not reused for a retry",
+    );
+    assert.equal(
+      fixture.services.pageRefs.isInvalidated(page.targetId, "1"),
+      false,
+      "the root ref was pruned rather than kept as a tombstone",
     );
   });
 });
@@ -6885,14 +9360,46 @@ test("Page click gives up when neither wheel input nor the fallback scroll moves
   });
 });
 
+test("Page fill falls back to a programmatic scroll when the page acknowledges wheel input slowly", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/map");
+    fixture.trapClickPoints();
+    // A throttled Task Space renderer acknowledges each wheel event only on
+    // its next frame, about once a second.
+    fixture.setWheelDispatchDuration(1_000);
+    const startedAt = fixture.services.now();
+
+    await page.fill("#below-the-map", "hello", { timeout: 3_000 });
+
+    const elapsed = fixture.services.now() - startedAt;
+    assert(elapsed < 3_000, `fill finished within its budget: ${elapsed}ms`);
+    const wheelCalls = fixture.calls.filter(
+      ([kind, method, params]) =>
+        kind === "cdp" &&
+        method === "Input.dispatchMouseEvent" &&
+        params.type === "mouseWheel",
+    );
+    assert.equal(
+      wheelCalls.length,
+      1,
+      "the motion stops after the first slow wheel event",
+    );
+    const fallbacks = fixture.calls.filter(
+      ([kind, method]) =>
+        kind === "cdp" && method === "DOM.scrollIntoViewIfNeeded",
+    );
+    assert.equal(fallbacks.length, 1, "the fallback scroll runs once");
+  });
+});
+
 test("Page fill stops auto-scrolling at the action deadline and reports the real duration", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
     const page = await openTestPage(task, "https://example.test/map");
     fixture.trapClickPoints();
-    // A map that zooms on every wheel event keeps the renderer busy, so each
-    // dispatched wheel event takes about two seconds to be acknowledged.
-    fixture.setWheelDispatchDuration(2_000);
+    // The first acknowledgement arrives after the action deadline.
+    fixture.setWheelDispatchDuration(3_500);
     const startedAt = fixture.services.now();
 
     await assert.rejects(
@@ -6919,9 +9426,15 @@ test("Page fill stops auto-scrolling at the action deadline and reports the real
         method === "Input.dispatchMouseEvent" &&
         params.type === "mouseWheel",
     );
+    assert.equal(wheelCalls.length, 1);
     assert(
-      wheelCalls.length <= 3,
-      `the motion stops at the deadline instead of finishing: ${wheelCalls.length} wheel events`,
+      !fixture.calls.some(
+        ([kind, method]) =>
+          kind === "cdp" &&
+          (method === "DOM.scrollIntoViewIfNeeded" ||
+            method === "Input.insertText"),
+      ),
+      "the expired action neither scrolls by fallback nor types",
     );
   });
 });
@@ -7116,6 +9629,56 @@ test("Page click reports the last transient state after its timeout", async () =
   });
 });
 
+test("Page click waits for shared navigation and dispatches before a later navigation", async () => {
+  await withFixture(async (fixture) => {
+    const navigationStarted = Promise.withResolvers();
+    const finishNavigation = Promise.withResolvers();
+    const clickQueued = Promise.withResolvers();
+    const seen = [];
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Page.navigate" && params.url.endsWith("/held")) {
+          seen.push("first navigation");
+          navigationStarted.resolve();
+          await finishNavigation.promise;
+        }
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          params.type === "mousePressed"
+        )
+          seen.push("click");
+        if (method === "Page.navigate" && params.url.endsWith("/later"))
+          seen.push("later navigation");
+        return fixture.services.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const first = await openTestPage(task, "https://example.test/first");
+    const input = await openTestPage(task, "https://example.test/input");
+    const last = await openTestPage(task, "https://example.test/last");
+    const gate = fixture.services.gate;
+    const withPage = gate.withPage.bind(gate);
+    gate.withPage = (page, run, options) => {
+      const job = withPage(page, run, options);
+      if (page.targetId === input.targetId) clickQueued.resolve();
+      return job;
+    };
+
+    const navigation = first.goto("https://example.test/held");
+    await navigationStarted.promise;
+    const click = input.click("#button");
+    await clickQueued.promise;
+    const later = last.goto("https://example.test/later");
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(seen, ["first navigation"]);
+    } finally {
+      finishNavigation.resolve();
+      await Promise.all([navigation, click, later]);
+    }
+    assert.deepEqual(seen, ["first navigation", "click", "later navigation"]);
+  });
+});
+
 test("Page click waits for a temporary pointer interceptor", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
@@ -7200,6 +9763,23 @@ test("close leaves an anchor tab and the next page gets a new label", async () =
   });
 });
 
+test("close keeps an agent Page whose target is temporarily absent from its scope", async () => {
+  await withFixture(async (fixture) => {
+    const listTabs = fixture.services.listTabs;
+    let hiddenId;
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        return (await listTabs()).filter((tab) => tab.targetId !== hiddenId);
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/first");
+    hiddenId = page.targetId;
+    await assert.rejects(() => page.close(), /was not visible; retry/);
+    hiddenId = undefined;
+    assert.equal((await task.tabs())[0].label, page.label);
+  });
+});
+
 test("close waits for the target to disappear before retiring its label", async () => {
   await withFixture(async (fixture) => {
     let closeRequested = false;
@@ -7280,7 +9860,208 @@ test("a ledger failure closes the newly created uncommitted tab", async () => {
   });
 });
 
-test("pages returns managed Page handles while tabs returns the complete inventory", async () => {
+test("newPage rollback preserves a reused tab omitted from the scoped inventory", async () => {
+  await withFixture(async (fixture) => {
+    fixture.addExternalTab("hidden-user", "about:blank");
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        return [];
+      },
+      async createTab() {
+        return "hidden-user";
+      },
+      ledger: {
+        async reconcile() {
+          return { pages: {} };
+        },
+        async addPage() {
+          throw new Error("ledger unavailable");
+        },
+      },
+    });
+    await assert.rejects(() => task.newPage(), /ledger unavailable/);
+    assert.equal(fixture.tabs.has("hidden-user"), true);
+  });
+});
+
+test("legacy finish lets the host remove the last closed tab without opening an anchor", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let hadPage = false;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return [...(await fixture.services.listTabs())];
+      },
+      async taskSpaceOwnership() {
+        return hadPage && fixture.tabs.size === 0 ? null : "agent";
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/temporary");
+    hadPage = true;
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, true);
+    assert.deepEqual(receipt.closedManagedLabels, [page.label]);
+    assert.equal(fixture.tabs.size, 0);
+    assert.deepEqual(calls, [], "no second whole-space lifecycle operation");
+  });
+});
+
+test("isolated finish hands back the existing result rather than creating a blank tab", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return Object.assign(await fixture.services.listTabs(), {
+          retainLastTab: true,
+        });
+      },
+    });
+    const result = await openTestPage(task, "https://example.test/result");
+    const blank = await task.newPage();
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.deepEqual(receipt.keptManagedLabels, [result.label]);
+    assert.deepEqual(receipt.closedManagedLabels, [blank.label]);
+    assert.deepEqual([...fixture.tabs.keys()], [result.targetId]);
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
+test("legacy finish retains its last tab when the final browser inventory changes", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let recheck = false;
+    let checks = 0;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return [...(await fixture.services.listTabs())];
+      },
+      async browserTabIds() {
+        const ids = await fixture.services.browserTabIds();
+        if (recheck && ++checks === 2) {
+          fixture.addExternalTab(
+            "recently-opened",
+            "https://example.test/user",
+          );
+          ids.add("recently-opened");
+        }
+        return ids;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/temporary");
+    recheck = true;
+    const receipt = await task.finish({ keep: [] });
+    assert.equal(receipt.closedSpace, false);
+    assert.equal(fixture.tabs.has(page.targetId), true);
+    assert.equal(fixture.tabs.has("recently-opened"), true);
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
+test("legacy finish keeps the last result without a blank replacement when an unseen tab is hidden", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return (await fixture.services.listTabs()).filter(
+          (tab) => tab.targetId !== "hidden-user",
+        );
+      },
+    });
+    const agent = await openTestPage(task, "https://example.test/temporary");
+    fixture.addExternalTab("hidden-user", "https://example.test/user");
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    assert.deepEqual([...fixture.tabs.keys()], [agent.targetId, "hidden-user"]);
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
+test("legacy finish replaces the last visible tab when a known user tab is hidden", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let hide = false;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return (await fixture.services.listTabs()).filter(
+          (tab) => !hide || tab.targetId !== "protected-user",
+        );
+      },
+    });
+    const agent = await openTestPage(task, "https://example.test/temporary");
+    fixture.addExternalTab("protected-user", "https://example.test/user");
+    await task.pages();
+    hide = true;
+    const result = await task.finish({ keep: [] });
+    assert.equal(result.closedSpace, false);
+    assert.deepEqual(result.closedManagedLabels, [agent.label]);
+    assert.ok(fixture.tabs.has("protected-user"));
+    assert.equal(fixture.tabs.size, 2, "one replacement protects the space");
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
+test("finish preserves a reused legacy newPage target absent from its baseline", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let created = false;
+    const { task } = finishFixtureTask(fixture, calls, {
+      async listTabs() {
+        return created ? fixture.services.listTabs() : [];
+      },
+      async createTab() {
+        created = true;
+        return "hidden-user";
+      },
+    });
+    fixture.addExternalTab("hidden-user", "about:blank");
+    const page = await task.newPage();
+    assert.equal(page.openedBy, "unknown");
+    assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+    assert.equal(fixture.tabs.has("hidden-user"), true);
+    assert.deepEqual(calls, ["finish"]);
+  });
+});
+
+test("legacy newPage cannot exceed its budget even when origin remains unknown", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a", {
+      pageBudget: 1,
+      async createTab(url) {
+        return (await fixture.services.createTab(url)).targetId;
+      },
+    });
+    const page = await task.newPage();
+    assert.equal(page.openedBy, "unknown");
+    await assert.rejects(() => task.newPage(), /page budget/i);
+    assert.equal(fixture.tabs.size, 1);
+  });
+});
+
+test("closing the last Page refuses to reuse it as its own anchor", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const original = await taskForRound(fixture, "round-a", {
+      ledger,
+    }).newPage();
+    const next = taskForRound(fixture, "round-b", {
+      ledger,
+      async createTab() {
+        return { targetId: original.targetId, created: false };
+      },
+    });
+    await assert.rejects(
+      () => next.page(original.label).close(),
+      /distinct replacement/,
+    );
+    assert.equal(fixture.tabs.has(original.targetId), true);
+    assert.equal(
+      (await ledger.getPage(7, original.label)).targetId,
+      original.targetId,
+    );
+  });
+});
+
+test("pages returns every tab as a Page while tabs adds origin and the anchor", async () => {
   await withFixture(async (fixture) => {
     fixture.tabs.set("target-user", {
       targetId: "target-user",
@@ -7299,42 +10080,57 @@ test("pages returns managed Page handles while tabs returns the complete invento
 
     const pages = await task.pages();
     const tabs = await task.tabs();
-    const managedItem = tabs.find((item) => item.label === "p1");
-    const popupItem = tabs.find((item) => item.label === "p2");
-    const unknownItem = tabs.find((item) => item.targetId === "target-user");
+    const userItem = tabs.find((item) => item.targetId === "target-user");
+    const managedItem = tabs.find((item) => item.label === "p2");
+    const popupItem = tabs.find((item) => item.label === "p3");
 
     assert.deepEqual(
       pages.map((page) => page.label),
-      ["p1", "p2"],
+      ["p1", "p2", "p3"],
     );
     assert(pages.every((page) => typeof page.url === "function"));
-    assert.equal(
-      pages.some((page) => page.targetId === "target-user"),
-      false,
-    );
-    assert.equal(managedItem.page.label, "p1");
+    assert.equal(userItem.label, "p1");
+    assert.equal(userItem.openedBy, "unknown");
+    assert.equal(userItem.title, "User page");
+    assert.equal(await userItem.page.url(), "https://example.test/user");
     assert.equal(managedItem.page.targetId, managed.targetId);
     assert.equal(managedItem.title, "https://example.test/managed");
     assert.equal(managedItem.openedBy, "agent");
-    assert.equal(popupItem.page.label, "p2");
-    assert.equal(popupItem.openedBy, "agent");
-    assert.equal(unknownItem.label, undefined);
-    assert.equal(unknownItem.page.targetId, "target-user");
-    assert.equal(unknownItem.page.spaceId, 7);
-    assert.equal(unknownItem.page.openedBy, "unknown");
-    assert.equal(unknownItem.page.snapshot, undefined);
-    assert.equal(unknownItem.page.goto, undefined);
-    assert.equal(unknownItem.page.close, undefined);
-    assert.equal(unknownItem.title, "User page");
-    assert.equal(unknownItem.openedBy, "unknown");
+    assert.equal(popupItem.page.label, "p3");
+    assert.equal(popupItem.openedBy, "unknown");
     assert.equal(task.listPages, undefined);
   });
 });
 
-test("tabs automatically manages a tab created during agent control", async () => {
+test("Pages of unknown origin do not count against the page budget", async () => {
+  await withFixture(async (fixture) => {
+    fixture.tabs.set("target-user", {
+      targetId: "target-user",
+      url: "https://example.test/user",
+      title: "User page",
+      active: false,
+    });
+    const task = taskForRound(fixture, "round-a", { pageBudget: 1 });
+
+    const created = await task.newPage();
+    assert.equal(created.label, "p2");
+    await assert.rejects(
+      () => task.newPage(),
+      (error) => {
+        assert.match(error.message, /Page budget reached \(1\/1\)/);
+        assert.match(error.message, /\bp2\b/);
+        assert.doesNotMatch(error.message, /\bp1\b.*User page/);
+        return true;
+      },
+    );
+  });
+});
+
+test("tabs makes an unattributed tab usable without assigning it to the agent", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
     await openTestPage(task, "https://example.test/managed");
+    await task.tabs();
     fixture.tabs.set("target-popup", {
       targetId: "target-popup",
       url: "https://example.test/popup",
@@ -7347,13 +10143,14 @@ test("tabs automatically manages a tab created during agent control", async () =
     );
 
     assert.equal(popup.label, "p2");
-    assert.equal(popup.openedBy, "agent");
+    assert.equal(popup.openedBy, "unknown");
     assert.equal(popup.page.label, "p2");
   });
 });
 
-test("adopt turns a live untracked page into a managed page", async () => {
+test("adopt returns the existing Page for old scripts and keeps their label alias", async () => {
   await withFixture(async (fixture) => {
+    resetSink();
     fixture.tabs.set("target-user", {
       targetId: "target-user",
       url: "https://example.test/user",
@@ -7361,28 +10158,69 @@ test("adopt turns a live untracked page into a managed page", async () => {
       active: true,
     });
     const task = taskForRound(fixture, "round-a");
-    const [{ page: untracked }] = await task.tabs();
+    const [{ page: existing }] = await task.tabs();
 
-    const adopted = await task.adopt(untracked, { as: "notes" });
+    const adopted = await task.adopt(existing, { as: "notes" });
 
-    assert.equal(adopted.label, "notes");
+    assert.equal(adopted.label, "p1");
     assert.equal(adopted.targetId, "target-user");
     assert.equal(adopted.openedBy, "unknown");
-    assert.match(
-      await adopted.snapshot(),
-      /\[notes .*space "research"\(7\).*\]\nsnapshot:https:\/\/example\.test\/user/,
+    assert.equal(await task.page("notes").url(), "https://example.test/user");
+    assert.equal(
+      (await task.adopt(adopted)).label,
+      "p1",
+      "adopting twice is harmless",
     );
-    assert.deepEqual(
-      (await task.tabs()).map(({ label, openedBy }) => ({
-        label,
-        openedBy,
-      })),
-      [{ label: "notes", openedBy: "unknown" }],
+    const output = capturedRoundOutput();
+    assert.match(output, /task\.adopt\(\) is no longer needed/);
+    assert.equal(
+      output.match(/no longer needed/g).length,
+      1,
+      "the notice prints once",
     );
   });
 });
 
-test("adopt rejects stale, cross-space, and already managed handles", async () => {
+test("adopt refuses an alias that would shadow a Page label, so finish cannot close a user Page", async () => {
+  await withFixture(async (fixture) => {
+    fixture.tabs.set("target-user", {
+      targetId: "target-user",
+      url: "https://example.test/user",
+      title: "User page",
+      active: true,
+    });
+    const lifecycleCalls = [];
+    const task = taskForRound(fixture, "round-a", {
+      async completeTaskSpace() {
+        lifecycleCalls.push("finish");
+      },
+    });
+    const [{ page: userPage }] = await task.tabs();
+    const agentPage = await openTestPage(task, "https://example.test/agent");
+    assert.equal(agentPage.label, "p2");
+
+    await assert.rejects(
+      () => task.adopt(userPage, { as: "p2" }),
+      /cannot use \{ as: "p2" \}: it is a Page label/,
+    );
+    await assert.rejects(
+      () => task.adopt(userPage, { as: "p9" }),
+      /it is a Page label/,
+    );
+    assert.equal(await task.page("p2").url(), "https://example.test/agent");
+
+    const receipt = await task.finish({ keep: ["p1"] });
+    assert.deepEqual(receipt.closedManagedLabels, ["p2"]);
+    assert.equal(
+      fixture.tabs.has("target-user"),
+      true,
+      "the user Page stays open",
+    );
+    assert.equal(fixture.tabs.has(agentPage.targetId), false);
+  });
+});
+
+test("adopt rejects cross-space handles, closed tabs, and the SDK anchor", async () => {
   await withFixture(async (fixture) => {
     fixture.tabs.set("target-user", {
       targetId: "target-user",
@@ -7391,7 +10229,7 @@ test("adopt rejects stale, cross-space, and already managed handles", async () =
       active: true,
     });
     const task = taskForRound(fixture, "round-a");
-    const [{ page: untracked }] = await task.tabs();
+    const [{ page: existing }] = await task.tabs();
     const otherTask = createTaskSpaceHandle(
       { id: 8, name: "other", ownership: "agent" },
       {
@@ -7401,55 +10239,30 @@ test("adopt rejects stale, cross-space, and already managed handles", async () =
     );
 
     await assert.rejects(
-      () => otherTask.adopt(untracked),
+      () => otherTask.adopt(existing),
       /belongs to space 7, not space 8/,
     );
-
-    const adopted = await task.adopt(untracked);
     await assert.rejects(
-      () => task.adopt(untracked),
-      /target target-user is already page p1/,
+      () => task.adopt(Promise.resolve(existing)),
+      /await the page before adopting/,
     );
 
-    const inventory = await task.tabs();
-    assert.equal(inventory[0].page.label, adopted.label);
-    fixture.tabs.delete("target-user");
-    const stale = untracked;
+    await existing.close();
+    const anchor = (await task.tabs()).find((item) => !item.label);
     await assert.rejects(
-      () => task.adopt(stale),
-      /untracked page target-user is no longer open/,
+      () => task.adopt(anchor.page),
+      /SDK's blank anchor tab, not a Page/,
+    );
+    await assert.rejects(
+      () => task.adopt(existing),
+      /no longer open|was closed/,
     );
   });
 });
 
-test("adopt applies the managed-page budget before changing the ledger", async () => {
+test("release keeps a user Page open and returns it for old scripts", async () => {
   await withFixture(async (fixture) => {
-    fixture.tabs.set("target-user", {
-      targetId: "target-user",
-      url: "https://example.test/user",
-      title: "User page",
-      active: false,
-    });
-    const task = taskForRound(fixture, "round-a", { pageBudget: 1 });
-    await openTestPage(task, "https://example.test/managed");
-    const untracked = (await task.tabs()).find(
-      (item) => item.targetId === "target-user",
-    ).page;
-
-    await assert.rejects(
-      () => task.adopt(untracked),
-      /Page budget reached \(1\/1\)/,
-    );
-    const after = await task.tabs();
-    assert.equal(
-      after.find((item) => item.targetId === "target-user").label,
-      undefined,
-    );
-  });
-});
-
-test("release leaves an adopted page open and retires its label", async () => {
-  await withFixture(async (fixture) => {
+    resetSink();
     fixture.tabs.set("target-user", {
       targetId: "target-user",
       url: "https://example.test/user",
@@ -7457,17 +10270,19 @@ test("release leaves an adopted page open and retires its label", async () => {
       active: true,
     });
     const task = taskForRound(fixture, "round-a");
-    const untracked = (await task.tabs())[0].page;
-    const adopted = await task.adopt(untracked);
+    const existing = (await task.tabs())[0].page;
 
-    const released = await task.release(adopted.label);
+    const released = await task.release(existing.label);
 
     assert.equal(released.targetId, "target-user");
+    assert.equal(released.label, "p1");
     assert.equal(fixture.tabs.has("target-user"), true);
-    assert.equal((await task.tabs())[0].label, undefined);
-    await assert.rejects(() => adopted.snapshot(), /page p1 was released/);
-    const adoptedAgain = await task.adopt(released);
-    assert.equal(adoptedAgain.label, "p2");
+    assert.equal((await task.tabs())[0].label, "p1");
+    assert.equal(await existing.url(), "https://example.test/user");
+    assert.match(
+      capturedRoundOutput(),
+      /task\.release\(\) is no longer needed/,
+    );
   });
 });
 
@@ -7489,9 +10304,16 @@ test("tabs retires a managed label when its browser tab disappeared", async () =
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
     const page = await openTestPage(task, "https://example.test/managed");
+    const remaining = await openTestPage(
+      task,
+      "https://example.test/remaining",
+    );
     fixture.tabs.delete(page.targetId);
 
-    assert.deepEqual(await task.tabs(), []);
+    assert.deepEqual(
+      (await task.tabs()).map((tab) => tab.label),
+      [remaining.label],
+    );
     await assert.rejects(
       () => task.page("p1").snapshot(),
       /page p1 was closed/,
@@ -7528,6 +10350,11 @@ test("newPage rejects before creating a tab when the managed budget is full", as
       fixture.tabs.size,
       2,
       "budget rejection must happen before createTab",
+    );
+    assert.match(
+      await first.snapshot(),
+      /^\[p1 "https:\/\/example\.test\/first" \| budget 2\/2\]\n/,
+      "a snapshot warns about a Page budget that is about to run out",
     );
 
     await first.close();
@@ -7583,7 +10410,7 @@ test("newPage never closes a managed page when native returns its target again",
   });
 });
 
-test("an input action without a popup skips tab polling and settle delays", async () => {
+test("an input action without a popup reads only the baseline and skips settle delays", async () => {
   await withFixture(async (fixture) => {
     let tabListCalls = 0;
     const task = taskForRound(fixture, "round-a", {
@@ -7600,7 +10427,7 @@ test("an input action without a popup skips tab polling and settle delays", asyn
     const receipt = await page.click("#plain-button");
 
     assert.deepEqual(receipt, {});
-    assert.equal(tabListCalls, 0, "no popup means no tab list round trips");
+    assert.equal(tabListCalls, 1, "no popup means no post-action inventory");
     assert.deepEqual(
       fixture.sleepDurations.slice(sleepsBefore),
       [],
@@ -7642,10 +10469,38 @@ test("a popup reported by Target.targetCreated is adopted without a settle delay
   });
 });
 
+test("a popup with a matching creation event survives an unavailable baseline", async () => {
+  await withFixture(async (fixture) => {
+    let verified = true;
+    const listTabs = fixture.services.listTabs;
+    const task = taskForRound(fixture, "round-a", {
+      async browserTabIds() {},
+      async listTabs() {
+        const tabs = await listTabs();
+        tabs.verifiedScope = verified;
+        return tabs;
+      },
+      async cdp(method, ...args) {
+        const result = await fixture.services.cdp(method, ...args);
+        if (method === "Input.dispatchMouseEvent") verified = true;
+        return result;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/source");
+    fixture.openPopupOnNextClick("https://example.test/recovered");
+    verified = false;
+    const receipt = await page.click("#open-popup");
+    assert.equal(receipt.popups.length, 1);
+    assert.equal(
+      await task.page(receipt.popups[0].label).url(),
+      "https://example.test/recovered",
+    );
+  });
+});
+
 test("a target created outside this task space is not adopted as a popup", async () => {
   await withFixture(async (fixture) => {
-    const task = taskForRound(fixture, "round-a");
-    const page = await openTestPage(task, "https://example.test/source");
+    let openerId;
     const baseCdp = fixture.services.cdp;
     fixture.services.cdp = async (method, params, sessionId, timeoutMs) => {
       if (method === "Input.dispatchMouseEvent") {
@@ -7655,12 +10510,16 @@ test("a target created outside this task space is not adopted as a popup", async
             targetId: "target-elsewhere",
             type: "page",
             url: "https://example.test/elsewhere",
+            openerId,
           },
         });
       }
       return baseCdp(method, params, sessionId, timeoutMs);
     };
 
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/source");
+    openerId = page.targetId;
     const receipt = await page.click("#plain-button");
 
     assert.deepEqual(
@@ -7695,6 +10554,123 @@ test("without target discovery the action boundary falls back to tab polling", a
       fixture.sleepDurations.slice(sleepsBefore),
       [50],
       "the polling fallback keeps its settle delay",
+    );
+  });
+});
+
+for (const discovery of [true, false]) {
+  test(`finish preserves a same-opener user popup during a watched action (discovery=${discovery})`, async () => {
+    await withFixture(async (fixture) => {
+      fixture.setTargetDiscovery(discovery);
+      let source;
+      const url = "https://example.test/user-popup";
+      const cdp = fixture.services.cdp;
+      fixture.services.cdp = async (method, ...args) => {
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          !fixture.tabs.has("user-popup")
+        ) {
+          fixture.addExternalTab("user-popup", url, {
+            openerId: source.targetId,
+          });
+          fixture.emitBrowserEvent("Target.targetCreated", {
+            targetInfo: {
+              targetId: "user-popup",
+              type: "page",
+              openerId: source.targetId,
+              url,
+            },
+          });
+        }
+        return cdp(method, ...args);
+      };
+      const { task } = finishFixtureTask(fixture, []);
+      source = await openTestPage(task, "https://example.test/source");
+      const receipt = await source.click("#plain-button");
+      assert.equal(receipt.popups[0].targetId, "user-popup");
+      const popup = (await task.pages()).find(
+        (page) => page.targetId === "user-popup",
+      );
+      assert.equal(popup.openedBy, "unknown");
+      assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+      assert.equal(fixture.tabs.has("user-popup"), true);
+    });
+  });
+
+  for (const hideBrowser of [true, false]) {
+    test(`popup detection preserves an existing tab (discovery=${discovery}, browser omission=${hideBrowser})`, async () => {
+      await withFixture(async (fixture) => {
+        fixture.setTargetDiscovery(discovery);
+        const listTabs = fixture.services.listTabs;
+        let seen = false;
+        fixture.services.listTabs = async () => {
+          const tabs = await listTabs();
+          return seen
+            ? tabs
+            : tabs.filter((tab) => tab.targetId !== "target-user");
+        };
+        const cdp = fixture.services.cdp;
+        let openerId;
+        fixture.services.cdp = async (method, ...args) => {
+          if (method === "Input.dispatchMouseEvent") {
+            seen = true;
+            fixture.emitBrowserEvent("Target.targetCreated", {
+              targetInfo: { targetId: "target-user", type: "page", openerId },
+            });
+          }
+          return cdp(method, ...args);
+        };
+        const lifecycleCalls = [];
+        const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+          async browserTabIds() {
+            return new Set(
+              [...fixture.tabs.keys()].filter(
+                (id) => !hideBrowser || seen || id !== "target-user",
+              ),
+            );
+          },
+        });
+        const page = await openTestPage(task, "https://example.test/source");
+        openerId = page.targetId;
+        fixture.addExternalTab("target-user", "https://example.test/existing", {
+          openerId: page.targetId,
+        });
+        const receipt = await page.click("#plain-button");
+        if (!hideBrowser) assert.deepEqual(receipt, {});
+        assert.equal(seen, true);
+        assert.equal(
+          (await task.tabs()).find((tab) => tab.targetId === "target-user")
+            .openedBy,
+          "unknown",
+        );
+        assert.equal((await task.finish({ keep: [] })).closedSpace, false);
+        assert.equal(fixture.tabs.has("target-user"), true);
+      });
+    });
+  }
+}
+
+test("target discovery does not attribute a scoped tab with no opener", async () => {
+  await withFixture(async (fixture) => {
+    const cdp = fixture.services.cdp;
+    fixture.services.cdp = async (method, ...args) => {
+      if (method === "Input.dispatchMouseEvent") {
+        const url = "https://example.test/unattributed";
+        fixture.addExternalTab("target-unattributed", url);
+        fixture.emitBrowserEvent("Target.targetCreated", {
+          targetInfo: { targetId: "target-unattributed", type: "page", url },
+        });
+      }
+      return cdp(method, ...args);
+    };
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/source");
+    assert.deepEqual(await page.click("#plain-button"), {});
+    assert.ok(fixture.tabs.has("target-unattributed"));
+    assert.equal(
+      (await task.tabs()).find((tab) => tab.targetId === "target-unattributed")
+        .openedBy,
+      "unknown",
     );
   });
 });
@@ -7936,8 +10912,10 @@ test("snapshot stops a pending navigation after its wait and says what the Page 
   await withFixture(async (fixture) => {
     const baseCdp = fixture.services.cdp;
     const stops = [];
+    let discoveryFailed = false;
     const task = taskForRound(fixture, "round-a", {
       async ensureFrameSessions() {
+        discoveryFailed = true;
         throw new PageUnresponsiveError(
           "Page.getFrameTree",
           15_000,
@@ -7948,6 +10926,14 @@ test("snapshot stops a pending navigation after its wait and says what the Page 
       async cdp(method, params, sessionId, timeoutMs) {
         if (method === "Target.getTargetInfo") {
           return { targetInfo: { url: "https://example.test/pending" } };
+        }
+        if (
+          method === "Runtime.evaluate" &&
+          discoveryFailed &&
+          stops.length === 0
+        ) {
+          // The pending navigation suspends the renderer probe too.
+          throw new CdpRequestTimeoutError(method, timeoutMs, sessionId);
         }
         if (method === "Page.stopLoading") {
           stops.push({ sessionId, timeoutMs });
@@ -7994,8 +10980,10 @@ test("snapshot stops a pending navigation after its wait and says what the Page 
 test("snapshot names a probably hung renderer when stopping does not help", async () => {
   await withFixture(async (fixture) => {
     const baseCdp = fixture.services.cdp;
+    let hung = false;
     const task = taskForRound(fixture, "round-a", {
       async ensureFrameSessions() {
+        hung = true;
         throw new PageUnresponsiveError(
           "Page.getFrameTree",
           15_000,
@@ -8004,7 +10992,10 @@ test("snapshot names a probably hung renderer when stopping does not help", asyn
         );
       },
       async cdp(method, params, sessionId, timeoutMs) {
-        if (method === "Page.stopLoading") {
+        if (
+          method === "Page.stopLoading" ||
+          (hung && method === "Runtime.evaluate")
+        ) {
           throw new CdpRequestTimeoutError(method, timeoutMs, sessionId);
         }
         return baseCdp(method, params, sessionId, timeoutMs);
@@ -8019,8 +11010,9 @@ test("snapshot names a probably hung renderer when stopping does not help", asyn
         assert.equal(error.stopped, false);
         assert.match(
           error.message,
-          /did not answer Page\.getFrameTree within 15000ms, and still did not answer after Page\.stopLoading, so its renderer is probably hung\./,
+          /did not answer Page\.getFrameTree within 15000ms, and still did not answer after Page\.stopLoading, so its renderer is probably hung or blocked by an open JavaScript dialog\./,
         );
+        assert.match(error.message, /page\.acceptDialog\(\)/);
         assert.match(error.message, /task\.newPage\(\)/);
         return true;
       },
@@ -8032,10 +11024,12 @@ test("screenshot stops a pending navigation when the Page never answers its rend
   await withFixture(async (fixture) => {
     const baseCdp = fixture.services.cdp;
     let held = true;
+    let navigationPending = false;
     const stops = [];
     const task = taskForRound(fixture, "round-a", {
       async screenshot(path, options, sessionId) {
         if (held) {
+          navigationPending = true;
           throw new CdpRequestTimeoutError(
             "Runtime.evaluate",
             15_000,
@@ -8045,6 +11039,10 @@ test("screenshot stops a pending navigation when the Page never answers its rend
         return "/tmp/after-stop.png";
       },
       async cdp(method, params, sessionId, timeoutMs) {
+        if (held && navigationPending && method === "Runtime.evaluate") {
+          // The pending navigation suspends the renderer probe too.
+          throw new CdpRequestTimeoutError(method, timeoutMs, sessionId);
+        }
         if (method === "Page.stopLoading") {
           stops.push({ sessionId, timeoutMs });
           held = false;
@@ -8111,6 +11109,156 @@ test("a screenshot capture timeout reports EGO_PAGE_UNRESPONSIVE naming Page.cap
         return true;
       },
     );
+  });
+});
+
+test("a screenshot of a committed Page that has not rendered yet does not stop its loading", async () => {
+  await withFixture(async (fixture) => {
+    const baseCdp = fixture.services.cdp;
+    const stops = [];
+    const probes = [];
+    const task = taskForRound(fixture, "round-a", {
+      async screenshot(path, options, sessionId) {
+        // A render-blocking stylesheet holds back the frame the capture waits
+        // for, while the committed document still answers JavaScript.
+        throw new CdpRequestTimeoutError(
+          "Page.captureScreenshot",
+          15_000,
+          sessionId,
+        );
+      },
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Page.stopLoading") stops.push({ sessionId, timeoutMs });
+        if (
+          method === "Runtime.evaluate" &&
+          params.expression === "document.readyState"
+        ) {
+          probes.push({ sessionId, timeoutMs });
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/slow-css");
+    fixture.setDocumentLifecycle({
+      readyState: "interactive",
+      domContentLoaded: true,
+    });
+    probes.length = 0;
+
+    await assert.rejects(
+      () => page.screenshot(),
+      (error) => {
+        assert.equal(error.code, "EGO_PAGE_UNRESPONSIVE");
+        assert.equal(error.method, "Page.captureScreenshot");
+        assert.equal(error.stopped, false);
+        assert.equal(error.currentUrl, undefined);
+        assert.match(
+          error.message,
+          /^Page p1 .*did not answer Page\.captureScreenshot within 15000ms, but it still answers JavaScript \(document\.readyState is "interactive"\)\. Nothing was stopped\./,
+        );
+        assert.match(error.message, /has not rendered one yet/);
+        assert.match(error.message, /render-blocking resources/);
+        assert.match(
+          error.message,
+          /page\.waitForLoadState\(\) and retry at most once/,
+        );
+        assert.match(error.message, /canvas\.toDataURL\('image\/png'\)/);
+        assert.doesNotMatch(error.message, /not committed/);
+        return true;
+      },
+    );
+    assert.deepEqual(stops, [], "the committed document keeps loading");
+    assert.equal(probes.length, 1);
+    assert.equal(probes[0].timeoutMs, 1_000);
+  });
+});
+
+test("a screenshot still stops the navigation when the renderer probe also goes unanswered", async () => {
+  await withFixture(async (fixture) => {
+    const baseCdp = fixture.services.cdp;
+    let pending = false;
+    const stops = [];
+    const recovering = Promise.withResolvers();
+    const continueRecovery = Promise.withResolvers();
+    const order = [];
+    const task = taskForRound(fixture, "round-a", {
+      async screenshot(path, options, sessionId) {
+        pending = true;
+        throw new CdpRequestTimeoutError(
+          "Page.captureScreenshot",
+          15_000,
+          sessionId,
+        );
+      },
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (pending && method === "Runtime.evaluate") {
+          recovering.resolve();
+          await continueRecovery.promise;
+          throw new CdpRequestTimeoutError(method, timeoutMs, sessionId);
+        }
+        if (method === "Page.stopLoading") {
+          order.push("stop");
+          stops.push({ sessionId, timeoutMs });
+          pending = false;
+          return {};
+        }
+        if (method === "Page.navigate") order.push("navigate");
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/previous");
+
+    order.length = 0;
+    const shot = assert.rejects(page.screenshot(), (error) => {
+      assert.equal(error.code, "EGO_PAGE_UNRESPONSIVE");
+      assert.equal(error.stopped, true);
+      assert.match(
+        error.message,
+        /did not answer Page\.captureScreenshot within 15000ms: a main-frame navigation had started but not committed\./,
+      );
+      return true;
+    });
+    await recovering.promise;
+    const navigation = page.goto("https://example.test/next");
+    await new Promise((resolve) => setImmediate(resolve));
+    continueRecovery.resolve();
+    await Promise.all([shot, navigation]);
+    assert.equal(stops.length, 1);
+    assert.deepEqual(order, ["stop", "navigate"]);
+  });
+});
+
+test("a failed renderer probe does not stop loading unless it timed out", async () => {
+  await withFixture(async (fixture) => {
+    let stops = 0;
+    let captureFailed = false;
+    const task = taskForRound(fixture, "round-a", {
+      async screenshot(path, options, sessionId) {
+        captureFailed = true;
+        throw new CdpRequestTimeoutError(
+          "Page.captureScreenshot",
+          15_000,
+          sessionId,
+        );
+      },
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Runtime.evaluate" && captureFailed) {
+          throw new Error("Execution context was destroyed");
+        }
+        if (method === "Page.stopLoading") stops += 1;
+        return fixture.services.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/context");
+    await assert.rejects(
+      () => page.screenshot(),
+      (error) => {
+        assert.equal(error.code, "EGO_PAGE_UNRESPONSIVE");
+        assert.equal(error.stopped, false);
+        return true;
+      },
+    );
+    assert.equal(stops, 0);
   });
 });
 
@@ -8198,6 +11346,7 @@ test("evaluate stops a pending navigation when the Page never answers", async ()
           error.message,
           /^page\.evaluate on Page p1 timed out after \d+ms: a main-frame navigation had started but not committed, so the Page answered nothing\. It was stopped once that wait ran out, so the Page answers again and shows https:\/\/example\.test\/previous; the evaluation may still run late/,
         );
+        assert.match(error.message, /Reload or close the Page when/);
         assert.match(error.message, /page\.goto\(url, \{ timeout \}\)/);
         return true;
       },
@@ -8277,5 +11426,191 @@ test("snapshot describes a Page that stops answering after the first document ch
       },
     );
     assert.equal(calls, 2, "the second frame discovery is the one that failed");
+  });
+});
+
+test("concurrent newPage calls cannot both take the last budget slot", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a", { pageBudget: 2 });
+    await openTestPage(task, "https://example.test/one");
+
+    const results = await Promise.allSettled([task.newPage(), task.newPage()]);
+
+    assert.deepEqual(results.map((result) => result.status).sort(), [
+      "fulfilled",
+      "rejected",
+    ]);
+    assert.match(
+      String(results.find((result) => result.status === "rejected").reason),
+      /Page budget reached/,
+    );
+  });
+});
+
+test("a navigation's receipt leaves out tabs another Page opened meanwhile", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const source = await openTestPage(task, "https://example.test/source");
+    const other = await openTestPage(task, "https://example.test/other");
+    const navigate = fixture.services.cdp;
+    const navigating = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Page.navigate" && params.url.includes("next")) {
+          // While p1 navigates, p2 opens a popup.
+          fixture.addExternalTab(
+            "target-from-other",
+            "https://example.test/pop",
+            {
+              openerId: other.targetId,
+            },
+          );
+          fixture.emitBrowserEvent("Target.targetCreated", {
+            targetInfo: {
+              targetId: "target-from-other",
+              type: "page",
+              url: "https://example.test/pop",
+              openerId: other.targetId,
+            },
+          });
+        }
+        return navigate(method, params, sessionId, timeoutMs);
+      },
+    });
+
+    const receipt = await navigating
+      .page(source.label)
+      .goto("https://example.test/next");
+
+    assert.equal(receipt.popups, undefined, "p2's popup is not p1's");
+  });
+});
+
+test("Page actions retry when a navigation invalidates an execution context before input", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-context-retry");
+    const page = await openTestPage(task, "https://example.test/form");
+    const baseCdp = fixture.services.cdp;
+    let lostOnce = false;
+    const wrapped = taskForRound(fixture, "round-context-retry", {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Runtime.evaluate" && !lostOnce) {
+          lostOnce = true;
+          throw new Error("Cannot find context with specified id");
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    });
+
+    await wrapped.page(page.label).click("#submit");
+    assert.equal(lostOnce, true);
+    assert.ok(
+      fixture.calls.some(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Input.dispatchMouseEvent" &&
+          params?.type === "mousePressed",
+      ),
+      "click retries after context loss and dispatches mouse input",
+    );
+  });
+});
+
+test("Page.goto suggests switching sources after repeated timeouts to the same host and resets on success", async () => {
+  await withFixture(async (fixture) => {
+    const baseCdp = fixture.services.cdp;
+    let shouldStall = true;
+    const baseOverrides = {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Page.navigate" && shouldStall) {
+          return { frameId: "frame-1", loaderId: "loader-stalled" };
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    };
+    const task1 = taskForRound(fixture, "round-1", baseOverrides);
+    const page = await task1.newPage();
+
+    // First timeout on slow.test: no repeated-host hint yet.
+    await assert.rejects(
+      () => page.goto("https://slow.test/first", { timeout: 25 }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.doesNotMatch(error.message, /times in a row/);
+        return true;
+      },
+    );
+
+    // Second consecutive timeout on the same host in a new round: hint appears.
+    const task2 = taskForRound(fixture, "round-2", baseOverrides);
+    await assert.rejects(
+      () =>
+        task2.page(page.label).goto("https://slow.test/second", {
+          timeout: 25,
+        }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.match(
+          error.message,
+          /slow\.test has timed out 2 times in a row; try another source or report the site as unavailable instead of retrying\./,
+        );
+        return true;
+      },
+    );
+
+    // Different host tracks independently (first timeout has no hint).
+    await assert.rejects(
+      () =>
+        task2.page(page.label).goto("https://other.test/page", {
+          timeout: 25,
+        }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.doesNotMatch(error.message, /times in a row/);
+        return true;
+      },
+    );
+
+    // Phase 1 timeout (before Page.navigate is sent) does not increment host count.
+    let now = 1_000;
+    const phase1Task = taskForRound(fixture, "round-phase1", {
+      ...baseOverrides,
+      now: () => now,
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Target.activateTarget") {
+          now += 100;
+        }
+        return baseOverrides.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    await assert.rejects(
+      () =>
+        phase1Task.page(page.label).goto("https://other.test/queued", {
+          timeout: 25,
+        }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.equal(error.navigateSent, false);
+        assert.doesNotMatch(error.message, /times in a row/);
+        return true;
+      },
+    );
+
+    // A successful navigation to slow.test clears its consecutive timeout counter.
+    shouldStall = false;
+    await task2.page(page.label).goto("https://slow.test/recovered", {
+      timeout: 500,
+    });
+    shouldStall = true;
+    await assert.rejects(
+      () =>
+        task2.page(page.label).goto("https://slow.test/again", {
+          timeout: 25,
+        }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.doesNotMatch(error.message, /times in a row/);
+        return true;
+      },
+    );
   });
 });

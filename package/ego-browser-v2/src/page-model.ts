@@ -14,6 +14,7 @@ import {
   isPageUnresponsiveError,
   PageUnresponsiveError,
   isBrowserRuntime,
+  isExecutionContextLostError,
   isPageDialogOpenedError,
   isSessionLostError,
   networkActivity,
@@ -33,6 +34,7 @@ import {
   snapshotRaw,
   type CaptureScreenshotOptions,
   type SnapshotOptions,
+  type SnapshotSessions,
 } from "./driver/observe.js";
 import {
   clickPointInPage,
@@ -74,6 +76,7 @@ import {
   type PageKeyboardTypeOptions,
 } from "./driver/page-keyboard.js";
 import {
+  PageNavigationTimeoutError,
   isTransientElementError,
   navigateInPage,
   reloadInPage,
@@ -86,13 +89,18 @@ import {
   type PageWaitForSelectorOptions,
   type PageWaitForURLOptions,
 } from "./driver/page-waits.js";
-import { ElementResolutionError } from "./element-resolver.js";
+import {
+  ElementResolutionError,
+  resolveElementBackendNode,
+} from "./element-resolver.js";
 import { invokeEgo, probeAgentControl } from "./ego-errors.js";
+import { runtimeStateDir } from "./env.js";
 import {
   withPage as defaultWithPage,
   withSpace as defaultWithSpace,
   type PageExecutionContext,
   type WithPageOptions,
+  type WithSpaceOptions,
 } from "./native-gate.js";
 import {
   PageLedgerStore,
@@ -112,6 +120,7 @@ import {
 } from "./snapshot-result.js";
 import {
   clearSpacePageNotices,
+  firstNoticeThisRound,
   forgetPageNotice,
   markPageObserved,
   peekUnhandledPageNotices,
@@ -121,6 +130,15 @@ import {
   type UnhandledPageNotice,
 } from "./page-discovery.js";
 import { bufferOutput } from "./output-sink.js";
+import {
+  addRoundStatusPage,
+  forgetRoundSpaceStatus,
+  recordRoundSpaceStatus,
+  removeRoundStatusPage,
+  sortPages,
+  touchRoundSpace,
+  type RoundSpaceStatus,
+} from "./round-status.js";
 import {
   publicApiEntry,
   validatePublicApiOptions,
@@ -164,6 +182,9 @@ function isRetryableResolutionError(
 ): error is Error {
   if (isTransientElementError(error)) {
     return !error.message.startsWith("Unknown ref:");
+  }
+  if (isExecutionContextLostError(error)) {
+    return true;
   }
   return (
     isSessionLostError(error) &&
@@ -334,7 +355,7 @@ type PageGotoOptions = {
 
 type PageReloadOptions = Pick<PageGotoOptions, "timeout" | "waitUntil">;
 
-type PageSnapshotOptions = Omit<SnapshotOptions, "root"> & {
+type PageSnapshotOptions = Omit<SnapshotOptions, "root" | "frameId"> & {
   root?: string;
 };
 
@@ -371,6 +392,8 @@ export type TaskFinishReceipt = {
 type PageWaitForFileChooserOptions = {
   timeout?: number;
 };
+
+type PageLoadState = "domcontentloaded" | "load" | "networkidle";
 
 type PageWaitForEventOptions = {
   timeout?: number;
@@ -437,6 +460,7 @@ type OperationGate = {
   withSpace<T>(
     spaceId: number,
     operation: (scope: SpaceScope) => T | Promise<T>,
+    options?: WithSpaceOptions,
   ): Promise<T>;
   withPage<T>(
     page: PageTarget,
@@ -448,16 +472,12 @@ type OperationGate = {
 type LedgerPort = {
   read(spaceId: number): Promise<PageLedger>;
   discard(spaceId: number): Promise<void>;
-  retainForUser(spaceId: number, targetIds: string[]): Promise<void>;
+  retainForUser(spaceId: number): Promise<void>;
   initializeCreatedSpace(
     spaceId: number,
     targetId: string,
   ): Promise<ManagedPage>;
-  addPage(
-    spaceId: number,
-    targetId: string,
-    options?: { as?: string; openedBy?: PageOrigin },
-  ): Promise<ManagedPage>;
+  addPage: PageLedgerStore["addPage"];
   getPage(spaceId: number, label: string): Promise<ManagedPage>;
   setPageRefs(
     spaceId: number,
@@ -465,7 +485,6 @@ type LedgerPort = {
     refs: PageRefState,
   ): Promise<void>;
   closePage(spaceId: number, label: string): Promise<ManagedPage>;
-  releasePage(spaceId: number, label: string): Promise<ManagedPage>;
   keepUnmanaged(
     spaceId: number,
     targetId: string,
@@ -476,7 +495,16 @@ type LedgerPort = {
   reconcile(
     spaceId: number,
     liveTargetIds: Iterable<string>,
-    options?: { autoAdoptNew?: boolean; afterUserControl?: boolean },
+    options?: {
+      assignLabels?: boolean;
+      afterUserControl?: boolean;
+      completeInventory?: boolean;
+      browserLiveTargetIds?: ReadonlySet<string>;
+      confirmedClosedTargetIds?: ReadonlySet<string>;
+      blankTargetIds?: Iterable<string>;
+      signal?: AbortSignal;
+      before?: PageLedger;
+    },
   ): Promise<PageLedger>;
 };
 
@@ -488,16 +516,36 @@ type RuntimeTab = {
   openerId?: string;
 };
 
+type RuntimeTabInventory = RuntimeTab[] & {
+  verifiedScope?: boolean;
+  retainLastTab?: boolean;
+};
+type PageClosePolicy = "replace-last" | "keep-last" | "allow-last";
+type CreatedTab = { targetId: string; created?: boolean };
+type FinishCloseGuard = {
+  spaceId: number;
+  targetIds: string[];
+  blankTargetIds: string[];
+};
+
 type PageModelServices = {
   ledger: LedgerPort;
   pageRefs: PageRefRegistry;
   gate: OperationGate;
-  createTab(url: string): Promise<string>;
-  listTabs(): Promise<RuntimeTab[]>;
+  createTab(url: string): Promise<string | CreatedTab>;
+  listTabs(): Promise<RuntimeTabInventory>;
+  browserTabIds(): Promise<ReadonlySet<string> | undefined>;
+  browserTargetClosed(targetId: string): Promise<boolean>;
   probeAgentControl(): Promise<boolean>;
+  /**
+   * Native ownership: `null` when the listing omits the space, `undefined`
+   * when the listing itself is unavailable.
+   */
+  taskSpaceOwnership?(spaceId: number): Promise<string | null | undefined>;
   handOffTaskSpace(): Promise<void>;
   completeTaskSpace(): Promise<void>;
   closeTaskSpace(): Promise<void>;
+  closeTaskSpaceIfUnchanged(guard: FinishCloseGuard): Promise<boolean>;
   cdp(
     method: string,
     params?: Record<string, unknown>,
@@ -510,7 +558,10 @@ type PageModelServices = {
     content: PageClipboardContent,
     action: () => Promise<T>,
   ): Promise<T>;
-  snapshot(options?: SnapshotOptions): Promise<any>;
+  snapshot(
+    options?: SnapshotOptions,
+    getSessions?: () => Promise<SnapshotSessions>,
+  ): Promise<any>;
   screenshot(
     path: string | undefined,
     options: CaptureScreenshotOptions,
@@ -562,6 +613,8 @@ type PageModelServices = {
   sleep(ms: number): Promise<void>;
   platform: string;
   pageBudget: number;
+  /** Consecutive navigation timeouts keyed by `${spaceId}\0${host}` across rounds. */
+  hostNavigationTimeouts?: Map<string, number>;
 };
 
 export type TabInventoryItem = {
@@ -637,6 +690,10 @@ const PAGE_UNRESPONSIVE_URL_TIMEOUT_MS = 1_000;
 // Page.stopLoading is answered by the browser process; the frame-tree read
 // afterwards is what shows whether the renderer answers again.
 const PAGE_UNRESPONSIVE_STOP_TIMEOUT_MS = 1_000;
+// A pending main-frame navigation suspends Runtime.evaluate along with every
+// other renderer command, so an answer within this budget shows the document
+// has committed and the timed-out command waits on something else.
+const PAGE_UNRESPONSIVE_PROBE_TIMEOUT_MS = 1_000;
 // The native tab list can lag the CDP target event by a few milliseconds.
 const POPUP_TAB_LIST_RETRIES = 10;
 const POPUP_TAB_LIST_RETRY_MS = 20;
@@ -891,7 +948,73 @@ const captureUserBoundaryToken = Symbol("captureUserBoundary");
 const initializeTaskSpaceToken = Symbol("initializeTaskSpace");
 const initializeCreatedSpaceToken = Symbol("initializeCreatedSpace");
 const rollbackCreatedTaskSpaceToken = Symbol("rollbackCreatedTaskSpace");
+const legacyHandoffToken = Symbol("legacyHandoff");
+const legacyFinishToken = Symbol("legacyFinish");
+const closePageWithPolicyToken = Symbol("closePageWithPolicy");
 const describeMissingPageToken = Symbol("describeMissingPage");
+const assertPageTaskOpenToken = Symbol("assertPageTaskOpen");
+const finishedTaskToken = Symbol("finishedTask");
+const taskSignalToken = Symbol("taskSignal");
+const taskInterceptionsToken = Symbol("taskInterceptions");
+const taskControlSignalToken = Symbol("taskControlSignal");
+const touchRoundToken = Symbol("touchRound");
+type UserBoundary = {
+  captured: boolean;
+  page?: Page | UnmanagedPage;
+  persist?: () => Promise<void>;
+};
+type TaskLifetime = {
+  operations: AbortController;
+  control: AbortController;
+  interceptions: Set<ReleaseInterception>;
+  userBoundary?: UserBoundary;
+};
+type ReleaseInterception = (reason?: Error) => Promise<void>;
+type TaskAuthority = {
+  lifetime: TaskLifetime;
+  version: number;
+  repair?: "retain" | "discard";
+};
+const taskAuthorities = new WeakMap<
+  OperationGate,
+  Map<number, TaskAuthority>
+>();
+
+function newTaskLifetime(): TaskLifetime {
+  return {
+    operations: new AbortController(),
+    control: new AbortController(),
+    interceptions: new Set(),
+  };
+}
+
+function trackInterception(
+  active: Set<ReleaseInterception>,
+  interception: Pick<FileChooserInterception, "dispose">,
+): ReleaseInterception {
+  let pending: Promise<void> | undefined;
+  const release: ReleaseInterception = (reason) => {
+    if (!active.has(release)) return Promise.resolve();
+    return (pending ??= Promise.resolve()
+      .then(() => interception.dispose(reason))
+      .then(() => {
+        active.delete(release);
+      })
+      .finally(() => {
+        pending = undefined;
+      }));
+  };
+  active.add(release);
+  return release;
+}
+/** Gate mode for work that may run alongside other Pages of the same space. */
+const SHARED = { mode: "shared" } as const;
+
+/** Print a compatibility notice once per round. */
+function deprecationNotice(key: string, message: string): void {
+  if (!firstNoticeThisRound(`deprecated:${key}`)) return;
+  bufferOutput(`[ego-browser] ${message}\n`);
+}
 
 const defaultGate: OperationGate = {
   withSpace: defaultWithSpace,
@@ -905,17 +1028,67 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     const result = await invokeEgo("task.newPage", () =>
       browserEgo().createTab(url),
     );
-    const targetId = result?.targetId || result?.result?.targetId;
+    const targetId =
+      typeof result === "string"
+        ? result
+        : result?.targetId || result?.result?.targetId;
     if (typeof targetId !== "string" || targetId.length === 0) {
       throw new Error("task.newPage returned no targetId");
     }
-    return targetId;
+    return {
+      targetId,
+      created: result?.created ?? result?.result?.created,
+    };
   },
   async listTabs() {
     const result = await invokeEgo("task.listTabs", () =>
       browserEgo().listTabs(),
     );
-    return result?.tabs || result?.targetInfos || [];
+    // The Linux legacy nav surface may fall back to browser-wide tabs when
+    // the selected space's targets disappear. That is not a Page inventory.
+    const tabs: RuntimeTabInventory =
+      result?.scopeFallback === true
+        ? []
+        : [...(result?.tabs || result?.targetInfos || [])];
+    if (typeof result?.verifiedScope === "boolean") {
+      tabs.verifiedScope = result.verifiedScope;
+    }
+    if (result?.retainLastTab === true) tabs.retainLastTab = true;
+    return tabs;
+  },
+  async browserTabIds() {
+    try {
+      const { result } = await browserCdp(
+        "Target.getTargets",
+        { filter: [{ type: "page" }] },
+        undefined,
+        750,
+      );
+      const targets = result?.targetInfos;
+      if (
+        !Array.isArray(targets) ||
+        targets.some(
+          (target) =>
+            target?.type !== "page" || typeof target.targetId !== "string",
+        )
+      )
+        return undefined;
+      return new Set(targets.map((target) => target.targetId));
+    } catch {
+      // A detached or unsupported browser connection cannot prove closure.
+      return undefined;
+    }
+  },
+  async browserTargetClosed(targetId) {
+    try {
+      await browserCdp("Target.getTargetInfo", { targetId }, undefined, 750);
+      return false;
+    } catch (error) {
+      return (
+        error instanceof Error &&
+        error.message === "No target with given id found"
+      );
+    }
   },
   async probeAgentControl() {
     // Do not route this through invokeEgo: observing user control is the
@@ -923,6 +1096,15 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     return probeAgentControl(() =>
       browserEgo().snapshot({ maxResultLength: 1 }),
     );
+  },
+  async taskSpaceOwnership(spaceId) {
+    // Read-only and deliberately outside invokeEgo: the round is already over,
+    // so a failure here must not become a hard stop.
+    const result = await browserEgo().listTaskSpaces();
+    const spaces = result?.taskSpaces;
+    if (!Array.isArray(spaces)) return undefined;
+    const space = spaces.find((item) => item?.id === spaceId);
+    return space ? (space.ownership ?? undefined) : null;
   },
   async handOffTaskSpace() {
     const ego = browserEgo();
@@ -944,6 +1126,19 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
       throw new Error("task.close requires ego.closeTaskSpace");
     }
     await invokeEgo("task.close", () => ego.closeTaskSpace());
+  },
+  async closeTaskSpaceIfUnchanged(guard) {
+    const ego = browserEgo();
+    if (typeof ego.closeTaskSpaceIfUnchanged !== "function") return false;
+    const result = await invokeEgo("task.finish", () =>
+      ego.closeTaskSpaceIfUnchanged(guard),
+    );
+    if (result?.closed !== true) {
+      throw new Error(
+        "Task space tabs or ownership changed; inspect the space before retrying finish.",
+      );
+    }
+    return true;
   },
   async cdp(method, params = {}, sessionId, timeoutMs) {
     const response = await browserCdp(method, params, sessionId, timeoutMs);
@@ -998,36 +1193,77 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
   get platform() {
     return state.platform;
   },
+  hostNavigationTimeouts: new Map<string, number>(),
 };
 
-/**
- * Create a TaskSpace object around a resolved native task-space descriptor.
- * The helper layer owns name/id resolution; this layer owns page identity and
- * routes every browser operation through the native operation gate.
- */
+/** Legacy native hosts may implicitly destroy a space when its last tab closes. */
+async function mayCloseLegacyLastTab(
+  services: PageModelServices,
+  spaceId: number,
+  tabs: RuntimeTabInventory,
+  targetId: string,
+): Promise<boolean> {
+  if (tabs.verifiedScope !== undefined || tabs.retainLastTab) return false;
+  const browserIds = await services.browserTabIds();
+  return (
+    browserIds?.size === 1 &&
+    browserIds.has(targetId) &&
+    (await services.taskSpaceOwnership?.(spaceId)) === "agent"
+  );
+}
+
+let controlVersion = 0;
+type LookupBoundary = number | { verifiedAt: number };
+
+/** Snapshot before native lookup so its result cannot cross a control boundary. */
+export function taskSpaceLookupVersion(): number {
+  return controlVersion;
+}
+
+export function assertTaskSpaceLookupVersion(
+  spaceId: number,
+  observed: number,
+  gate = baseDefaultServices.gate,
+): void {
+  if ((taskAuthorities.get(gate)?.get(spaceId)?.version ?? 0) > observed) {
+    throw new Error(
+      `task space ${spaceId} changed control during lookup; resolve it again`,
+    );
+  }
+}
+
 export function createTaskSpaceHandle(
   descriptor: TaskSpaceDescriptor,
   overrides: Partial<PageModelServices> = {},
+  boundary: LookupBoundary = controlVersion,
 ): TaskSpace {
   if (!descriptor || !Number.isInteger(descriptor.id)) {
     throw new TypeError("TaskSpace requires a numeric id");
   }
-  // Ego Lite imports the SDK before it evaluates the submitted script. Resolve
+  // ego lite imports the SDK before it evaluates the submitted script. Resolve
   // environment-backed settings lazily so SDK callers can configure a round
   // before their first taskSpace() call.
-  defaultLedger ||= new PageLedgerStore({
-    browserInstanceId: runtimeInstanceId,
-  });
+  let ledger = overrides.ledger;
+  if (!ledger) {
+    const rootDir = runtimeStateDir();
+    if (defaultLedger?.rootDir !== rootDir) {
+      defaultLedger = new PageLedgerStore({
+        rootDir,
+        browserInstanceId: runtimeInstanceId,
+      });
+    }
+    ledger = defaultLedger;
+  }
   const services = {
     ...baseDefaultServices,
-    ledger: defaultLedger,
+    ledger,
     pageBudget: configuredPageBudget(),
     ...overrides,
   };
   if (!Number.isInteger(services.pageBudget) || services.pageBudget < 1) {
     throw new TypeError("pageBudget must be a positive integer");
   }
-  return new TaskSpace(descriptor, services);
+  return new TaskSpace(descriptor, services, boundary);
 }
 
 /**
@@ -1036,8 +1272,12 @@ export function createTaskSpaceHandle(
  */
 export async function captureTaskSpaceUserBoundary(
   task: TaskSpace,
+  options?: { pendingOnly?: boolean },
 ): Promise<void> {
-  await task.captureUserBoundary(captureUserBoundaryToken);
+  await task.captureUserBoundary(
+    captureUserBoundaryToken,
+    options?.pendingOnly,
+  );
 }
 
 /** Initialize Page state and round-local discovery before exposing a TaskSpace. */
@@ -1051,9 +1291,34 @@ export async function initializeTaskSpaceHandle(
   await task.initializeBackgroundPageDiscovery(initializeTaskSpaceToken);
 }
 
+/**
+ * Count a control-boundary call (claim, takeover) as operating the space in
+ * this round's status line, even when the script does nothing else with it.
+ */
+export function touchTaskSpaceForRound(task: TaskSpace): void {
+  forgetRoundSpaceStatus(task.spaceId);
+  task[touchRoundToken]();
+}
+
 /** Close a newly created space whose Page-model initialization did not commit. */
 export async function rollbackCreatedTaskSpace(task: TaskSpace): Promise<void> {
   await task[rollbackCreatedTaskSpaceToken]();
+}
+
+/** Legacy lifecycle helpers already hold the exclusive native selection lease. */
+export function legacyTaskSpaceHandoff(
+  task: TaskSpace,
+  handOff: () => Promise<unknown>,
+) {
+  return task[legacyHandoffToken](handOff);
+}
+
+export function legacyTaskSpaceFinish(
+  task: TaskSpace,
+  keep: boolean,
+  finish: () => Promise<unknown>,
+) {
+  return task[legacyFinishToken](keep, finish);
 }
 
 class TaskSpace {
@@ -1061,22 +1326,80 @@ class TaskSpace {
   readonly id: number;
   readonly name: string;
   readonly createdBy?: string;
-  readonly ownership?: string;
+  #ownership?: string;
   readonly recentTabTitles?: string[];
   readonly #services: PageModelServices;
   #userPage?: Page | UnmanagedPage;
+  /** Labels requested through the legacy adopt(page, { as }) in this process. */
+  readonly #legacyLabels = new Map<string, string>();
   #stopBrowserEvents?: () => void;
   #backgroundDiscoveryInitialized = false;
-  #finished = false;
+  readonly #authority: TaskAuthority;
+  readonly #lifetime: TaskLifetime;
+  #initialBoundary?: UserBoundary;
+  #control: AbortSignal;
 
-  constructor(descriptor: TaskSpaceDescriptor, services: PageModelServices) {
+  constructor(
+    descriptor: TaskSpaceDescriptor,
+    services: PageModelServices,
+    boundary: LookupBoundary,
+  ) {
     this.taskId = descriptor.taskId;
     this.id = descriptor.id;
     this.name = descriptor.name;
     this.createdBy = descriptor.createdBy;
-    this.ownership = descriptor.ownership;
+    this.#ownership = descriptor.ownership;
+    // Keep ownership in the serialized descriptor as well as on the handle.
+    Object.defineProperty(this, "ownership", {
+      enumerable: true,
+      get: () => this.#ownership,
+    });
     this.recentTabTitles = descriptor.recentTabTitles;
     this.#services = services;
+    const verified = typeof boundary !== "number";
+    assertTaskSpaceLookupVersion(
+      this.id,
+      verified ? boundary.verifiedAt : boundary,
+      services.gate,
+    );
+    let authorities = taskAuthorities.get(services.gate);
+    if (!authorities)
+      taskAuthorities.set(services.gate, (authorities = new Map()));
+    let authority = authorities.get(this.id);
+    if (!authority) {
+      authority = { lifetime: newTaskLifetime(), version: 0 };
+      authorities.set(this.id, authority);
+    } else if (verified && authority.lifetime.operations.signal.aborted) {
+      authority.lifetime = {
+        ...newTaskLifetime(),
+        // A failed cleanup stays owed even if native control was reclaimed.
+        interceptions: authority.lifetime.interceptions,
+      };
+      authority.version = ++controlVersion;
+    }
+    this.#authority = authority;
+    this.#lifetime = authority.lifetime;
+    const userControl = new Error(
+      `task space ${this.id} is under user control; wait for control`,
+    );
+    if (descriptor.ownership === "agentDelegatedToUser") {
+      this.#markUserBoundary(userControl);
+    }
+    this.#initialBoundary = this.#lifetime.userBoundary;
+    this.#control =
+      descriptor.ownership === "user"
+        ? AbortSignal.abort(
+            new Error(
+              `task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${this.spaceId}) before using its Pages`,
+            ),
+          )
+        : this.#lifetime.userBoundary?.captured === false
+          ? AbortSignal.abort(userControl)
+          : this.#lifetime.control.signal;
+  }
+
+  get ownership(): string | undefined {
+    return this.#ownership;
   }
 
   /** Stable task-space identifier. `id` remains as a compatibility alias. */
@@ -1085,12 +1408,128 @@ class TaskSpace {
   }
 
   page(label: string): Page {
-    return new Page(this, label, this.#services);
+    return new Page(
+      this,
+      this.#legacyLabels.get(label) ?? label,
+      this.#services,
+    );
+  }
+
+  async #withOpenSpace<T>(
+    operation: () => T | Promise<T>,
+    options?: WithSpaceOptions,
+  ): Promise<T> {
+    const signal = this[taskControlSignalToken];
+    signal.throwIfAborted();
+    return this.#services.gate.withSpace(
+      this.id,
+      () => {
+        signal.throwIfAborted();
+        this[touchRoundToken]();
+        return operation();
+      },
+      { ...options, signal },
+    );
+  }
+
+  /** Whether finish() ended this handle's task. Internal. */
+  get [finishedTaskToken](): boolean {
+    return this[taskSignalToken].aborted;
+  }
+
+  get [taskSignalToken](): AbortSignal {
+    return this.#lifetime.operations.signal;
+  }
+
+  get [taskInterceptionsToken](): Set<ReleaseInterception> {
+    return this.#lifetime.interceptions;
+  }
+
+  get [taskControlSignalToken](): AbortSignal {
+    return AbortSignal.any([this[taskSignalToken], this.#control]);
+  }
+
+  /** List this space in the round-end status line. Internal. */
+  [touchRoundToken](): void {
+    touchRoundSpace(this.id, this.name ?? "", (signal) =>
+      this.#roundStatus(signal),
+    );
   }
 
   /** The tab active at the most recent claim/takeover boundary, if any. */
   userPage(): Page | UnmanagedPage | undefined {
+    this[taskControlSignalToken].throwIfAborted();
+    this[touchRoundToken]();
     return this.#userPage;
+  }
+
+  async #statusWithoutTabs(
+    deadline?: AbortSignal,
+  ): Promise<RoundSpaceStatus | undefined> {
+    const observed = this.#authority.version;
+    const ownership = this.#services.taskSpaceOwnership
+      ? await this.#services.taskSpaceOwnership(this.id)
+      : this.ownership;
+    deadline?.throwIfAborted();
+    // listTaskSpaces can temporarily omit a live space. Report uncertainty
+    // without revoking handles or scheduling removal of its ledger.
+    if (ownership === "user") {
+      if (observed === this.#authority.version && !this[finishedTaskToken]) {
+        this.#revokeLifetime(true);
+        await this.#disposeInterceptions();
+      }
+      return { state: "finished", pages: null };
+    }
+    if (ownership === "agentDelegatedToUser") {
+      if (observed === this.#authority.version && !this[finishedTaskToken]) {
+        await this.#observeUserControl();
+      }
+      return { state: "user_control", pages: null };
+    }
+    if (ownership !== "agent")
+      throw new Error("could not verify space ownership");
+  }
+
+  /**
+   * Never read tabs under user control. Check before queuing (so we do not
+   * select a space the user already controls) and again after acquiring it.
+   */
+  async #roundStatus(deadline: AbortSignal): Promise<RoundSpaceStatus> {
+    const status = await this.#statusWithoutTabs(deadline);
+    if (status) return status;
+    const signal = AbortSignal.any([deadline, this[taskControlSignalToken]]);
+    signal.throwIfAborted();
+    return this.#services.gate.withSpace(
+      this.id,
+      async () => {
+        signal.throwIfAborted();
+        const before = await this.#readPageInventory();
+        signal.throwIfAborted();
+        const beforeTabs = await this.#statusWithoutTabs(deadline);
+        if (beforeTabs) return beforeTabs;
+        signal.throwIfAborted();
+        const tabs = await this.#services.listTabs();
+        signal.throwIfAborted();
+        const afterTabs = await this.#statusWithoutTabs(deadline);
+        if (afterTabs) return afterTabs;
+        signal.throwIfAborted();
+        this.#assertInventoryScope(tabs);
+        if (before && !before.initialized) {
+          // Reconciling would set the control baseline and turn tabs opened
+          // later into agent Pages. Report the labeled Pages read-only instead.
+          return readyRoundStatus(before, tabs);
+        }
+        const { ledger } = await this.#reconcilePageInventory(
+          before,
+          tabs,
+          signal,
+        );
+        return readyRoundStatus(ledger, tabs);
+      },
+      // Exclusive: reconciling with a tab list read before a parallel
+      // navigation registered its popup would delete that popup's label.
+      { signal },
+    );
   }
 
   async initializeCreatedSpace(token: symbol): Promise<void> {
@@ -1100,7 +1539,9 @@ class TaskSpace {
     if (this.ownership !== "agent") {
       throw new Error("only a newly created Agent TaskSpace can initialize p1");
     }
-    await this.#services.gate.withSpace(this.id, async () => {
+    this[touchRoundToken]();
+    await this.#withOpenSpace(async () => {
+      await this.#repairTerminalLedger();
       const targetId = await this.#waitForCreatedSpaceTab();
       const page = await this.#services.ledger.initializeCreatedSpace(
         this.id,
@@ -1153,50 +1594,178 @@ class TaskSpace {
       return;
     }
     this.#backgroundDiscoveryInitialized = true;
-    this.#stopBrowserEvents = this.#services.subscribeBrowserEvents((event) => {
-      this.#handleBrowserEvent(event);
-    });
+    const signal = this.#control;
+    if (signal.aborted || this[finishedTaskToken]) return;
+    signal.addEventListener(
+      "abort",
+      () => this.#stopBackgroundPageDiscovery(),
+      {
+        once: true,
+      },
+    );
 
-    // Subscribe before enabling discovery so a target created during setup
-    // cannot fall into the gap between the initial inventory and the callback.
     try {
-      await this.#services.gate.withSpace(this.id, async () => {
-        await this.#services.ensureTargetDiscovery(this.id);
-        await this.#recoverExistingChildPages();
-      });
+      await this.#services.gate.withSpace(
+        this.id,
+        async () => {
+          signal.throwIfAborted();
+          if (await this.#statusWithoutTabs()) return;
+          // Enabling discovery emits creation events for *existing* targets.
+          // Observe only after that enumeration; a tab seen on startup has
+          // unknown provenance even if it happens to show an SDK Page as opener.
+          if (!(await this.#services.ensureTargetDiscovery(this.id))) return;
+          signal.throwIfAborted();
+          this.#stopBrowserEvents = this.#services.subscribeBrowserEvents(
+            (event) => {
+              this.#handleBrowserEvent(event, signal);
+            },
+          );
+        },
+        { signal },
+      );
     } catch {
       // Background discovery is an observation aid. Existing action receipts
       // and task.tabs() reconciliation remain the correctness fallback.
     }
   }
 
-  async captureUserBoundary(token: symbol): Promise<void> {
+  async captureUserBoundary(token: symbol, pendingOnly = false): Promise<void> {
     if (token !== captureUserBoundaryToken) {
       throw new TypeError(
         "the user-page boundary is captured automatically by claim/takeover",
       );
     }
-    await this.#services.gate.withSpace(this.id, async () => {
-      const tabs = await this.#services.listTabs();
-      if (tabs.length === 0) {
-        this.#userPage = undefined;
-        return;
-      }
-      const ledger = await this.#services.ledger.reconcile(
+    if (pendingOnly && this.#initialBoundary?.captured !== false) {
+      this[taskControlSignalToken].throwIfAborted();
+      return;
+    }
+    if (!this.#initialBoundary && !this.#lifetime.userBoundary) {
+      this.#markUserBoundary(new Error("task control is not ready"));
+    }
+    const boundary = this.#initialBoundary ?? this.#lifetime.userBoundary!;
+    const deadline = this.#services.now() + CREATED_SPACE_TAB_TIMEOUT_MS;
+    while (true) {
+      this.#assertUnfinished();
+      const captured = await this.#services.gate.withSpace(
         this.id,
-        tabs.map((tab) => tab.targetId),
-        { autoAdoptNew: false, afterUserControl: true },
+        () => {
+          this.#assertUnfinished();
+          return this.#captureUserBoundary(boundary);
+        },
+        { signal: this[taskSignalToken] },
       );
-      const active = tabs.find((tab) => tab.active);
-      this.#userPage = active
-        ? tabInventory(this, this.#services, ledger, tabs).find(
-            (item) => item.targetId === active.targetId,
-          )?.page
-        : undefined;
-    });
+      if (captured) return;
+      const remaining = deadline - this.#services.now();
+      if (remaining <= 0) {
+        throw new Error(
+          `task space ${this.id} did not expose tabs after handback; wait for control and retry`,
+        );
+      }
+      await this.#services.sleep(Math.min(CONTROL_POLL_INTERVAL_MS, remaining));
+    }
   }
 
-  /** Return managed Page handles after reconciling the browser tab list. */
+  #markUserBoundary(reason: Error, replace = false): boolean {
+    if (!replace && this.#lifetime.userBoundary?.captured === false)
+      return false;
+    this.#lifetime.userBoundary = { captured: false };
+    this.#lifetime.control.abort(reason);
+    this.#lifetime.control = new AbortController();
+    this.#authority.version = ++controlVersion;
+    return true;
+  }
+
+  async #observeUserControl(): Promise<void> {
+    this.#markUserBoundary(
+      new Error("task space is under user control; wait for control"),
+    );
+    this.#ownership = "agentDelegatedToUser";
+    const boundary = this.#lifetime.userBoundary!;
+    if (!boundary.persist) {
+      let pending: Promise<void> | undefined;
+      boundary.persist = () =>
+        (pending ??= this.#services.ledger
+          .beginUserControl(this.spaceId)
+          .catch((error) => {
+            pending = undefined;
+            throw error;
+          }));
+    }
+    await Promise.all([boundary.persist(), this.#disposeInterceptions()]);
+  }
+
+  #acceptUserBoundary(): void {
+    this.#ownership = "agent";
+    this.#control = this.#lifetime.control.signal;
+    // Pin the original pending boundary only until this handle accepts it.
+    // A later handoff must be able to capture its new boundary.
+    this.#initialBoundary = undefined;
+  }
+
+  async #captureUserBoundary(
+    boundary = this.#lifetime.userBoundary!,
+  ): Promise<boolean> {
+    // Control came back to the agent: an earlier terminal status is stale.
+    const assertCurrent = () => {
+      this.#assertUnfinished();
+      if (this.#lifetime.userBoundary !== boundary) {
+        throw new Error("task control changed again while capturing handback");
+      }
+    };
+    assertCurrent();
+    if (boundary.captured) {
+      this.#acceptUserBoundary();
+      this.#userPage = boundary.page;
+      return true;
+    }
+    await boundary.persist?.();
+    await this.#disposeInterceptions();
+    await this.#repairTerminalLedger();
+    const before = await this.#readPageInventory();
+    const tabs = await this.#services.listTabs();
+    assertCurrent();
+    if (tabs.length === 0 || tabs.verifiedScope === false) {
+      return false;
+    }
+    let { ledger } = await this.#reconcilePageInventory(
+      before,
+      tabs,
+      undefined,
+      true,
+    );
+    const active = tabs.find((tab) => tab.active);
+    // The user left the SDK's blank anchor in front: make it an agent Page
+    // so userPage() can be navigated like any other Page.
+    if (
+      active?.url === "about:blank" &&
+      ledger.unmanagedTargets[active.targetId] === "agent" &&
+      !labelForTarget(ledger, active.targetId)
+    ) {
+      await this.#services.ledger.addPage(this.id, active.targetId, {
+        openedBy: "agent",
+      });
+      ledger = await this.#services.ledger.read(this.id);
+    }
+    assertCurrent();
+    this.#acceptUserBoundary();
+    this.#userPage = active
+      ? tabInventory(this, this.#services, ledger, tabs).find(
+          (item) => item.targetId === active.targetId,
+        )?.page
+      : undefined;
+    boundary.page = this.#userPage;
+    boundary.captured = true;
+    this.#authority.version = ++controlVersion;
+    forgetRoundSpaceStatus(this.id);
+    this[touchRoundToken]();
+    return true;
+  }
+
+  /**
+   * Return every Page in this space after reconciling the browser tab list.
+   * While the agent controls the space, every tab except the SDK's blank
+   * anchor is a Page, including tabs the user opened.
+   */
   async pages(): Promise<Page[]> {
     const tabs = await this.tabs();
     return tabs
@@ -1204,26 +1773,63 @@ class TaskSpace {
       .map((item) => item.page as Page);
   }
 
-  /** Return managed and unmanaged tabs after reconciling browser state. */
+  /**
+   * Return the full tab list after reconciling browser state: every Page with
+   * its origin and active state, plus tabs that are not Pages (the SDK's
+   * blank anchor, or new tabs while the user controls the space).
+   */
   async tabs(): Promise<TabInventoryItem[]> {
-    return this.#services.gate.withSpace(this.id, async () => {
+    // Exclusive: reconciling with a tab list read before a parallel
+    // navigation registered its popup would delete that popup's label.
+    return this.#withOpenSpace(async () => {
       const { ledger, tabs } = await this.#reconcilePages();
       return tabInventory(this, this.#services, ledger, tabs);
     });
   }
 
-  /** Wait until this space is controllable without taking control from the user. */
+  /**
+   * Wait until this space is controllable without taking control from the
+   * user. After handoff, obtain new Page handles from the resumed TaskSpace.
+   */
   async waitForControl(options: WaitForControlOptions = {}): Promise<void> {
     validatePublicApiOptions("TaskSpace.waitForControl", options);
+    if (this.ownership === "user") this.#control.throwIfAborted();
     const intervalMs = options.interval ?? CONTROL_POLL_INTERVAL_MS;
     const timeoutMs = options.timeout ?? CONTROL_WAIT_TIMEOUT_MS;
     const deadline = this.#services.now() + timeoutMs;
 
     while (true) {
-      const available = await this.#services.gate.withSpace(this.id, () =>
-        this.#services.probeAgentControl(),
+      this.#assertUnfinished();
+      const available = await this.#services.gate.withSpace(
+        this.id,
+        async () => {
+          this.#assertUnfinished();
+          if (!(await this.#services.probeAgentControl())) {
+            await this.#observeUserControl();
+            return false;
+          }
+          this.#assertUnfinished();
+          if (this.#control.aborted) {
+            if (!(await this.#captureUserBoundary())) return false;
+            this.#backgroundDiscoveryInitialized = false;
+            return "restart-discovery";
+          }
+          return true;
+        },
+        { signal: this[taskSignalToken] },
       );
-      if (available) return;
+      if (available) {
+        this[taskControlSignalToken].throwIfAborted();
+        // Control is back: an earlier user_control status no longer holds.
+        forgetRoundSpaceStatus(this.id);
+        this[touchRoundToken]();
+        if (available === "restart-discovery") {
+          await this.initializeBackgroundPageDiscovery(
+            initializeTaskSpaceToken,
+          );
+        }
+        return;
+      }
 
       const remainingMs = deadline - this.#services.now();
       if (remainingMs <= 0) {
@@ -1235,33 +1841,123 @@ class TaskSpace {
 
   /** Give control of this task space to the user while keeping Page state. */
   async handOff(): Promise<void> {
-    await this.#services.gate.withSpace(this.spaceId, async () => {
+    await this.#withOpenSpace(async () => {
       await this.#reconcilePages();
-      await this.#services.ledger.beginUserControl(this.spaceId);
-      try {
-        await this.#services.handOffTaskSpace();
-        this.#stopBackgroundPageDiscovery();
-      } catch (error) {
-        await this.#services.ledger.cancelUserControl(this.spaceId);
-        throw error;
-      }
+      await this[legacyHandoffToken](() => this.#services.handOffTaskSpace());
     });
+  }
+
+  async [legacyHandoffToken](handOff: () => Promise<unknown>): Promise<void> {
+    await this.#disposeInterceptions();
+    const alreadyPending = (await this.#readPageInventory())
+      ?.userControlPending;
+    await this.#services.ledger.beginUserControl(this.spaceId);
+    try {
+      await handOff();
+    } catch (error) {
+      if (!alreadyPending)
+        await this.#services.ledger.cancelUserControl(this.spaceId);
+      throw error;
+    }
+    this.#ownership = "agentDelegatedToUser";
+    recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
+    this.#markUserBoundary(
+      new Error(
+        `task space ${this.id} was handed off; wait for control and obtain new Pages`,
+      ),
+      true,
+    );
+  }
+
+  async [legacyFinishToken](
+    keep: boolean,
+    finish: () => Promise<unknown>,
+  ): Promise<void> {
+    await this.#disposeInterceptions();
+    await finish();
+    recordRoundSpaceStatus(
+      this.id,
+      keep
+        ? { state: "finished", pages: null }
+        : { state: "closed", pages: [] },
+    );
+    await this.#discardTerminalState({ retain: keep });
   }
 
   /** Finish the task with an explicit managed-Page retention policy. */
   async finish(options: FinishOptions): Promise<TaskFinishReceipt> {
     validatePublicApiOptions("TaskSpace.finish", options);
-    if (!Object.hasOwn(options, "keep") || options.keep === undefined) {
+    const requested = options.keep;
+    if (!Object.hasOwn(options, "keep") || requested === undefined) {
       throw new TypeError(
         "task.finish requires the keep option. Expected: await task.finish({ keep })",
       );
     }
-    return this.#services.gate.withSpace(this.spaceId, async () => {
-      const { ledger, tabs } = await this.#reconcilePages();
-      const keepLabels =
-        options.keep === "all"
-          ? new Set(Object.keys(ledger.pages))
-          : new Set(options.keep);
+    const keep = requested === "all" ? "all" : [...requested];
+    const keepsNothing = keep !== "all" && keep.length === 0;
+    return this.#withOpenSpace(async () => {
+      // Interception restoration can await native calls while the user
+      // changes tabs. Only use inventory captured after it completes.
+      await this.#disposeInterceptions();
+      if (await this.#statusWithoutTabs()) {
+        throw new Error("Task space is no longer under agent control");
+      }
+      const before = await this.#readPageInventory();
+      const tabs = await this.#services.listTabs();
+      if (tabs.length === 0) {
+        const known = ledgerTargetIds(before);
+        // A guarded close can time out before the last target vanishes. An
+        // empty inventory alone is not proof; verify the previous targets.
+        if (
+          before &&
+          !before.userControlPending &&
+          keepsNothing &&
+          tabs.verifiedScope === true &&
+          !tabs.retainLastTab &&
+          known.size > 0 &&
+          (
+            await Promise.all(
+              [...known].map((id) => this.#services.browserTargetClosed(id)),
+            )
+          ).every(Boolean) &&
+          (await this.#services.closeTaskSpaceIfUnchanged({
+            spaceId: this.spaceId,
+            targetIds: [],
+            blankTargetIds: [],
+          }))
+        ) {
+          return this.#closedReceipt(
+            Object.entries(before.pages)
+              .filter(([, page]) => page.openedBy === "agent")
+              .map(([label]) => label),
+          );
+        }
+        throw new Error(
+          `task space ${this.id} did not expose tabs; retry before finishing`,
+        );
+      }
+      const { ledger, completeInventory } = await this.#reconcilePageInventory(
+        before,
+        tabs,
+        undefined,
+        false,
+        true,
+      );
+      const visibleTargets = new Set(tabs.map((tab) => tab.targetId));
+      if (
+        !completeInventory &&
+        Object.values(ledger.pages).some(
+          (page) =>
+            page.openedBy === "agent" && !visibleTargets.has(page.targetId),
+        )
+      ) {
+        throw new Error(
+          `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
+        );
+      }
+      const keepLabels = new Set(
+        keep === "all" ? Object.keys(ledger.pages) : keep,
+      );
       for (const label of keepLabels) {
         if (!ledger.pages[label]) {
           // Reuse the ledger's permanent-label diagnostics and validate every
@@ -1273,16 +1969,15 @@ class TaskSpace {
       const managedByTarget = new Map(
         Object.values(ledger.pages).map((page) => [page.targetId, page]),
       );
+      // Only the agent's own Pages close. Pages of unknown origin (tabs the
+      // user opened, or that were open before the agent took control) stay
+      // open whatever keep says.
       const labelsToClose = Object.entries(ledger.pages)
         .filter(
           ([label, page]) =>
             page.openedBy === "agent" && !keepLabels.has(label),
         )
         .map(([label]) => label);
-      const closedManagedLabelSet = new Set(labelsToClose);
-      const keptManagedLabels = Object.keys(ledger.pages).filter(
-        (label) => !closedManagedLabelSet.has(label),
-      );
       // Unmanaged tabs the SDK opened itself (the blank anchor page.close()
       // leaves behind) belong to the agent: they are closed, not protected.
       const agentUnmanagedTargets = tabs
@@ -1298,60 +1993,131 @@ class TaskSpace {
           !managedByTarget.has(tab.targetId) &&
           !agentUnmanagedSet.has(tab.targetId),
       ).length;
-      const protectedTabCount = tabs.filter((tab) => {
-        const managed = managedByTarget.get(tab.targetId);
-        if (managed) return managed.openedBy === "unknown";
-        return !agentUnmanagedSet.has(tab.targetId);
-      }).length;
-      const keepsNothing = options.keep !== "all" && options.keep.length === 0;
-
-      if (keepsNothing && protectedTabCount === 0) {
-        await this.#services.closeTaskSpace();
-        await this.#discardTerminalState();
-        return {
+      const hasKnownProtectedTabs =
+        Object.values(ledger.pages).some((page) => page.openedBy !== "agent") ||
+        preservedUnmanagedCount > 0 ||
+        Object.values(ledger.unmanagedTargets).includes("unknown");
+      const mayHaveProtectedTabs =
+        ledger.userControlPending || hasKnownProtectedTabs;
+      const nothingLeft =
+        keepsNothing || Object.keys(ledger.pages).length === 0;
+      if (
+        nothingLeft &&
+        completeInventory &&
+        !mayHaveProtectedTabs &&
+        !tabs.retainLastTab &&
+        tabs.verifiedScope === true &&
+        (await this.#services.closeTaskSpaceIfUnchanged({
           spaceId: this.spaceId,
-          closedSpace: true,
-          keptManagedLabels: [],
-          closedManagedLabels: labelsToClose,
-          preservedUnmanagedCount,
-        };
+          targetIds: tabs.map((tab) => tab.targetId),
+          blankTargetIds: agentUnmanagedTargets,
+        }))
+      ) {
+        return this.#closedReceipt(labelsToClose);
       }
 
-      for (const label of labelsToClose) {
-        await this.page(label).close();
+      // Old hosts can end a space when its last tab closes. Only let them do
+      // so when the ledger has no known, unlisted tabs. Isolated spaces
+      // must always stay registered with their last existing tab.
+      const allowLastClose =
+        nothingLeft &&
+        completeInventory &&
+        !mayHaveProtectedTabs &&
+        tabs.verifiedScope === undefined &&
+        [...ledgerTargetIds(ledger)].every((id) => visibleTargets.has(id));
+      // When an old host cannot account for all tabs, retain the last result
+      // rather than guessing that closing it is safe or adding a blank tab.
+      const retainLegacyResult =
+        nothingLeft &&
+        tabs.verifiedScope === undefined &&
+        !completeInventory &&
+        !hasKnownProtectedTabs;
+      const closePolicy =
+        tabs.retainLastTab || retainLegacyResult
+          ? "keep-last"
+          : allowLastClose
+            ? "allow-last"
+            : "replace-last";
+      if (closePolicy === "keep-last") {
+        // Make an existing result the last candidate rather than retaining
+        // an old blank anchor or a more recently opened blank Page.
+        await this.#closeAgentUnmanagedTabs(agentUnmanagedTargets);
+        const result =
+          tabs.find(
+            (tab) => tab.active && tab.url && tab.url !== "about:blank",
+          ) ?? tabs.find((tab) => tab.url && tab.url !== "about:blank");
+        const last = labelsToClose.findIndex(
+          (label) => ledger.pages[label].targetId === result?.targetId,
+        );
+        if (last !== -1) labelsToClose.push(...labelsToClose.splice(last, 1));
       }
-      // Tabs an earlier finish() left for the user go only when this finish
-      // keeps nothing; a keep list can only name labels, so it cannot cover them.
-      const retainedEarlier = new Set(
-        keepsNothing ? [] : ledger.retainedTargets,
-      );
-      const anchorsLeftOpen = await this.#closeAgentUnmanagedTabs(
-        agentUnmanagedTargets.filter((id) => !retainedEarlier.has(id)),
-      );
-      await this.#services.completeTaskSpace();
-      await this.#discardTerminalState([
-        ...keptManagedLabels
-          .map((label) => ledger.pages[label])
-          .filter((page) => page.openedBy === "agent")
-          .map((page) => page.targetId),
-        ...agentUnmanagedTargets.filter((id) => retainedEarlier.has(id)),
-        ...anchorsLeftOpen,
-      ]);
-      if (keepsNothing) {
-        bufferOutput(
-          `[ego-browser] finish({ keep: [] }) did not close task space ${this.spaceId}: ` +
-            `${protectedTabCount} tab(s) of user or unknown origin stayed open, ` +
-            "and the space now belongs to the user.\n",
+      const closedManagedLabels: string[] = [];
+      for (const label of labelsToClose) {
+        // Canonical labels only: a legacy adopt alias must not redirect this.
+        const page = new Page(this, label, this.#services);
+        if (await page[closePageWithPolicyToken](closePolicy)) {
+          closedManagedLabels.push(label);
+        }
+      }
+      if (closePolicy !== "keep-last") {
+        await this.#closeAgentUnmanagedTabs(
+          agentUnmanagedTargets,
+          closePolicy === "allow-last",
         );
       }
+      if (
+        closePolicy === "allow-last" &&
+        (await this.#services.taskSpaceOwnership?.(this.spaceId)) === null &&
+        (
+          await Promise.all(
+            tabs.map((tab) => this.#services.browserTargetClosed(tab.targetId)),
+          )
+        ).every(Boolean)
+      ) {
+        return this.#closedReceipt(
+          closedManagedLabels,
+          preservedUnmanagedCount,
+        );
+      }
+      const closedManagedLabelSet = new Set(closedManagedLabels);
+      const keptManagedLabels = Object.keys(ledger.pages).filter(
+        (label) => !closedManagedLabelSet.has(label),
+      );
+      await this.#services.completeTaskSpace();
+      // The round-end status line reports what stayed open, user Pages
+      // marked, so finish() itself prints nothing here.
+      const kept = readyRoundStatus(ledger, tabs).pages!.filter(
+        (page) => !closedManagedLabelSet.has(page.label),
+      );
+      recordRoundSpaceStatus(this.id, {
+        state: "finished",
+        pages: kept,
+        createdByUser: this.createdBy === "user",
+      });
+      await this.#discardTerminalState({ retain: true });
       return {
         spaceId: this.spaceId,
         closedSpace: false,
         keptManagedLabels,
-        closedManagedLabels: labelsToClose,
+        closedManagedLabels,
         preservedUnmanagedCount,
       };
     });
+  }
+
+  async #closedReceipt(
+    closedManagedLabels: string[],
+    preservedUnmanagedCount = 0,
+  ): Promise<TaskFinishReceipt> {
+    recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
+    await this.#discardTerminalState();
+    return {
+      spaceId: this.spaceId,
+      closedSpace: true,
+      keptManagedLabels: [],
+      closedManagedLabels,
+      preservedUnmanagedCount,
+    };
   }
 
   /**
@@ -1359,15 +2125,40 @@ class TaskSpace {
    * needs. A tab that is the last one in the space stays: closing it would
    * destroy the space the caller chose to keep. Returns the tabs left open.
    */
-  async #closeAgentUnmanagedTabs(targetIds: string[]): Promise<string[]> {
+  async #closeAgentUnmanagedTabs(
+    targetIds: string[],
+    allowLastClose = false,
+  ): Promise<string[]> {
     if (targetIds.length === 0) return [];
     const leftOpen: string[] = [];
-    let live = new Set(
-      (await this.#services.listTabs()).map((tab) => tab.targetId),
-    );
+    const readForClose = async () => {
+      const inventory = await this.#services.listTabs();
+      if (inventory.verifiedScope === false) {
+        throw new Error(
+          `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
+        );
+      }
+      return inventory;
+    };
+    const observed = new Set((await readForClose()).map((tab) => tab.targetId));
     for (const targetId of targetIds) {
-      if (!live.has(targetId)) continue;
-      if (live.size <= 1) {
+      if (!observed.has(targetId)) continue;
+      const current = await readForClose();
+      if (!current.some((tab) => tab.targetId === targetId)) continue;
+      if (!blankTabIds(current).includes(targetId)) {
+        leftOpen.push(targetId);
+        continue;
+      }
+      if (
+        !current.some((tab) => tab.targetId !== targetId) &&
+        (!allowLastClose ||
+          !(await mayCloseLegacyLastTab(
+            this.#services,
+            this.id,
+            current,
+            targetId,
+          )))
+      ) {
         leftOpen.push(targetId);
         continue;
       }
@@ -1389,9 +2180,6 @@ class TaskSpace {
       }
       this.#services.invalidateSession(targetId);
       this.#services.pageRefs.clear(targetId);
-      live = new Set(
-        (await this.#services.listTabs()).map((tab) => tab.targetId),
-      );
     }
     return leftOpen;
   }
@@ -1403,15 +2191,58 @@ class TaskSpace {
     });
   }
 
-  async #discardTerminalState(retainedTargets: string[] = []): Promise<void> {
-    this.#finished = true;
-    if (retainedTargets.length > 0) {
-      await this.#services.ledger.retainForUser(this.spaceId, retainedTargets);
-    } else {
+  async #discardTerminalState(
+    options: { retain?: boolean } = {},
+  ): Promise<void> {
+    this.#revokeLifetime(options.retain ?? false);
+    try {
+      await this.#repairTerminalLedger();
+    } catch (error) {
+      throw new Error(
+        "Task finished, but its Page ledger could not be updated. Claim the retained space again to retry ledger cleanup.",
+        { cause: error },
+      );
+    }
+  }
+
+  #revokeLifetime(retain: boolean): void {
+    if (this[finishedTaskToken]) return;
+    this.#authority.repair = retain ? "retain" : "discard";
+    this.#authority.version = ++controlVersion;
+    const reason = new Error(
+      `task space ${taskSpaceLocatorText(this)} already finished`,
+    );
+    this.#lifetime.operations.abort(reason);
+    this.#lifetime.control.abort(reason);
+    clearSpacePageNotices(this.spaceId);
+    clearSpaceHostNavigationTimeouts(
+      this.#services.hostNavigationTimeouts,
+      this.spaceId,
+    );
+  }
+
+  async #repairTerminalLedger(): Promise<void> {
+    if (this.#authority.repair) await this.#disposeInterceptions();
+    if (this.#authority.repair === "retain") {
+      await this.#services.ledger.retainForUser(this.spaceId);
+    } else if (this.#authority.repair === "discard") {
       await this.#services.ledger.discard(this.spaceId);
     }
-    this.#stopBackgroundPageDiscovery();
-    clearSpacePageNotices(this.spaceId);
+    this.#authority.repair = undefined;
+  }
+
+  async #disposeInterceptions(): Promise<void> {
+    const reason = new Error("task control ended");
+    const dispositions = await Promise.allSettled(
+      [...this[taskInterceptionsToken]].map((release) => release(reason)),
+    );
+    for (const result of dispositions) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  }
+
+  #assertUnfinished(): void {
+    this[taskSignalToken].throwIfAborted();
   }
 
   /**
@@ -1428,15 +2259,15 @@ class TaskSpace {
     ) {
       return error;
     }
-    if (this.#finished) {
+    if (this[finishedTaskToken]) {
       return new Error(
-        `${error.message}. Task space ${this.id} already finished, which ended its Page labels; do not use Pages after task.finish()`,
+        `${error.message}. Task space ${taskSpaceLocatorText(this)} already finished, which ended its Page labels; do not use Pages after task.finish()`,
         { cause: error },
       );
     }
     if (this.ownership !== "agent") {
       return new Error(
-        `${error.message}. Task space ${this.id} is owned by the user, so labels from a finished Agent task no longer exist; stop operating it unless the user asks you to continue`,
+        `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${this.spaceId}) before using its Pages, and only when the user continues this task`,
         { cause: error },
       );
     }
@@ -1444,7 +2275,7 @@ class TaskSpace {
       (await this.#services.ledger.read(this.id)).pages,
     );
     return new Error(
-      `${error.message}. Managed Pages in task space ${this.id}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`,
+      `${error.message}. Managed Pages in task space ${taskSpaceLocatorText(this)}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`,
       { cause: error },
     );
   }
@@ -1461,75 +2292,112 @@ class TaskSpace {
         "task.cdp only supports Target. and Browser. commands",
       );
     }
-    return this.#services.gate.withSpace(this.id, () =>
-      this.#services.cdp(method, params, undefined, options.timeout),
+    const observational =
+      method === "Target.getTargets" ||
+      method === "Target.getTargetInfo" ||
+      method === "Browser.getVersion";
+    return this.#withOpenSpace(
+      () => this.#services.cdp(method, params, undefined, options.timeout),
+      observational ? SHARED : undefined,
     );
   }
 
   /**
-   * Bring an untracked browser tab under the durable Page lifecycle.
-   * Untracked handles intentionally cannot operate on the tab before adoption.
+   * Compatibility for scripts written before every tab became a Page:
+   * returns the Page for an existing tab. `as` names a label alias that
+   * task.page() resolves in this process only.
    */
   async adopt(
-    page: UnmanagedPage,
+    page: Page | UnmanagedPage,
     options: AdoptPageOptions = {},
   ): Promise<Page> {
-    validatePublicApiOptions("TaskSpace.adopt", options);
-    assertUnmanagedPage(page);
-    if (page.spaceId !== this.id) {
-      throw new Error(
-        `untracked page ${page.targetId} belongs to space ${page.spaceId}, not space ${this.id}`,
+    if (
+      !options ||
+      typeof options !== "object" ||
+      Array.isArray(options) ||
+      Object.keys(options).some((key) => key !== "as") ||
+      (options.as !== undefined && typeof options.as !== "string")
+    ) {
+      throw new TypeError(
+        "task.adopt expects (page, { as? }); adopt is no longer needed: every tab in a space you control is already a Page",
       );
     }
-    return this.#services.gate.withSpace(this.id, async () => {
-      const { ledger, tabs } = await this.#reconcilePages();
-      const live = tabs.some((tab) => tab.targetId === page.targetId);
-      if (!live) {
-        throw new Error(`untracked page ${page.targetId} is no longer open`);
-      }
-      const existing = Object.entries(ledger.pages).find(
-        ([, entry]) => entry.targetId === page.targetId,
+    if (isThenable(page)) {
+      throw new TypeError("await the page before adopting");
+    }
+    if (!(page instanceof UnmanagedPage) && !(page instanceof Page)) {
+      throw new TypeError(
+        "task.adopt expects a Page from task.pages() or task.tabs()",
       );
-      if (existing) {
+    }
+    if (page.spaceId !== this.id) {
+      throw new Error(
+        `page ${page.targetId ?? (page as Page).label} belongs to space ${page.spaceId}, not space ${this.id}`,
+      );
+    }
+    return this.#withOpenSpace(async () => {
+      const { ledger, tabs } = await this.#reconcilePages();
+      if (page instanceof Page) page[assertPageTaskOpenToken]();
+      const targetId =
+        page.targetId ??
+        (page instanceof Page ? ledger.pages[page.label]?.targetId : undefined);
+      if (!targetId || !tabs.some((tab) => tab.targetId === targetId)) {
         throw new Error(
-          `target ${page.targetId} is already page ${existing[0]}`,
+          `page ${targetId ?? (page as Page).label} is no longer open`,
         );
       }
-      if (Object.keys(ledger.pages).length >= this.#services.pageBudget) {
-        throw pageBudgetError(this, this.#services.pageBudget, ledger, tabs);
+      const label = labelForTarget(ledger, targetId);
+      if (!label) {
+        throw new Error(
+          this.ownership === "agent"
+            ? `tab ${targetId} is the SDK's blank anchor tab, not a Page; create one with await task.newPage()`
+            : `task space ${taskSpaceLocatorText(this)} is not under Agent control, so its tabs are not Pages yet`,
+        );
       }
-      const entry = await this.#services.ledger.addPage(
-        this.id,
-        page.targetId,
-        {
-          as: options.as,
-          openedBy: page.openedBy,
-        },
+      if (options.as !== undefined && options.as !== label) {
+        // An alias must never shadow a real label: finish() and task.page()
+        // would otherwise reach a different Page than the label names.
+        if (
+          /^p\d+$/.test(options.as) ||
+          ledger.usedLabels.includes(options.as)
+        ) {
+          throw new Error(
+            `task.adopt cannot use { as: ${JSON.stringify(options.as)} }: it is a Page label. Use ${label} instead`,
+          );
+        }
+        this.#legacyLabels.set(options.as, label);
+      }
+      deprecationNotice(
+        "adopt",
+        `task.adopt() is no longer needed: every tab in a space you control is already a Page (this one is ${label}). Use task.pages() or task.page("${label}").`,
       );
-      return new Page(this, entry.label, this.#services, entry);
+      return new Page(this, label, this.#services, {
+        label,
+        ...ledger.pages[label],
+      });
     });
   }
 
   /**
-   * Stop managing an unknown-origin page without closing its browser tab.
-   * Agent-created pages must be closed so they cannot become untracked orphans.
+   * Compatibility for scripts written before every tab became a Page:
+   * finish() never closes Pages of unknown origin, so there is nothing to
+   * release. Returns the same Page.
    */
-  async release(label: string): Promise<UnmanagedPage> {
-    return this.#services.gate.withSpace(this.id, async () => {
+  async release(label: string): Promise<Page> {
+    return this.#withOpenSpace(async () => {
       await this.#reconcilePages();
-      const entry = await this.#services.ledger.getPage(this.id, label);
+      const resolved = this.#legacyLabels.get(label) ?? label;
+      const entry = await this.#services.ledger.getPage(this.id, resolved);
       if (entry.openedBy === "agent") {
         throw new Error(
           `page ${label} was created by the agent; close it instead of releasing it`,
         );
       }
-      const released = await this.#services.ledger.releasePage(this.id, label);
-      return new UnmanagedPage(
-        this,
-        released.targetId,
-        released.openedBy,
-        unmanagedPageConstructorToken,
+      deprecationNotice(
+        "release",
+        "task.release() is no longer needed: finish() leaves Pages of user or unknown origin open.",
       );
+      return new Page(this, entry.label, this.#services, entry);
     });
   }
 
@@ -1537,13 +2405,19 @@ class TaskSpace {
     if (args.length > 0) {
       throw new TypeError("task.newPage does not accept arguments");
     }
-    return this.#services.gate.withSpace(this.id, async () => {
+    // Exclusive: the budget check and tab creation must not interleave with
+    // another newPage(), or two calls could both take the last free slot.
+    return this.#withOpenSpace(async () => {
       const { ledger, tabs } = await this.#reconcilePages();
-      const managedCount = Object.keys(ledger.pages).length;
-      if (managedCount >= this.#services.pageBudget) {
+      if (budgetedPageCount(ledger) >= this.#services.pageBudget) {
         throw pageBudgetError(this, this.#services.pageBudget, ledger, tabs);
       }
-      const targetId = await this.#services.createTab("about:blank");
+      const createdTab = await this.#services.createTab("about:blank");
+      const targetId =
+        typeof createdTab === "string" ? createdTab : createdTab.targetId;
+      const creation =
+        typeof createdTab === "string" ? undefined : createdTab.created;
+      const fresh = creation === true;
       this.#services.setPreferredTarget(targetId);
       const existingManaged = Object.entries(ledger.pages).find(
         ([, page]) => page.targetId === targetId,
@@ -1557,14 +2431,22 @@ class TaskSpace {
       let entry: ManagedPage;
       try {
         entry = await this.#services.ledger.addPage(this.id, targetId, {
-          openedBy: "agent",
+          openedBy:
+            (!existedBeforeCreate && fresh) ||
+            ledger.unmanagedTargets?.[targetId] === "agent"
+              ? "agent"
+              : "unknown",
+          // A legacy createTab can omit provenance even for new tabs. Charge
+          // the request without allowing finish() to close an unknown tab.
+          countAgainstBudget: !existedBeforeCreate && creation === undefined,
+          initialize: ledger.initialized,
         });
       } catch (error) {
         // A tab without a committed label cannot be returned safely. Close it
-        // only when createTab produced a new target. Ego Lite may reuse a blank
+        // only when createTab produced a new target. ego lite may reuse a blank
         // anchor tab; closing a pre-existing target on a ledger error could
         // destroy a page the runtime does not own.
-        if (!existedBeforeCreate) {
+        if (!existedBeforeCreate && fresh) {
           await this.#services
             .cdp("Target.closeTarget", { targetId })
             .catch(() => {});
@@ -1572,6 +2454,13 @@ class TaskSpace {
         }
         throw error;
       }
+      addRoundStatusPage(this.id, {
+        label: entry.label,
+        title: "",
+        targetId,
+        openedBy: entry.openedBy,
+        createdInTask: entry.createdInTask,
+      });
       await this.#services.ensureSession(targetId);
       return new Page(this, entry.label, this.#services, entry);
     });
@@ -1579,38 +2468,82 @@ class TaskSpace {
 
   async #reconcilePages(): Promise<{
     ledger: PageLedger;
-    tabs: RuntimeTab[];
+    tabs: RuntimeTabInventory;
+    completeInventory: boolean;
   }> {
-    // Some embedders provide a minimal ledger port. Adoption still works
-    // without the optional before-image; only the round notice is skipped.
-    const before =
-      typeof this.#services.ledger.read === "function"
-        ? await this.#services.ledger.read(this.id)
-        : undefined;
+    const before = await this.#readPageInventory();
     const tabs = await this.#services.listTabs();
-    const ledger = await this.#services.ledger.reconcile(
-      this.id,
-      tabs.map((tab) => tab.targetId),
-      { autoAdoptNew: this.ownership === "agent" },
-    );
-    if (before) {
-      const knownTargets = new Set(
-        Object.values(before.pages).map((page) => page.targetId),
+    return {
+      ...(await this.#reconcilePageInventory(before, tabs)),
+      tabs,
+    };
+  }
+
+  #readPageInventory(): Promise<PageLedger | undefined> {
+    // Minimal ledger ports can reconcile without an optional before-image.
+    return typeof this.#services.ledger.read === "function"
+      ? this.#services.ledger.read(this.id)
+      : Promise.resolve(undefined);
+  }
+
+  #assertInventoryScope(tabs: RuntimeTabInventory): void {
+    if (tabs.verifiedScope === false) {
+      throw new Error(
+        `task space ${this.id} has an incomplete tab inventory; retry after verifying its tabs`,
       );
-      for (const [label, page] of Object.entries(ledger.pages)) {
-        if (knownTargets.has(page.targetId)) continue;
-        const tab = tabs.find(
-          (candidate) => candidate.targetId === page.targetId,
-        );
-        recordDiscoveredPage(
-          this.id,
-          { label, ...page },
-          labelForTarget(ledger, tab?.openerId),
-          tab?.url,
-        );
-      }
     }
-    return { ledger, tabs };
+  }
+
+  async #reconcilePageInventory(
+    before: PageLedger | undefined,
+    tabs: RuntimeTabInventory,
+    signal?: AbortSignal,
+    afterUserControl = false,
+    verifyLegacyScope = false,
+  ): Promise<{ ledger: PageLedger; completeInventory: boolean }> {
+    this.#assertInventoryScope(tabs);
+    const live = new Set(tabs.map((tab) => tab.targetId));
+    const boundary =
+      afterUserControl || !before?.initialized || before.userControlPending;
+    const missing = [...ledgerTargetIds(before)].filter(
+      (targetId) => !live.has(targetId),
+    );
+    const verifiedScope = tabs.verifiedScope;
+    const browserIds =
+      live.size > 0 &&
+      (boundary || verifyLegacyScope) &&
+      verifiedScope === undefined
+        ? await this.#services.browserTabIds()
+        : undefined;
+    const confirmedClosed = new Set<string>();
+    if (live.size > 0) {
+      await Promise.all(
+        missing.map(async (targetId) => {
+          if (await this.#services.browserTargetClosed(targetId)) {
+            confirmedClosed.add(targetId);
+          }
+        }),
+      );
+    }
+    signal?.throwIfAborted();
+    const completeInventory =
+      missing.length === confirmedClosed.size &&
+      (verifiedScope ??
+        (browserIds?.size === live.size &&
+          [...live].every((id) => browserIds.has(id))));
+    const ledger = await this.#services.ledger.reconcile(this.id, live, {
+      assignLabels: afterUserControl || this.ownership === "agent",
+      afterUserControl,
+      completeInventory,
+      confirmedClosedTargetIds: confirmedClosed,
+      blankTargetIds: blankTabIds(tabs),
+      signal,
+      before,
+    });
+    if (this.ownership === "agent") {
+      recordRoundSpaceStatus(this.id, readyRoundStatus(ledger, tabs));
+    }
+    return { ledger, completeInventory };
   }
 
   async #adoptDiscoveredChildPage(
@@ -1628,14 +2561,11 @@ class TaskSpace {
 
     try {
       const page = await this.#services.ledger.addPage(this.id, tab.targetId, {
-        openedBy: "agent",
+        // Outside a watched action the native event doesn't distinguish a
+        // user's click from the agent's. Preserve the Page instead of claiming it.
+        openedBy: "unknown",
+        discovered: true,
       });
-      // Keep the current inventory usable while adopting a chain of child
-      // pages from one listTabs() result.
-      ledger.pages[page.label] = {
-        targetId: page.targetId,
-        openedBy: page.openedBy,
-      };
       recordDiscoveredPage(this.id, page, openerLabel, tab.url);
       return page;
     } catch {
@@ -1644,7 +2574,8 @@ class TaskSpace {
     }
   }
 
-  #handleBrowserEvent(event: any): void {
+  #handleBrowserEvent(event: any, signal: AbortSignal): void {
+    if (signal.aborted || this[finishedTaskToken]) return;
     if (event?.method === "Target.targetDestroyed") {
       const targetId = event.params?.targetId;
       if (typeof targetId === "string") {
@@ -1674,36 +2605,66 @@ class TaskSpace {
     }
 
     void this.#services.gate
-      .withSpace(this.id, async () => {
-        const before = await this.#services.ledger.read(this.id);
-        const tabs = await this.#services.listTabs();
-        const tab = tabs.find(
-          (candidate) => candidate.targetId === info.targetId,
-        );
-        if (!tab) return;
-        await this.#adoptDiscoveredChildPage(before, {
-          ...tab,
-          openerId: info.openerId,
-          url: tab.url || info.url,
-        });
-      })
+      .withSpace(
+        this.id,
+        async () => {
+          signal.throwIfAborted();
+          const before = await this.#services.ledger.read(this.id);
+          if (await this.#statusWithoutTabs()) return;
+          signal.throwIfAborted();
+          if (before.userControlPending) return;
+          const tabs = await this.#services.listTabs();
+          if (await this.#statusWithoutTabs()) return;
+          signal.throwIfAborted();
+          if (tabs.verifiedScope === false) return;
+          const tab = tabs.find(
+            (candidate) => candidate.targetId === info.targetId,
+          );
+          if (!tab || openedElsewhere(tab.openerId, info.openerId)) return;
+          await this.#adoptDiscoveredChildPage(before, {
+            ...tab,
+            openerId: info.openerId,
+            url: tab.url || info.url,
+          });
+        },
+        { background: true, signal },
+      )
       .catch(() => {
         // The next task.tabs() reconciliation remains the fallback.
       });
-  }
-
-  async #recoverExistingChildPages(): Promise<void> {
-    const ledger = await this.#services.ledger.read(this.id);
-    const tabs = await this.#services.listTabs();
-    for (const tab of tabs) {
-      await this.#adoptDiscoveredChildPage(ledger, tab);
-    }
   }
 
   #stopBackgroundPageDiscovery(): void {
     this.#stopBrowserEvents?.();
     this.#stopBrowserEvents = undefined;
   }
+}
+
+/** Whether a new tab is known to come from a Page other than `opener`. */
+function openedElsewhere(openerId: unknown, opener: string): boolean {
+  return typeof openerId === "string" && openerId !== opener;
+}
+
+/** The ready status of a space from one reconciled ledger and tab list. */
+function readyRoundStatus(
+  ledger: PageLedger,
+  tabs: RuntimeTab[],
+): RoundSpaceStatus {
+  const titles = new Map(tabs.map((tab) => [tab.targetId, tab.title || ""]));
+  return {
+    state: "ready",
+    pages: sortPages(
+      Object.entries(ledger.pages)
+        .filter(([, page]) => titles.has(page.targetId))
+        .map(([label, page]) => ({
+          label,
+          title: titles.get(page.targetId)!,
+          targetId: page.targetId,
+          openedBy: page.openedBy,
+          createdInTask: page.createdInTask,
+        })),
+    ),
+  };
 }
 
 function labelForTarget(
@@ -1732,9 +2693,9 @@ function recordDiscoveredPage(
 }
 
 /**
- * A read-only identity for a live tab that is not managed by the Page model.
- * Obtain one from TaskSpace.tabs(), then call TaskSpace.adopt() before
- * navigating, observing, or closing the tab.
+ * A read-only identity for a live tab that is not a Page: the SDK's blank
+ * anchor tab, or a tab in a space the agent does not control. It cannot be
+ * navigated, observed, or closed.
  */
 class UnmanagedPage {
   readonly spaceId: number;
@@ -1762,6 +2723,8 @@ class UnmanagedPage {
 type ArmedFileChooser = {
   page: PageTarget;
   interception: FileChooserInterception;
+  signal: AbortSignal;
+  release(reason?: Error): Promise<void>;
 };
 
 type PendingFileChooser = {
@@ -1771,6 +2734,7 @@ type PendingFileChooser = {
 type ArmedDownload = {
   page: PageTarget;
   interception: DownloadInterception;
+  release(reason?: Error): Promise<void>;
 };
 
 type PendingDownload = {
@@ -1782,7 +2746,8 @@ class FileChooser {
   readonly #services: PageModelServices;
   readonly #page: PageTarget;
   readonly #event: FileChooserOpenedEvent;
-  readonly #interception: FileChooserInterception;
+  readonly #signal: AbortSignal;
+  readonly #release: ArmedFileChooser["release"];
   #handled = false;
 
   constructor(
@@ -1792,7 +2757,8 @@ class FileChooser {
   ) {
     this.#services = services;
     this.#page = armed.page;
-    this.#interception = armed.interception;
+    this.#signal = armed.signal;
+    this.#release = armed.release;
     this.#event = event;
   }
 
@@ -1805,22 +2771,31 @@ class FileChooser {
     const files = normalizeFilePaths(path, "fileChooser.setFiles");
     this.#handled = true;
     try {
-      await this.#services.gate.withPage(this.#page, async ({ sessionId }) => {
-        await setFilesOnBackendNode(
-          this.#services,
-          sessionId,
-          files,
-          this.#event.backendNodeId,
-        );
-      });
+      await this.#services.gate.withPage(
+        this.#page,
+        async ({ sessionId }) => {
+          this.#signal.throwIfAborted();
+          try {
+            await setFilesOnBackendNode(
+              this.#services,
+              sessionId,
+              files,
+              this.#event.backendNodeId,
+            );
+          } finally {
+            await this.#release();
+          }
+        },
+        { signal: this.#signal },
+      );
       return {};
     } catch (error) {
+      // Admission can fail before the in-lease finally runs.
+      await this.#release(asError(error)).catch(() => {});
       if (isPageDialogOpenedError(error)) {
         return { dialog: error.dialog };
       }
       throw error;
-    } finally {
-      await this.#interception.dispose();
     }
   }
 }
@@ -1875,7 +2850,7 @@ class Page {
   readonly keyboard: PageKeyboard;
   readonly #task: TaskSpace;
   readonly #services: PageModelServices;
-  readonly #spaceName: string;
+  readonly #control: AbortSignal;
   #targetId?: string;
   #openedBy?: PageOrigin;
   #pendingFileChooser?: PendingFileChooser;
@@ -1891,8 +2866,8 @@ class Page {
     this.label = label;
     this.spaceId = task.id;
     this.#task = task;
-    this.#spaceName = task.name;
     this.#services = services;
+    this.#control = task[taskControlSignalToken];
     this.#targetId = entry?.targetId;
     this.#openedBy = entry?.openedBy;
     this.keyboard = new PageKeyboard(
@@ -1931,21 +2906,49 @@ class Page {
     validatePublicApiOptions("Page.goto", options);
     const timeoutMs = options.timeout ?? 15_000;
     const waitUntil = options.waitUntil ?? "load";
+    const startedAt = this.#services.now();
     const page = await this.#resolve();
-    const deadline = this.#services.now() + timeoutMs;
-    const { receipt } = await this.#runActionBoundary(
-      page,
-      async (sessionId) => {
-        await navigateInPage(this.#services, sessionId, url, {
-          referer: options.referer,
-          timeoutMs,
-          waitUntil,
-          deadline,
-        });
-      },
-      { inputAction: false, sessionTimeoutMs: timeoutMs },
-    );
-    return receipt;
+    const deadline = startedAt + timeoutMs;
+    const host = navigationTimeoutHost(url);
+    try {
+      const { receipt } = await this.#runActionBoundary(
+        page,
+        async (sessionId) => {
+          await navigateInPage(this.#services, sessionId, url, {
+            referer: options.referer,
+            timeoutMs,
+            waitUntil,
+            deadline,
+            startedAt,
+          });
+        },
+        { inputAction: false, sessionTimeoutMs: timeoutMs },
+      );
+      if (host) {
+        clearHostNavigationTimeout(
+          this.#services.hostNavigationTimeouts,
+          this.spaceId,
+          host,
+        );
+      }
+      return receipt;
+    } catch (error) {
+      if (
+        host &&
+        error instanceof PageNavigationTimeoutError &&
+        error.navigateSent !== false
+      ) {
+        const count = recordHostNavigationTimeout(
+          this.#services.hostNavigationTimeouts,
+          this.spaceId,
+          host,
+        );
+        if (count >= REPEATED_HOST_TIMEOUT_THRESHOLD) {
+          error.message += ` ${host} has timed out ${count} times in a row; try another source or report the site as unavailable instead of retrying.`;
+        }
+      }
+      throw error;
+    }
   }
 
   async reload(options: PageReloadOptions = {}): Promise<PageActionReceipt> {
@@ -1976,7 +2979,7 @@ class Page {
         : undefined;
     if (options.scope === "subtree" && options.root === undefined) {
       throw pageSnapshotOptionsError(
-        "page.snapshot subtree scope requires root to be a snapshot ref such as @21",
+        "page.snapshot subtree scope requires root to be a snapshot ref such as @21 or a unique locator",
       );
     }
     if (options.scope !== "subtree" && options.root !== undefined) {
@@ -1984,15 +2987,18 @@ class Page {
         "page.snapshot root is only supported when scope is subtree",
       );
     }
-    if (options.root !== undefined && !rootRefId) {
+    if (options.root !== undefined && options.root.trim().length === 0) {
       throw pageSnapshotOptionsError(
-        "page.snapshot root must be a snapshot ref such as @21",
+        "page.snapshot root must be a non-empty snapshot ref or locator",
       );
     }
     const page = await this.#resolve();
+    // Exclusive: the native snapshot reads whichever tab is in front, so no
+    // other Page may be activated between #activate() and the capture.
     return this.#withPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       let root: number | undefined;
+      let rootFrameId: string | undefined;
       let rootContext:
         | {
             frameId?: string;
@@ -2013,6 +3019,16 @@ class Page {
           );
         }
         root = entry.backendNodeId;
+        // Backend node ids are only unique per renderer, and native snapshot
+        // prefers the main document when ids collide. A root inside an iframe
+        // must name its frame; a main-document root must not.
+        if (
+          entry.frameId &&
+          entry.frameProvenance === "frame" &&
+          entry.frameId !== page.targetId
+        ) {
+          rootFrameId = entry.frameId;
+        }
         rootContext = {
           ...(entry.frameId ? { frameId: entry.frameId } : {}),
           ...(entry.frameProvenance
@@ -2022,14 +3038,47 @@ class Page {
       }
       const { root: _root, ...snapshotOptions } = options;
       const snapshotScope = options.scope ?? "only_within_viewport";
+      const resolveLocatorRoot = async () => {
+        const iframeSessions = await this.#frameSessions(page);
+        const resolved = await resolveElementBackendNode(
+          {
+            sendRaw: (method, params = {}, targetSessionId) =>
+              this.#services.cdp(method, params, targetSessionId),
+          },
+          sessionId,
+          options.root!,
+          iframeSessions,
+        );
+        root = resolved.backendNodeId;
+        rootFrameId =
+          resolved.frameId && resolved.frameId !== page.targetId
+            ? resolved.frameId
+            : undefined;
+        rootContext = resolved.frameId
+          ? { frameId: resolved.frameId, frameProvenance: "frame" }
+          : { frameProvenance: "page" };
+      };
       const capture = async () => {
-        const result = await this.#services.snapshot({
-          ...snapshotOptions,
-          ...(root === undefined ? {} : { root }),
-          scope: snapshotScope,
-          includeActionMarks: options.includeActionMarks ?? true,
-          includeStableLocator: options.includeStableLocator ?? true,
-        });
+        if (!rootRefId && options.root !== undefined) {
+          await resolveLocatorRoot();
+        }
+        const result = await this.#services.snapshot(
+          {
+            ...snapshotOptions,
+            ...(root === undefined ? {} : { root }),
+            ...(rootFrameId === undefined ? {} : { frameId: rootFrameId }),
+            scope: snapshotScope,
+            includeActionMarks: options.includeActionMarks ?? true,
+            includeStableLocator: options.includeStableLocator ?? true,
+          },
+          async () => {
+            const frames = await this.#frameSessions(page);
+            return {
+              sessionId: (rootFrameId && frames.get(rootFrameId)) || sessionId,
+              frames,
+            };
+          },
+        );
         const iframeSessions =
           Array.isArray(result?.refs) && result.refs.length > 0
             ? await this.#frameSessions(page)
@@ -2058,22 +3107,32 @@ class Page {
           // The subtree root is a node of the document the refs were taken
           // from. Once that document is gone, a retry would capture whatever
           // node now carries its backend id, so the root is stale instead.
+          // Superseded refs may be pruned outright, so a root that is no
+          // longer active is stale too, not only one kept as a tombstone.
           const registry = this.#services.pageRefs;
           registry.invalidateChangedDocuments(page.targetId, documents);
-          if (registry.isInvalidated(page.targetId, rootRefId)) {
+          if (!registry.forTarget(page.targetId).get(rootRefId)) {
             throw new ElementResolutionError(
               `Stale ref: @${rootRefId}; take a new snapshot`,
               "permanent",
             );
           }
         }
-        const changed = (result?.refs || []).some((ref) => {
-          const documentId = pageRefDocumentId(ref, documents);
-          return (
-            !documentId ||
-            documentId !== pageRefDocumentId(ref, beforeDocuments)
-          );
-        });
+        const rootChanged =
+          !rootRefId &&
+          options.root !== undefined &&
+          (!pageRefDocumentId(rootContext ?? {}, documents) ||
+            pageRefDocumentId(rootContext ?? {}, documents) !==
+              pageRefDocumentId(rootContext ?? {}, beforeDocuments));
+        const changed =
+          rootChanged ||
+          (result?.refs || []).some((ref) => {
+            const documentId = pageRefDocumentId(ref, documents);
+            return (
+              !documentId ||
+              documentId !== pageRefDocumentId(ref, beforeDocuments)
+            );
+          });
         if (!changed) break;
         if (attempt >= SNAPSHOT_DOCUMENT_CHANGE_RETRIES) {
           throw new ElementResolutionError(
@@ -2144,11 +3203,37 @@ class Page {
   ): Promise<void> {
     validatePublicApiOptions("Page.waitForURL", options);
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, ({ sessionId }) =>
-      waitForURLInPage(this.#services, sessionId, expected, options, {
+    // Lease each read, not the whole wait: queued popup discovery must be
+    // able to commit its label before the next iteration checks for notices.
+    return waitForURLInPage(
+      this.#services,
+      async (remainingMs) => {
+        const signal = AbortSignal.timeout(Math.ceil(remainingMs));
+        try {
+          return await this.#leasePage(
+            page,
+            async ({ sessionId }) => {
+              const response = await this.#services.cdp(
+                "Runtime.evaluate",
+                { expression: "location.href", returnByValue: true },
+                sessionId,
+                Math.min(1_000, remainingMs),
+              );
+              return response?.result?.value;
+            },
+            { ...SHARED, signal, sessionTimeoutMs: remainingMs },
+          );
+        } catch (error) {
+          if (signal.aborted && error === signal.reason) return undefined;
+          throw error;
+        }
+      },
+      expected,
+      options,
+      {
         interrupt: (lastUrl, matches) =>
           matchingPopupWaitError(this.spaceId, this.label, lastUrl, matches),
-      }),
+      },
     );
   }
 
@@ -2163,6 +3248,9 @@ class Page {
       );
     }
     validatePublicApiOptions("Page.waitForEvent", options);
+    if (this.#control.aborted) {
+      return Promise.reject(this.#control.reason);
+    }
     const timeoutMs = options.timeout ?? 10_000;
     if (event === "download") return this.#waitForDownload(timeoutMs);
 
@@ -2175,6 +3263,7 @@ class Page {
         if (settled) return;
         settled = true;
         unsubscribe();
+        this.#control.removeEventListener("abort", onControlEnded);
         if (timer) clearTimeout(timer);
         operation();
       };
@@ -2191,6 +3280,8 @@ class Page {
         });
       };
       const unsubscribe = subscribeUnhandledPageNotices(onNotice);
+      const onControlEnded = () => finish(() => reject(this.#control.reason));
+      this.#control.addEventListener("abort", onControlEnded, { once: true });
       timer = setTimeout(() => {
         finish(() =>
           reject(
@@ -2219,15 +3310,19 @@ class Page {
     const pending: PendingDownload = {
       arm: (async () => {
         const page = await this.#resolve();
-        return this.#services.gate.withPage(page, async ({ sessionId }) => {
+        return this.#leasePage(page, async ({ sessionId }) => {
           const interception = this.#services.prepareDownload(page.targetId, {
             timeoutMs,
           });
+          const release = trackInterception(
+            this.#task[taskInterceptionsToken],
+            interception,
+          );
           try {
             await interception.ready(sessionId);
-            return { page, interception };
+            return { page, interception, release };
           } catch (error) {
-            await interception.dispose(asError(error));
+            await release(asError(error));
             throw error;
           }
         });
@@ -2239,7 +3334,10 @@ class Page {
       try {
         armed = await pending.arm;
         const artifact = await armed.interception.event;
+        this.#control.throwIfAborted();
+        const { release } = armed;
         const active = artifact.finished.finally(() => {
+          this.#task[taskInterceptionsToken].delete(release);
           if (this.#activeDownload === active) {
             this.#activeDownload = undefined;
           }
@@ -2248,7 +3346,7 @@ class Page {
         void active.catch(() => {});
         return new Download(this, artifact);
       } catch (error) {
-        if (armed) await armed.interception.dispose(asError(error));
+        if (armed) await armed.release(asError(error));
         throw error;
       } finally {
         if (this.#pendingDownload === pending) {
@@ -2279,7 +3377,7 @@ class Page {
 
   async info(): Promise<Record<string, unknown>> {
     const page = await this.#resolve();
-    return this.#withPage(page, async ({ sessionId }) => {
+    return this.#withSharedPage(page, async ({ sessionId }) => {
       const dialog = this.#services.pendingDialog(sessionId);
       if (dialog) return { dialog };
       return evaluateInSession(
@@ -2352,7 +3450,8 @@ class Page {
     );
     const page = await this.#resolve();
 
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    // The predicate is user-supplied JavaScript and may depend on focus.
+    return this.#leasePage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       const deadline = this.#services.now() + timeoutMs;
       let lastUrl = "";
@@ -2444,7 +3543,7 @@ class Page {
     assertUrl(url);
     const { payload, saveAs } = pageFetchPayload(url, options);
     const page = await this.#resolve();
-    return this.#withPage(page, async ({ sessionId }) => {
+    return this.#withSharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       const response = await evaluateInSession<PageFetchResult>(
         this.#services,
@@ -2476,7 +3575,8 @@ class Page {
   ): Promise<any> {
     assertCdpCall("Page.cdp", method, params, options);
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    // Raw CDP can affect other Pages and activate this one, so keep it exclusive.
+    return this.#leasePage(page, async ({ sessionId }) => {
       // A modal dialog already belongs to the active Page. Re-activating it
       // can hand browser control to the user before CDP gets a chance to close
       // the dialog, so send this one command directly to its existing session.
@@ -2504,7 +3604,7 @@ class Page {
   ): Promise<true> {
     validatePublicApiOptions("Page.waitForSelector", options);
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       const refMap = await this.#refMapForAction(page, sessionId, selector);
       return waitForSelectorInPage(
@@ -2519,15 +3619,33 @@ class Page {
   }
 
   async waitForLoadState(
-    state: "domcontentloaded" | "load" | "networkidle" = "load",
+    state:
+      | PageLoadState
+      | (PageWaitForLoadStateOptions & { state?: PageLoadState }) = "load",
     options: PageWaitForLoadStateOptions = {},
   ): Promise<void> {
+    // Agents also write waitForLoadState({ state, timeout }), after the shape
+    // of waitForSelector(selector, { state }). Rejecting it stops a script
+    // whose navigation already ran, so read it as the positional form.
+    let loadState: PageLoadState;
+    if (typeof state === "object") {
+      const { state: named = "load", ...rest } = state ?? {};
+      options = { ...rest, ...options };
+      loadState = named;
+    } else {
+      loadState = state;
+    }
     validatePublicApiOptions("Page.waitForLoadState", options);
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       try {
-        await waitForLoadStateInPage(this.#services, sessionId, state, options);
+        await waitForLoadStateInPage(
+          this.#services,
+          sessionId,
+          loadState,
+          options,
+        );
       } finally {
         await this.#invalidateRefs(page);
       }
@@ -2537,7 +3655,7 @@ class Page {
   /** Drain only CDP events routed to this Page session. */
   async events(): Promise<any[]> {
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, ({ sessionId }) =>
+    return this.#sharedPage(page, ({ sessionId }) =>
       this.#services.drainEvents(sessionId),
     );
   }
@@ -2783,14 +3901,28 @@ class Page {
     const pending: PendingFileChooser = {
       arm: (async () => {
         const page = await this.#resolve();
-        return this.#services.gate.withPage(page, async ({ sessionId }) => {
+        return this.#leasePage(page, async ({ sessionId }) => {
           await this.#activate(page.targetId);
           const interception = this.#services.prepareFileChooser(sessionId, {
             timeoutMs,
             cancel: false,
           });
-          await interception.ready;
-          return { page, interception };
+          const release = trackInterception(
+            this.#task[taskInterceptionsToken],
+            interception,
+          );
+          try {
+            await interception.ready;
+          } catch (error) {
+            await release(asError(error));
+            throw error;
+          }
+          return {
+            page,
+            interception,
+            signal: this.#control,
+            release,
+          };
         });
       })(),
     };
@@ -2802,7 +3934,7 @@ class Page {
         const event = await armed.interception.event;
         return new FileChooser(this.#services, armed, event);
       } catch (error) {
-        if (armed) await armed.interception.dispose(asError(error));
+        if (armed) await armed.release(asError(error));
         throw error;
       } finally {
         if (this.#pendingFileChooser === pending) {
@@ -2813,61 +3945,117 @@ class Page {
   }
 
   async close(): Promise<void> {
+    await this[closePageWithPolicyToken]("replace-last");
+  }
+
+  async [closePageWithPolicyToken](policy: PageClosePolicy): Promise<boolean> {
     const page = await this.#resolve();
-    await this.#services.gate.withSpace(this.spaceId, async () => {
-      const tabs = await this.#services.listTabs();
-      const live = tabs.some((tab) => tab.targetId === page.targetId);
-      if (!live) {
-        await this.#services.ledger.closePage(this.spaceId, this.label);
-        this.#services.pageRefs.clear(page.targetId);
-        throw new Error(`page ${this.label} was closed`);
-      }
-      if (tabs.length <= 1) {
-        // Ego Lite destroys a task space when its last tab closes, so open a
-        // blank anchor first. It is SDK-owned: recording it as an agent-origin
-        // unmanaged tab keeps reconcile from adopting it as a managed Page and
-        // lets finish() close it instead of protecting it as a user tab.
-        const anchorTargetId = await this.#services.createTab("about:blank");
-        try {
-          await this.#services.ledger.keepUnmanaged(
-            this.spaceId,
-            anchorTargetId,
-            "agent",
+    return this.#services.gate.withSpace(
+      this.spaceId,
+      async () => {
+        this[assertPageTaskOpenToken]();
+        const tabs = await this.#services.listTabs();
+        if (tabs.verifiedScope === false) {
+          throw new Error(
+            `page ${this.label} has an incomplete tab inventory; retry before closing`,
           );
-        } catch (error) {
-          // The original page is still live, so a failed anchor bookkeeping
-          // write can safely roll the new anchor back before aborting close.
-          await this.#services
-            .cdp("Target.closeTarget", { targetId: anchorTargetId })
-            .catch(() => {});
-          throw error;
         }
-      }
-      const result = await this.#services.cdp("Target.closeTarget", {
-        targetId: page.targetId,
-      });
-      if (result?.success !== true) {
-        throw new Error(`failed to close page ${this.label}`);
-      }
-      const disappeared = await waitForTargetToDisappear(
-        this.#services,
-        page.targetId,
-        PAGE_CLOSE_CONFIRM_TIMEOUT_MS,
-      );
-      if (!disappeared) {
-        // Keep the durable label while the native tab still exists. The caller
-        // can retry close safely instead of leaving an unmanaged orphan.
-        throw new Error(
-          `page ${this.label} did not close within ${PAGE_CLOSE_CONFIRM_TIMEOUT_MS}ms`,
+        const live = tabs.some((tab) => tab.targetId === page.targetId);
+        if (!live) {
+          if (!(await this.#services.browserTargetClosed(page.targetId))) {
+            throw new Error(
+              `page ${this.label} was not visible; retry before closing`,
+            );
+          }
+          await this.#services.ledger.closePage(this.spaceId, this.label);
+          this.#services.pageRefs.clear(page.targetId);
+          throw new Error(`page ${this.label} was closed`);
+        }
+        const lastVisibleTab = !tabs.some(
+          (tab) => tab.targetId !== page.targetId,
         );
-      }
-      this.#services.invalidateSession(page.targetId);
-      this.#services.pageRefs.clear(page.targetId);
-      await this.#services.ledger.closePage(this.spaceId, this.label);
-    });
+        if (
+          lastVisibleTab &&
+          (policy === "keep-last" ||
+            (policy === "allow-last" &&
+              !(await mayCloseLegacyLastTab(
+                this.#services,
+                this.spaceId,
+                tabs,
+                page.targetId,
+              ))))
+        ) {
+          return false;
+        }
+        if (lastVisibleTab && policy === "replace-last") {
+          // ego lite destroys a task space when its last tab closes, so open a
+          // blank anchor first. It is SDK-owned: recording it as an agent-origin
+          // unmanaged tab keeps reconcile from adopting it as a managed Page and
+          // lets finish() close it instead of protecting it as a user tab.
+          const anchor = await this.#services.createTab("about:blank");
+          const anchorTargetId =
+            typeof anchor === "string" ? anchor : anchor.targetId;
+          if (anchorTargetId === page.targetId) {
+            throw new Error("page.close requires a distinct replacement tab");
+          }
+          const fresh = typeof anchor !== "string" && anchor.created === true;
+          try {
+            await this.#services.ledger.keepUnmanaged(
+              this.spaceId,
+              anchorTargetId,
+              fresh ? "agent" : "unknown",
+            );
+          } catch (error) {
+            // The original page is still live, so a failed anchor bookkeeping
+            // write can safely roll the new anchor back before aborting close.
+            if (fresh) {
+              await this.#services
+                .cdp("Target.closeTarget", { targetId: anchorTargetId })
+                .catch(() => {});
+            }
+            throw error;
+          }
+        }
+        const result = await this.#services.cdp("Target.closeTarget", {
+          targetId: page.targetId,
+        });
+        if (result?.success !== true) {
+          throw new Error(`failed to close page ${this.label}`);
+        }
+        const disappeared = await waitForTargetToDisappear(
+          this.#services,
+          page.targetId,
+          PAGE_CLOSE_CONFIRM_TIMEOUT_MS,
+        );
+        if (!disappeared) {
+          // Keep the durable label while the native tab still exists. The caller
+          // can retry close safely instead of leaving an unmanaged orphan.
+          throw new Error(
+            `page ${this.label} did not close within ${PAGE_CLOSE_CONFIRM_TIMEOUT_MS}ms`,
+          );
+        }
+        this.#services.invalidateSession(page.targetId);
+        this.#services.pageRefs.clear(page.targetId);
+        await this.#services.ledger.closePage(this.spaceId, this.label);
+        removeRoundStatusPage(this.spaceId, this.label);
+        return true;
+      },
+      { signal: this.#control },
+    );
+  }
+
+  [assertPageTaskOpenToken](): void {
+    if (this.#task[finishedTaskToken]) {
+      throw new Error(
+        `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
+      );
+    }
+    this.#control.throwIfAborted();
   }
 
   async #resolve(): Promise<PageTarget> {
+    this[assertPageTaskOpenToken]();
+    this.#task[touchRoundToken]();
     const entry = await this.#services.ledger
       .getPage(this.spaceId, this.label)
       .catch(async (error) => {
@@ -2892,7 +4080,8 @@ class Page {
       argument,
     );
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    // A user callback can mutate or depend on focus even without activation.
+    return this.#leasePage(page, async ({ sessionId }) => {
       if (activate) await this.#activate(page.targetId);
       try {
         return await evaluateInSession<T>(
@@ -3162,7 +4351,7 @@ class Page {
     promptText?: string,
   ): Promise<boolean> {
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    return this.#leasePage(page, async ({ sessionId }) => {
       try {
         await this.#services.cdp(
           "Page.handleJavaScriptDialog",
@@ -3236,8 +4425,9 @@ class Page {
                 cancel: true,
               })
             : undefined;
-        const popupWatch = await this.#watchPopups(inputAction);
+        let popupWatch: PopupWatch | undefined;
         try {
+          popupWatch = await this.#watchPopups(inputAction, page.targetId);
           await fileChooserGuard?.ready;
           const fileInputProbe = fileChooserGuard
             ? await this.#installFileInputProbe(sessionId)
@@ -3296,31 +4486,51 @@ class Page {
             receipt: popups.length > 0 ? { popups } : {},
           };
         } finally {
-          popupWatch.dispose();
-          await fileChooserGuard?.dispose();
+          try {
+            popupWatch?.dispose();
+          } finally {
+            await fileChooserGuard?.dispose();
+          }
         }
       },
-      { sessionTimeoutMs },
+      // Navigation only waits on the page: other Pages of the space may load
+      // at the same time. Input needs the space to itself.
+      { sessionTimeoutMs, mode: inputAction ? "exclusive" : "shared" },
     );
   }
 
   /**
-   * Start observing popups for one action. With target discovery the watch
-   * records Target.targetCreated events and costs nothing when no popup
-   * opens; without it the watch falls back to diffing the tab list.
+   * Capture a pre-action baseline, then observe discovery events or diff the
+   * scoped tab list. Both discovery mechanisms observe the user's events too,
+   * so the resulting Pages are usable but never attributed to the agent.
    */
-  async #watchPopups(inputAction: boolean): Promise<PopupWatch> {
+  async #watchPopups(
+    inputAction: boolean,
+    openerTargetId: string,
+  ): Promise<PopupWatch> {
     const discovering = await this.#services.ensureTargetDiscovery(
       this.spaceId,
     );
-    if (!discovering) return this.#pollingPopupWatch();
+    const tabs = await this.#services.listTabs();
+    const proof = tabs.verifiedScope;
+    const baseline =
+      proof === undefined ? await this.#services.browserTabIds() : undefined;
+    const before = new Set(baseline);
+    for (const tab of tabs) before.add(tab.targetId);
+    if (!discovering) {
+      return proof === true || baseline
+        ? this.#pollingPopupWatch(openerTargetId, before)
+        : { dispose() {}, collect: async () => [] };
+    }
     const created = new Map<string, string>();
     const stop = this.#services.subscribeBrowserEvents((event) => {
       const info = event?.params?.targetInfo;
       if (
         event?.method !== "Target.targetCreated" ||
         info?.type !== "page" ||
-        typeof info.targetId !== "string"
+        typeof info.targetId !== "string" ||
+        before.has(info.targetId) ||
+        info.openerId !== openerTargetId
       ) {
         return;
       }
@@ -3336,15 +4546,15 @@ class Page {
           await this.#syncWithPage(sessionId);
         }
         if (created.size === 0) return [];
-        return this.#adoptCreatedPopups(created);
+        return this.#adoptCreatedPopups(created, openerTargetId);
       },
     };
   }
 
-  async #pollingPopupWatch(): Promise<PopupWatch> {
-    const before = new Set(
-      (await this.#services.listTabs()).map((tab) => tab.targetId),
-    );
+  #pollingPopupWatch(
+    openerTargetId: string,
+    before: ReadonlySet<string>,
+  ): PopupWatch {
     return {
       dispose: () => {},
       collect: async () => {
@@ -3354,10 +4564,12 @@ class Page {
         await this.#services.sleep(POPUP_POLL_SETTLE_MS);
         const created = new Map<string, string>();
         for (const tab of await this.#services.listTabs()) {
-          if (!before.has(tab.targetId)) created.set(tab.targetId, tab.url);
+          if (!before.has(tab.targetId) && tab.openerId === openerTargetId) {
+            created.set(tab.targetId, tab.url);
+          }
         }
         if (created.size === 0) return [];
-        return this.#adoptCreatedPopups(created);
+        return this.#adoptCreatedPopups(created, openerTargetId);
       },
     };
   }
@@ -3409,38 +4621,51 @@ class Page {
 
   async #adoptCreatedPopups(
     created: Map<string, string>,
+    openerTargetId: string,
   ): Promise<PopupReceiptEntry[]> {
     // Target discovery is browser-wide; the tab list scopes it to this space.
     let tabs = await this.#services.listTabs();
     for (let attempt = 0; attempt < POPUP_TAB_LIST_RETRIES; attempt += 1) {
       const known = new Set(tabs.map((tab) => tab.targetId));
-      if ([...created.keys()].every((targetId) => known.has(targetId))) break;
+      if (
+        tabs.verifiedScope !== false &&
+        [...created.keys()].every((targetId) => known.has(targetId))
+      ) {
+        break;
+      }
       await this.#services.sleep(POPUP_TAB_LIST_RETRY_MS);
       tabs = await this.#services.listTabs();
     }
+    if (tabs.verifiedScope === false) return [];
     const popups: PopupReceiptEntry[] = [];
     for (const [targetId, eventUrl] of created) {
       const tab = tabs.find((candidate) => candidate.targetId === targetId);
-      if (!tab) continue;
+      if (!tab || openedElsewhere(tab.openerId, openerTargetId)) continue;
       const url = tab.url || eventUrl;
       try {
         const managed = await this.#services.ledger.addPage(
           this.spaceId,
           targetId,
-          { openedBy: "agent" },
+          { openedBy: "unknown", discovered: true },
         );
         recordDiscoveredPage(this.spaceId, managed, this.label, url);
         popups.push({ label: managed.label, targetId: managed.targetId });
       } catch (error) {
         // Background discovery may have adopted the same target first.
-        const label =
+        const ledger =
           typeof this.#services.ledger.read === "function"
-            ? labelForTarget(
-                await this.#services.ledger.read(this.spaceId),
-                targetId,
-              )
+            ? await this.#services.ledger.read(this.spaceId)
             : undefined;
-        if (!label) throw error;
+        const label = ledger && labelForTarget(ledger, targetId);
+        if (!label) {
+          if (
+            ledger &&
+            (Object.hasOwn(ledger.unmanagedTargets, targetId) ||
+              ledger.retainedTargets.includes(targetId))
+          )
+            continue;
+          throw error;
+        }
         popups.push({ label, targetId });
       }
     }
@@ -3458,39 +4683,75 @@ class Page {
    * unresponsive Page, so it is described the same way: the pending
    * navigation is stopped and the error names the Page and what it shows.
    */
+  /** Page work that may overlap shared work on other Pages of the space. */
+  #sharedPage<T>(
+    page: PageTarget,
+    operation: (context: PageExecutionContext) => T | Promise<T>,
+  ): Promise<T> {
+    return this.#leasePage(page, operation, SHARED);
+  }
+
+  #leasePage<T>(
+    page: PageTarget,
+    operation: (context: PageExecutionContext) => T | Promise<T>,
+    options?: WithPageOptions,
+  ): Promise<T> {
+    return this.#services.gate.withPage(
+      page,
+      (context) => {
+        // The operation may have queued while finish was ending this handle.
+        this[assertPageTaskOpenToken]();
+        return operation(context);
+      },
+      {
+        ...options,
+        signal: options?.signal
+          ? AbortSignal.any([options.signal, this.#control])
+          : this.#control,
+      },
+    );
+  }
+
+  #withSharedPage<T>(
+    page: PageTarget,
+    operation: (context: PageExecutionContext) => T | Promise<T>,
+  ): Promise<T> {
+    return this.#withPage(page, operation, SHARED);
+  }
+
   async #withPage<T>(
     page: PageTarget,
     operation: (context: PageExecutionContext) => T | Promise<T>,
     options: WithPageOptions = {},
   ): Promise<T> {
-    let activeSessionId: string | undefined;
-    try {
-      return await this.#services.gate.withPage(
-        page,
-        (context) => {
-          activeSessionId = context.sessionId;
-          return operation(context);
-        },
-        options,
-      );
-    } catch (error) {
-      if (
-        !isCdpRequestTimeoutError(error) ||
-        isPageUnresponsiveError(error) ||
-        isBrowserLevelMethod(error.method)
-      ) {
-        throw error;
-      }
-      throw await this.#describeUnresponsivePage(
-        new PageUnresponsiveError(
-          error.method,
-          error.timeoutMs,
-          page.targetId,
-          error.sessionId ?? activeSessionId,
-        ),
-        page,
-      );
-    }
+    return this.#leasePage(
+      page,
+      async (context) => {
+        try {
+          return await operation(context);
+        } catch (error) {
+          if (
+            !isCdpRequestTimeoutError(error) ||
+            isPageUnresponsiveError(error) ||
+            isBrowserLevelMethod(error.method)
+          ) {
+            throw error;
+          }
+          // Keep the original Page lease until recovery ends, so another
+          // operation cannot start navigating this Page before stopLoading.
+          throw await this.#describeUnresponsivePage(
+            new PageUnresponsiveError(
+              error.method,
+              error.timeoutMs,
+              page.targetId,
+              error.sessionId ?? context.sessionId,
+            ),
+            page,
+          );
+        }
+      },
+      options,
+    );
   }
 
   async #frameSessions(
@@ -3507,11 +4768,9 @@ class Page {
 
   /**
    * Replace the runtime's generic "did not answer" error with one that names
-   * this Page and what happened next. The wait that just ran out was this
-   * call's whole budget, so a main-frame navigation that did not commit in it
-   * is stopped here, as goto does at its own timeout: the Page then answers
-   * again instead of costing every later call another full wait. Thrown from
-   * here so the stack shows the public call instead of a transport timer.
+   * this Page and what happened next. Only try to stop loading when the
+   * renderer also times out, not when it responds or the probe fails for
+   * another reason. Thrown here so the stack shows the public call.
    */
   async #describeUnresponsivePage(
     error: PageUnresponsiveError,
@@ -3533,9 +4792,6 @@ class Page {
     } catch {
       // The URL is a courtesy; the error stands without it.
     }
-    const recovered = error.sessionId
-      ? await this.#stopPendingNavigation(error.sessionId)
-      : "unknown";
     const described = new PageUnresponsiveError(
       error.method,
       error.waitedMs,
@@ -3543,8 +4799,25 @@ class Page {
       error.sessionId,
     );
     const head = `Page ${this.label}${url ? ` (${url})` : ""} did not answer ${error.method} within ${error.waitedMs}ms`;
+    // A responsive renderer may still be loading resources the screenshot
+    // needs. A readyState sample alone cannot prove navigation state.
+    const probe = error.sessionId
+      ? await probeRendererReadyState(this.#services, error.sessionId)
+      : undefined;
+    if (probe && probe !== "timeout") {
+      described.message =
+        `${head}, but it still answers JavaScript (document.readyState is "${probe.readyState}"). Nothing was stopped. ` +
+        (error.method === "Page.captureScreenshot"
+          ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry at most once; page.snapshot() and page.evaluate() work meanwhile, and page.evaluate() can read a canvas through canvas.toDataURL('image/png')."
+          : "Retry the call once the Page has finished loading (page.waitForLoadState()), use page.snapshot() or page.evaluate() meanwhile, or continue on a new Page from task.newPage().");
+      return described;
+    }
+    const recovered =
+      probe === "timeout" && error.sessionId
+        ? await this.#stopPendingNavigation(error.sessionId)
+        : "unknown";
     if (recovered === "hung") {
-      described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung. Continue on a new Page from task.newPage(), or close this Page and open it again.`;
+      described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung or blocked by an open JavaScript dialog. If a dialog may be open from an earlier step, call page.acceptDialog() or page.dismissDialog(); otherwise continue on a new Page from task.newPage(), or close this Page and open it again.`;
     } else if (recovered === "unknown") {
       described.message =
         `${head}. ` +
@@ -3556,7 +4829,7 @@ class Page {
       described.message =
         `${head}: a main-frame navigation had started but not committed. ` +
         `It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}. ` +
-        "Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().";
+        "Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.";
     }
     return described;
   }
@@ -3712,12 +4985,10 @@ class Page {
         currentTargetId: page.targetId,
         ledger,
         pageBudget: this.#services.pageBudget,
-        spaceId: this.spaceId,
-        spaceName: this.#spaceName,
         tabs,
       });
     } catch {
-      return `[${this.label} | space ${JSON.stringify(this.#spaceName)}(${this.spaceId})]`;
+      return `[${this.label}]`;
     }
   }
 
@@ -3773,38 +5044,29 @@ function pageSnapshotOptionsError(message: string): TypeError {
   return new TypeError(`${message}. Expected: ${signature}`);
 }
 
+/**
+ * First line of a snapshot: which Page it shows. The space and its other
+ * Pages are in the round status line, so only a Page budget that is about to
+ * run out is added here, where the script can still reuse a Page instead of
+ * failing on newPage().
+ */
 function snapshotSourceHeader(input: {
   currentLabel: string;
   currentTargetId: string;
   ledger: PageLedger;
   pageBudget: number;
-  spaceId: number;
-  spaceName: string;
   tabs: RuntimeTab[];
 }): string {
-  const tabsByTarget = new Map(input.tabs.map((tab) => [tab.targetId, tab]));
-  const managedTargets = new Set(
-    Object.values(input.ledger.pages).map((page) => page.targetId),
+  const current = input.tabs.find(
+    (tab) => tab.targetId === input.currentTargetId,
   );
-  const current = tabsByTarget.get(input.currentTargetId);
-  const currentTitle = compactPageTitle(
-    current?.title || current?.url || "untitled",
-  );
-  const pages = Object.entries(input.ledger.pages).map(([label, page]) => {
-    const tab = tabsByTarget.get(page.targetId);
-    const title = compactPageTitle(tab?.title || tab?.url || "untitled");
-    return `${label}${page.targetId === input.currentTargetId ? "*" : ""} ${JSON.stringify(title)}`;
-  });
-  const untracked = input.tabs.filter(
-    (tab) => !managedTargets.has(tab.targetId),
-  ).length;
-  const managed = pages.length;
+  const title = compactPageTitle(current?.title || current?.url || "untitled");
+  const budgeted = budgetedPageCount(input.ledger);
   const budget =
-    managed >= input.pageBudget - 1
-      ? ` | budget ${managed}/${input.pageBudget}`
+    budgeted >= input.pageBudget - 1
+      ? ` | budget ${budgeted}/${input.pageBudget}`
       : "";
-  const inventory = pages.length > 0 ? ` — ${pages.join(", ")}` : "";
-  return `[${input.currentLabel} ${JSON.stringify(currentTitle)} | space ${JSON.stringify(input.spaceName)}(${input.spaceId}): ${managed} managed, ${untracked} untracked${inventory}${budget}]`;
+  return `[${input.currentLabel} ${JSON.stringify(title)}${budget}]`;
 }
 
 async function evaluateInSession<T>(
@@ -3968,12 +5230,7 @@ function waitForFunctionTimeoutError(
 }
 
 function isRetryablePageEvaluationError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return (
-    error.message.includes("Execution context was destroyed") ||
-    error.message.includes("Cannot find context with specified id") ||
-    error.message.includes("Inspected target navigated")
-  );
+  return isExecutionContextLostError(error);
 }
 
 function isRuntimeEvaluateTransportTimeout(error: unknown): boolean {
@@ -4025,7 +5282,7 @@ function evaluationExecutionDeadlineError(
   timeoutMs: number,
 ): PageEvaluationTimeoutError {
   return new PageEvaluationTimeoutError(
-    `${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects.`,
+    `${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
     {
       timeoutMs,
       executionStopped: true,
@@ -4072,7 +5329,7 @@ async function recoverPageEvaluationTimeout(
     (await pageEvaluationHealthProbe(services, sessionId))
   ) {
     return new PageEvaluationTimeoutError(
-      `${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects.`,
+      `${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
       {
         timeoutMs,
         executionStopped: true,
@@ -4089,7 +5346,7 @@ async function recoverPageEvaluationTimeout(
   const recovered = await stopPendingNavigationInSession(services, sessionId);
   if (recovered !== "hung") {
     const error = new PageEvaluationTimeoutError(
-      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().`,
+      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Reload or close the Page when that would be unsafe. Otherwise retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.`,
       {
         timeoutMs,
         executionStopped: false,
@@ -4144,6 +5401,33 @@ async function stopPendingNavigationInSession(
     };
   } catch {
     return "hung";
+  }
+}
+
+/**
+ * Distinguish an unanswered request from an unusable reply or a protocol error.
+ */
+async function probeRendererReadyState(
+  services: PageModelServices,
+  sessionId: string,
+): Promise<{ readyState: string } | "timeout" | undefined> {
+  try {
+    const response = await services.cdp(
+      "Runtime.evaluate",
+      {
+        expression: "document.readyState",
+        returnByValue: true,
+        awaitPromise: false,
+      },
+      sessionId,
+      PAGE_UNRESPONSIVE_PROBE_TIMEOUT_MS,
+    );
+    const value = response?.result?.value ?? response?.result?.result?.value;
+    return typeof value === "string" && value.length > 0
+      ? { readyState: value }
+      : undefined;
+  } catch (error) {
+    return isRuntimeEvaluateTransportTimeout(error) ? "timeout" : undefined;
   }
 }
 
@@ -4297,8 +5581,11 @@ async function fetchInPage({
       return { fetchError: `page.fetch timed out after ${timeoutMs}ms` };
     }
     let requestUrl = url;
+    let crossOrigin = false;
     try {
-      requestUrl = new URL(url, window.location.href).href;
+      const resolved = new URL(url, window.location.href);
+      requestUrl = resolved.href;
+      crossOrigin = resolved.origin !== window.location.origin;
     } catch {
       // Keep the caller's URL when it cannot be resolved in the Page.
     }
@@ -4306,10 +5593,13 @@ async function fetchInPage({
       error instanceof Error
         ? `${error.name}: ${error.message}`
         : String(error);
+    const hint = crossOrigin
+      ? ". Navigate to that origin first or open the URL with page.goto() instead."
+      : "";
     return {
       fetchError:
         `page.fetch uses window.fetch and obeys browser CORS. ` +
-        `Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}`,
+        `Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}${hint}`,
     };
   } finally {
     window.clearTimeout(timer);
@@ -4495,12 +5785,12 @@ function tabInventory(
   });
 }
 
-function assertUnmanagedPage(page: unknown): asserts page is UnmanagedPage {
-  if (!(page instanceof UnmanagedPage)) {
-    throw new TypeError(
-      "task.adopt requires an untracked page returned by task.tabs()",
-    );
-  }
+function isThenable(value: unknown): boolean {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }
 
 function pageBudgetError(
@@ -4510,13 +5800,15 @@ function pageBudgetError(
   tabs: RuntimeTab[],
 ): PageBudgetError {
   const tabsByTarget = new Map(tabs.map((tab) => [tab.targetId, tab]));
-  const entries = Object.entries(ledger.pages);
+  const entries = Object.entries(ledger.pages).filter(
+    ([, page]) => page.createdInTask,
+  );
   const lines = entries.map(([label, page]) => {
     const tab = tabsByTarget.get(page.targetId);
     const title = compactPageTitle(tab?.title || tab?.url || "untitled");
     return `  ${label.padEnd(6)} ${JSON.stringify(title)}${tab?.active ? " active" : ""}`;
   });
-  const suggestion = entries[0]?.[0] || "p1";
+  const suggestion = entries.find(([, page]) => page.openedBy === "agent")?.[0];
   return new PageBudgetError(
     task.id,
     limit,
@@ -4525,10 +5817,47 @@ function pageBudgetError(
       "",
       ...lines,
       "",
-      `Close: await task.page('${suggestion}').close()`,
-      `Reuse: await task.page('${suggestion}').goto(url)`,
+      ...(suggestion
+        ? [
+            `Reuse: await task.page('${suggestion}').goto(url)`,
+            `Close: await task.page('${suggestion}').close()`,
+          ]
+        : [
+            "Inspect task.tabs(); this host did not verify ownership of these tabs.",
+          ]),
     ].join("\n"),
   );
+}
+
+/**
+ * How error text refers to a task space: by the name the user sees in the
+ * browser, which every space locator accepts, or by id when it has no name.
+ */
+function taskSpaceLocatorText(space: { id: number; name: string }): string {
+  return space.name ? JSON.stringify(space.name) : String(space.id);
+}
+
+/** Tabs still showing a blank document, such as an untouched SDK anchor. */
+function ledgerTargetIds(ledger: PageLedger | undefined): Set<string> {
+  return ledger
+    ? new Set([
+        ...Object.values(ledger.pages).map((page) => page.targetId),
+        ...Object.keys(ledger.unmanagedTargets),
+        ...(ledger.retainedTargets ?? []),
+      ])
+    : new Set();
+}
+
+function blankTabIds(tabs: RuntimeTab[]): string[] {
+  return tabs
+    .filter((tab) => tab.url === "about:blank")
+    .map((tab) => tab.targetId);
+}
+
+/** Pages charged to the current task, independent of cleanup authority. */
+function budgetedPageCount(ledger: PageLedger): number {
+  return Object.values(ledger.pages).filter((page) => page.createdInTask)
+    .length;
 }
 
 function compactPageTitle(value: string): string {
@@ -4539,4 +5868,55 @@ function compactPageTitle(value: string): string {
 function configuredPageBudget(): number {
   const configured = Number(process.env.EGO_BROWSER_PAGE_BUDGET || 8);
   return Number.isInteger(configured) && configured > 0 ? configured : 8;
+}
+
+const REPEATED_HOST_TIMEOUT_THRESHOLD = 2;
+const MAX_HOST_TIMEOUT_ENTRIES = 200;
+
+function navigationTimeoutHost(url: string): string | undefined {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    return parsed.host.toLowerCase() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function recordHostNavigationTimeout(
+  tracker: Map<string, number> | undefined,
+  spaceId: number,
+  host: string,
+): number {
+  if (!tracker) return 0;
+  const key = `${spaceId}\0${host}`;
+  const count = (tracker.get(key) ?? 0) + 1;
+  tracker.delete(key);
+  if (tracker.size >= MAX_HOST_TIMEOUT_ENTRIES) {
+    const oldest = tracker.keys().next().value;
+    if (oldest !== undefined) tracker.delete(oldest);
+  }
+  tracker.set(key, count);
+  return count;
+}
+
+function clearHostNavigationTimeout(
+  tracker: Map<string, number> | undefined,
+  spaceId: number,
+  host: string,
+): void {
+  tracker?.delete(`${spaceId}\0${host}`);
+}
+
+function clearSpaceHostNavigationTimeouts(
+  tracker: Map<string, number> | undefined,
+  spaceId: number,
+): void {
+  if (!tracker || tracker.size === 0) return;
+  const prefix = `${spaceId}\0`;
+  for (const key of tracker.keys()) {
+    if (key.startsWith(prefix)) tracker.delete(key);
+  }
 }

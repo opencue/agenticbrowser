@@ -129,6 +129,7 @@ test("a newly created space atomically replaces stale state with agent page p1",
       label: "p1",
       targetId: "target-initial",
       openedBy: "agent",
+      createdInTask: true,
     });
     assert.deepEqual(await store.read(7), {
       browserInstanceId: "browser-current",
@@ -138,10 +139,16 @@ test("a newly created space atomically replaces stale state with agent page p1",
       releasedLabels: [],
       initialized: true,
       userControlPending: false,
+      controlGeneration: 0,
       unmanagedTargets: {},
       retainedTargets: [],
+      budgetTracked: true,
       pages: {
-        p1: { targetId: "target-initial", openedBy: "agent" },
+        p1: {
+          targetId: "target-initial",
+          openedBy: "agent",
+          createdInTask: true,
+        },
       },
     });
 
@@ -167,10 +174,11 @@ test("a reused space id starts conservatively in a new browser instance", async 
     assert.deepEqual(fresh.pages, {});
 
     const baseline = await secondBrowser.reconcile(7, ["target-existing"], {
-      autoAdoptNew: true,
+      assignLabels: true,
     });
-    assert.deepEqual(baseline.pages, {});
-    assert.equal(baseline.unmanagedTargets["target-existing"], "unknown");
+    assert.deepEqual(baseline.pages, {
+      p1: { targetId: "target-existing", openedBy: "unknown" },
+    });
 
     const persisted = await readLatest(rootDir, "space-7@browser-b");
     assert.equal(persisted.browserInstanceId, "browser-b");
@@ -275,6 +283,7 @@ test("a ledger from before instance ids is preserved and backfilled", async () =
       label: "p1",
       targetId: "target-live",
       openedBy: "agent",
+      createdInTask: true,
     });
     assert.equal(
       (await readLatest(rootDir, "space-7@browser-current")).browserInstanceId,
@@ -326,20 +335,6 @@ test("expired ledgers from other browser instances are removed", async () => {
   });
 });
 
-test("custom labels share the permanent used-label namespace", async () => {
-  await withTempLedger(async (rootDir) => {
-    const store = new PageLedgerStore({ rootDir });
-    const page = await store.addPage(2, "target-login", { as: "login" });
-
-    assert.equal(page.label, "login");
-    await store.closePage(2, "login");
-    await assert.rejects(
-      () => store.addPage(2, "target-new", { as: "login" }),
-      /page label already used: login/,
-    );
-  });
-});
-
 test("writes use a complete ledger document", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
@@ -353,12 +348,15 @@ test("writes use a complete ledger document", async () => {
       releasedLabels: [],
       initialized: true,
       userControlPending: false,
+      controlGeneration: 0,
       unmanagedTargets: {},
       retainedTargets: [],
+      budgetTracked: true,
       pages: {
         p1: {
           targetId: "target-a",
           openedBy: "agent",
+          createdInTask: true,
         },
       },
     });
@@ -605,6 +603,7 @@ test("old ledger metadata is accepted and removed on the next write", async () =
       label: "p1",
       targetId: "target-old",
       openedBy: "agent",
+      createdInTask: true,
     });
     await store.addPage(12, "target-new");
 
@@ -642,12 +641,15 @@ test("old handoff baselines migrate to a pending user-control boundary", async (
     assert.equal(restored.userControlPending, true);
 
     await store.reconcile(13, ["target-agent", "target-user"], {
-      autoAdoptNew: true,
+      assignLabels: true,
     });
     const persisted = await readLatest(rootDir, "space-13");
     assert.equal(persisted.userControlPending, false);
     assert.equal(Object.hasOwn(persisted, "handoffBaseline"), false);
-    assert.equal(persisted.unmanagedTargets["target-user"], "unknown");
+    assert.deepEqual(persisted.pages.p2, {
+      targetId: "target-user",
+      openedBy: "unknown",
+    });
   });
 });
 
@@ -676,35 +678,32 @@ test("legacy user origins are read conservatively as unknown", async () => {
   });
 });
 
-test("release removes a managed page without making its label reusable", async () => {
+test("a label released by an earlier runtime stays retired and its tab becomes a new Page", async () => {
   await withTempLedger(async (rootDir) => {
+    const path = join(rootDir, "space-3.json");
+    await writeFile(
+      path,
+      JSON.stringify({
+        spaceId: 3,
+        nextLabel: 2,
+        usedLabels: ["p1"],
+        releasedLabels: ["p1"],
+        initialized: true,
+        userControlPending: false,
+        unmanagedTargets: { "target-user": "unknown" },
+        pages: {},
+      }),
+    );
     const store = new PageLedgerStore({ rootDir });
-    const released = await store.addPage(3, "target-user", {
-      openedBy: "unknown",
+    await assert.rejects(() => store.getPage(3, "p1"), /page p1 was released/);
+
+    const reconciled = await store.reconcile(3, ["target-user"], {
+      assignLabels: true,
     });
-
-    assert.deepEqual(await store.releasePage(3, released.label), released);
-    await assert.rejects(
-      () => store.getPage(3, released.label),
-      /page p1 was released/,
-    );
-
-    const next = await store.addPage(3, "target-next");
-    assert.equal(next.label, "p2");
-
-    const reconciled = await store.reconcile(
-      3,
-      ["target-user", "target-next"],
-      { autoAdoptNew: true },
-    );
-    assert.equal(
-      Object.values(reconciled.pages).some(
-        (page) => page.targetId === "target-user",
-      ),
-      false,
-      "a released user page must not be silently adopted again",
-    );
-    assert.equal(reconciled.unmanagedTargets["target-user"], "unknown");
+    assert.deepEqual(reconciled.pages, {
+      p2: { targetId: "target-user", openedBy: "unknown" },
+    });
+    assert.deepEqual(reconciled.unmanagedTargets, {});
   });
 });
 
@@ -733,7 +732,7 @@ test("discard removes one completed space without affecting another", async () =
 
     assert.deepEqual((await store.read(7)).pages, {});
     assert.deepEqual((await store.read(8)).pages, {
-      p1: { targetId: "target-8", openedBy: "agent" },
+      p1: { targetId: "target-8", openedBy: "agent", createdInTask: true },
     });
   });
 });
@@ -754,6 +753,53 @@ test("reconciliation removes missing targets but permanently retires their label
   });
 });
 
+test("reconciliation preserves a Page added after its inventory was captured", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    const writer = new PageLedgerStore({ rootDir });
+    await store.addPage(4, "target-live");
+    const closed = await store.addPage(4, "target-closed");
+    const before = await store.read(4);
+    const newer = await writer.addPage(4, "target-late", {
+      openedBy: "unknown",
+    });
+
+    await store.reconcile(4, ["target-live"], { before, assignLabels: true });
+
+    await assert.rejects(() => store.getPage(4, closed.label), /was closed/);
+    assert.equal((await store.getPage(4, newer.label)).openedBy, "unknown");
+    await store.reconcile(4, ["target-live", "target-late"], {
+      assignLabels: true,
+    });
+    assert.equal(
+      (await store.getPage(4, newer.label)).targetId,
+      newer.targetId,
+    );
+  });
+});
+
+test("reconciliation cannot relabel a closed unmanaged target from a stale inventory", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    const writer = new PageLedgerStore({ rootDir });
+    await store.addPage(4, "live");
+    await store.keepUnmanaged(4, "old-anchor", "agent");
+    const before = await store.read(4);
+    await writer.reconcile(4, ["live"], {
+      confirmedClosedTargetIds: new Set(["old-anchor"]),
+    });
+
+    const reconciled = await store.reconcile(4, ["live", "old-anchor", "new"], {
+      before,
+      assignLabels: true,
+    });
+    assert.deepEqual(
+      Object.values(reconciled.pages).map(({ targetId }) => targetId),
+      ["live", "new"],
+    );
+  });
+});
+
 test("reconciliation leaves the ledger unchanged when every target is live", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
@@ -766,28 +812,77 @@ test("reconciliation leaves the ledger unchanged when every target is live", asy
   });
 });
 
-test("reconciliation protects the first control baseline and adopts later agent tabs", async () => {
+test("reconciliation labels unattributed tabs as unknown before and after the baseline", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
 
+    const empty = await store.reconcile(8, [], { assignLabels: true });
+    assert.equal(empty.initialized, false);
     const baseline = await store.reconcile(8, ["target-user"], {
-      autoAdoptNew: true,
+      assignLabels: true,
     });
-    assert.deepEqual(baseline.pages, {});
-    assert.equal(baseline.unmanagedTargets["target-user"], "unknown");
+    assert.deepEqual(baseline.pages, {
+      p1: { targetId: "target-user", openedBy: "unknown" },
+    });
+    assert.deepEqual(baseline.unmanagedTargets, {});
 
     const reconciled = await store.reconcile(
       8,
       ["target-user", "target-popup"],
-      { autoAdoptNew: true },
+      { assignLabels: true },
     );
-    assert.equal(reconciled.pages.p1.targetId, "target-popup");
-    assert.equal(reconciled.pages.p1.openedBy, "agent");
-    assert.equal(reconciled.unmanagedTargets["target-user"], "unknown");
+    assert.deepEqual(reconciled.pages.p2, {
+      targetId: "target-popup",
+      openedBy: "unknown",
+    });
   });
 });
 
-test("tabs opened during handoff remain unknown after takeover", async () => {
+test("partial inventories cannot erase the origin of previously protected tabs", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    const agent = await store.initializeCreatedSpace(8, "target-agent");
+    const user = await store.addPage(8, "target-user", { openedBy: "unknown" });
+    await store.keepUnmanaged(8, "target-unmanaged", "unknown");
+    await store.beginUserControl(8);
+
+    await store.reconcile(8, [agent.targetId], { assignLabels: true });
+    assert.deepEqual(await store.getPage(8, user.label), user);
+
+    const full = await store.reconcile(
+      8,
+      [agent.targetId, user.targetId, "target-unmanaged"],
+      { assignLabels: true },
+    );
+    assert.equal(full.pages[user.label].openedBy, "unknown");
+    const unmanaged = Object.values(full.pages).find(
+      (page) => page.targetId === "target-unmanaged",
+    );
+    assert.equal(unmanaged.openedBy, "unknown");
+  });
+});
+
+test("without control, reconciliation records no new tabs and keeps the boundary pending", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.addPage(8, "target-agent");
+    await store.beginUserControl(8);
+
+    const userOwned = await store.reconcile(8, ["target-agent", "target-user"]);
+    assert.deepEqual(Object.keys(userOwned.pages), ["p1"]);
+    assert.equal(userOwned.userControlPending, true);
+
+    const claimed = await store.reconcile(8, ["target-agent", "target-user"], {
+      assignLabels: true,
+    });
+    assert.deepEqual(claimed.pages.p2, {
+      targetId: "target-user",
+      openedBy: "unknown",
+    });
+  });
+});
+
+test("tabs opened during handoff become unknown-origin Pages after takeover", async () => {
   await withTempLedger(async (rootDir) => {
     const firstRound = new PageLedgerStore({ rootDir });
     await firstRound.addPage(8, "target-agent");
@@ -797,33 +892,69 @@ test("tabs opened during handoff remain unknown after takeover", async () => {
     const afterTakeover = await secondRound.reconcile(
       8,
       ["target-agent", "target-user"],
-      { autoAdoptNew: true },
+      { assignLabels: true },
     );
 
     assert.equal(afterTakeover.userControlPending, false);
-    assert.equal(afterTakeover.unmanagedTargets["target-user"], "unknown");
     assert.deepEqual(afterTakeover.pages, {
-      p1: { targetId: "target-agent", openedBy: "agent" },
+      p1: { targetId: "target-agent", openedBy: "agent", createdInTask: true },
+      p2: { targetId: "target-user", openedBy: "unknown" },
     });
 
-    const laterAgentPopup = await secondRound.reconcile(
+    const laterUnattributedTab = await secondRound.reconcile(
       8,
       ["target-agent", "target-user", "target-popup"],
-      { autoAdoptNew: true },
+      { assignLabels: true },
     );
-    assert.equal(laterAgentPopup.pages.p2.targetId, "target-popup");
-    assert.equal(laterAgentPopup.pages.p2.openedBy, "agent");
+    assert.deepEqual(laterUnattributedTab.pages.p3, {
+      targetId: "target-popup",
+      openedBy: "unknown",
+    });
+  });
+});
+
+test("an anchor the user navigated becomes an unknown-origin Page at the control boundary", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.keepUnmanaged(10, "target-anchor", "agent");
+    await store.keepUnmanaged(10, "target-blank-anchor", "agent");
+
+    const ownRound = await store.reconcile(
+      10,
+      ["target-anchor", "target-blank-anchor"],
+      {
+        assignLabels: true,
+        blankTargetIds: ["target-anchor", "target-blank-anchor"],
+      },
+    );
+    assert.deepEqual(
+      ownRound.pages,
+      {},
+      "anchors confirmed blank stay anchors",
+    );
+
+    await store.beginUserControl(10);
+    const afterTakeover = await store.reconcile(
+      10,
+      ["target-anchor", "target-blank-anchor"],
+      { assignLabels: true, blankTargetIds: ["target-blank-anchor"] },
+    );
+    assert.deepEqual(afterTakeover.pages, {
+      p1: { targetId: "target-anchor", openedBy: "unknown" },
+    });
+    assert.deepEqual(afterTakeover.unmanagedTargets, {
+      "target-blank-anchor": "agent",
+    });
   });
 });
 
 test("an explicitly unmanaged anchor is not adopted during reconciliation", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
-    await store.reconcile(10, [], { autoAdoptNew: true });
     await store.keepUnmanaged(10, "target-anchor", "agent");
 
     const reconciled = await store.reconcile(10, ["target-anchor"], {
-      autoAdoptNew: true,
+      assignLabels: true,
     });
 
     assert.deepEqual(reconciled.pages, {});
@@ -831,22 +962,333 @@ test("an explicitly unmanaged anchor is not adopted during reconciliation", asyn
   });
 });
 
-test("retained targets default to empty for ledgers from earlier runtimes", async () => {
-  const rootDir = await mkdtemp(join(tmpdir(), "ego-ledger-retained-test-"));
-  try {
+test("agent Pages of an earlier runtime's active ledger keep counting against the budget", async () => {
+  await withTempLedger(async (rootDir) => {
+    await writeFile(
+      join(rootDir, "space-9.json"),
+      JSON.stringify({
+        spaceId: 9,
+        nextLabel: 3,
+        usedLabels: ["p1", "p2"],
+        releasedLabels: [],
+        initialized: true,
+        userControlPending: false,
+        unmanagedTargets: {},
+        pages: {
+          p1: { targetId: "target-a", openedBy: "agent" },
+          p2: { targetId: "target-user", openedBy: "unknown" },
+        },
+      }),
+    );
     const store = new PageLedgerStore({ rootDir });
-    await store.retainForUser(5, ["target-kept"]);
-    const retained = await store.read(5);
-    assert.deepEqual(retained.retainedTargets, ["target-kept"]);
-    assert.deepEqual(retained.unmanagedTargets, { "target-kept": "agent" });
-    assert.equal(retained.initialized, false);
+    const migrated = await store.read(9);
+    assert.deepEqual(migrated.pages, {
+      p1: { targetId: "target-a", openedBy: "agent", createdInTask: true },
+      p2: { targetId: "target-user", openedBy: "unknown" },
+    });
 
-    const [file] = await readdir(rootDir);
-    const stored = JSON.parse(await readFile(join(rootDir, file), "utf8"));
-    delete stored.retainedTargets;
-    await writeFile(join(rootDir, file), JSON.stringify(stored));
+    // Pages kept by this runtime's finish() are not budgeted after a reload.
+    await store.retainForUser(9);
+    assert.deepEqual((await store.read(9)).pages.p1, {
+      targetId: "target-a",
+      openedBy: "agent",
+    });
+  });
+});
+
+test("retained targets default to empty for ledgers from earlier runtimes", async () => {
+  await withTempLedger(async (rootDir) => {
+    await writeFile(
+      join(rootDir, "space-5.json"),
+      JSON.stringify({
+        spaceId: 5,
+        nextLabel: 1,
+        usedLabels: [],
+        initialized: false,
+        unmanagedTargets: {},
+        pages: {},
+      }),
+    );
+    const store = new PageLedgerStore({ rootDir });
     assert.deepEqual((await store.read(5)).retainedTargets, []);
-  } finally {
-    await rm(rootDir, { recursive: true, force: true });
-  }
+  });
+});
+
+test("a partial claim preserves retained targets until they become agent Pages", async () => {
+  await withTempLedger(async (rootDir) => {
+    await writeFile(
+      join(rootDir, "space-5.json"),
+      JSON.stringify({
+        spaceId: 5,
+        nextLabel: 1,
+        usedLabels: [],
+        releasedLabels: [],
+        initialized: false,
+        userControlPending: false,
+        unmanagedTargets: { "target-kept": "agent" },
+        retainedTargets: ["target-kept"],
+        pages: {},
+      }),
+    );
+    const store = new PageLedgerStore({ rootDir });
+
+    const partial = await store.reconcile(5, ["target-user"], {
+      assignLabels: true,
+      afterUserControl: true,
+      completeInventory: false,
+      browserLiveTargetIds: new Set(["target-kept", "target-user"]),
+    });
+    assert.deepEqual(partial.retainedTargets, ["target-kept"]);
+    assert.deepEqual(partial.unmanagedTargets, { "target-kept": "agent" });
+    await store.retainForUser(5);
+    assert.deepEqual((await store.read(5)).retainedTargets, ["target-kept"]);
+
+    const claimed = await store.reconcile(5, ["target-kept", "target-user"], {
+      assignLabels: true,
+      afterUserControl: true,
+    });
+    assert.deepEqual(claimed.pages, {
+      p1: { targetId: "target-user", openedBy: "unknown" },
+      p2: { targetId: "target-kept", openedBy: "agent" },
+    });
+    assert.deepEqual(claimed.retainedTargets, []);
+    assert.deepEqual(claimed.unmanagedTargets, {});
+  });
+});
+
+test("a live agent Page missing from a partial scope keeps its label and budget", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.initializeCreatedSpace(6, "target-visible");
+    const page = await store.addPage(6, "target-omitted");
+    const partial = await store.reconcile(6, ["target-visible"], {
+      assignLabels: true,
+      completeInventory: false,
+      browserLiveTargetIds: new Set(["target-visible", "target-omitted"]),
+    });
+    assert.equal(partial.pages[page.label]?.targetId, page.targetId);
+    assert.equal(partial.pages[page.label]?.createdInTask, true);
+  });
+});
+
+test("retainForUser keeps labels and origin, stops counting them, and marks the user boundary", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.initializeCreatedSpace(6, "target-a");
+    await store.addPage(6, "target-b");
+    await store.closePage(6, "p1");
+    await store.keepUnmanaged(6, "target-anchor", "agent");
+
+    await store.retainForUser(6);
+    const retained = await store.read(6);
+    assert.deepEqual(retained.pages, {
+      p2: { targetId: "target-b", openedBy: "agent" },
+    });
+    assert.equal(retained.userControlPending, true);
+    assert.deepEqual(retained.unmanagedTargets, { "target-anchor": "agent" });
+
+    const claimed = await store.reconcile(
+      6,
+      ["target-b", "target-anchor", "target-user"],
+      { assignLabels: true, afterUserControl: true },
+    );
+    assert.deepEqual(claimed.pages, {
+      p2: { targetId: "target-b", openedBy: "agent" },
+      p3: { targetId: "target-user", openedBy: "unknown" },
+    });
+    assert.deepEqual(claimed.unmanagedTargets, { "target-anchor": "agent" });
+    assert.equal((await store.addPage(6, "target-c")).label, "p4");
+  });
+});
+
+test("an aborted reconcile writes nothing once its read returns late", async () => {
+  await withTempLedger(async (rootDir) => {
+    const setup = new PageLedgerStore({ rootDir });
+    await setup.reconcile(7, ["target-a"], { assignLabels: true });
+
+    // The read inside reconcile is delayed past the caller's deadline.
+    let releaseRead;
+    class SlowReadStore extends PageLedgerStore {
+      async read(spaceId) {
+        await new Promise((resolve) => {
+          releaseRead = resolve;
+        });
+        return super.read(spaceId);
+      }
+    }
+    const store = new SlowReadStore({ rootDir });
+    const controller = new AbortController();
+    const reconciling = store.reconcile(7, ["target-b"], {
+      assignLabels: true,
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    releaseRead();
+
+    await assert.rejects(reconciling, { name: "AbortError" });
+    const after = await setup.read(7);
+    assert.deepEqual(
+      Object.values(after.pages).map((page) => page.targetId),
+      ["target-a"],
+      "the stale tab list did not replace the ledger",
+    );
+  });
+});
+
+test("retainForUser retires snapshot refs without reusing IDs or Page labels", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({
+      rootDir,
+      browserInstanceId: "browser-a",
+    });
+    await store.initializeCreatedSpace(6, "target-a");
+    await store.setPageRefs(6, "p1", {
+      nextRef: 2,
+      refs: [
+        {
+          refId: "1",
+          backendNodeId: 42,
+          documentId: "document-a",
+          active: true,
+        },
+      ],
+    });
+    assert.ok((await store.getPage(6, "p1")).refs);
+
+    await store.retainForUser(6);
+    const retained = await store.read(6);
+    const retiredRefs = { nextRef: 2, refs: [] };
+    const retainedPage = {
+      targetId: "target-a",
+      openedBy: "agent",
+      refs: retiredRefs,
+    };
+    assert.deepEqual(retained.pages, { p1: retainedPage });
+    assert.equal(retained.userControlPending, true);
+    assert.deepEqual(retained.usedLabels, ["p1"]);
+    assert.deepEqual((await store.getPage(6, "p1")).refs, retiredRefs);
+
+    // The label is still claimed: a later claim reuses it and closes only
+    // the agent's own Page.
+    const claimed = await store.reconcile(6, ["target-a", "target-user"], {
+      assignLabels: true,
+      afterUserControl: true,
+    });
+    assert.deepEqual(claimed.pages, {
+      p1: retainedPage,
+      p2: { targetId: "target-user", openedBy: "unknown" },
+    });
+    assert.deepEqual((await store.getPage(6, "p1")).refs, retiredRefs);
+  });
+});
+
+test("reconcile fast path returns the latest ledger after an intervening write", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.addPage(4, "target-live");
+    const before = await store.read(4);
+
+    // An intervening writer closes p1; the stale snapshot must not win.
+    const writer = new PageLedgerStore({ rootDir });
+    await writer.closePage(4, "p1");
+
+    const reconciled = await store.reconcile(4, ["target-live"], { before });
+    assert.deepEqual(Object.keys(reconciled.pages), []);
+    assert.deepEqual(reconciled.usedLabels, ["p1"]);
+    await assert.rejects(() => store.getPage(4, "p1"), /page p1 was closed/);
+  });
+});
+
+test("reconcile fast path does not keep a stale user-control boundary after an intervening claim", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.addPage(4, "target-agent");
+    await store.beginUserControl(4);
+    const before = await store.read(4);
+    assert.equal(before.userControlPending, true);
+
+    // An intervening round claims the space and clears the boundary.
+    const writer = new PageLedgerStore({ rootDir });
+    await writer.reconcile(4, ["target-agent", "target-user"], {
+      assignLabels: true,
+      afterUserControl: true,
+    });
+
+    // No apparent change to the live tabs: the stale snapshot must not be
+    // returned, and the cleared boundary must not come back.
+    const reconciled = await store.reconcile(
+      4,
+      ["target-agent", "target-user"],
+      { before },
+    );
+    assert.equal(reconciled.userControlPending, false);
+    assert.deepEqual(reconciled.pages, {
+      p1: { targetId: "target-agent", openedBy: "agent", createdInTask: true },
+      p2: { targetId: "target-user", openedBy: "unknown" },
+    });
+  });
+});
+
+test("reconcile rejects stale inventories after handoff and reclaim restore the flags", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.initializeCreatedSpace(4, "target-agent");
+    const before = await store.read(4);
+    const writer = new PageLedgerStore({ rootDir });
+    await writer.beginUserControl(4);
+    await writer.reconcile(4, ["target-agent"], { assignLabels: true });
+
+    for (const inventory of [["target-agent"], ["stale-target"]]) {
+      await assert.rejects(
+        store.reconcile(4, inventory, { before, assignLabels: true }),
+        /changed control during tab reconciliation/,
+      );
+    }
+    assert.equal((await store.getPage(4, "p1")).targetId, "target-agent");
+  });
+});
+
+test("retiring a legacy retained target drops its old blank-anchor provenance", async () => {
+  await withTempLedger(async (rootDir) => {
+    await writeFile(
+      join(rootDir, "space-4.json"),
+      JSON.stringify({
+        spaceId: 4,
+        nextLabel: 1,
+        usedLabels: [],
+        initialized: true,
+        userControlPending: true,
+        pages: {},
+        unmanagedTargets: { "old-target": "agent" },
+        retainedTargets: ["old-target"],
+      }),
+    );
+    const store = new PageLedgerStore({ rootDir });
+    const boundary = await store.reconcile(4, ["user-target"], {
+      assignLabels: true,
+      completeInventory: true,
+    });
+    assert.deepEqual(boundary.retainedTargets, []);
+    assert.deepEqual(boundary.unmanagedTargets, {});
+    await store.reconcile(4, ["user-target", "old-target"], {
+      assignLabels: true,
+      blankTargetIds: ["old-target"],
+    });
+    assert.equal((await store.getPage(4, "p2")).openedBy, "unknown");
+  });
+});
+
+test("reconcile fast path rejects an intervening handoff when assigning labels", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.initializeCreatedSpace(4, "target-agent");
+    const before = await store.read(4);
+    await new PageLedgerStore({ rootDir }).beginUserControl(4);
+
+    await assert.rejects(
+      store.reconcile(4, ["target-agent"], { before, assignLabels: true }),
+      /changed control during tab reconciliation/,
+    );
+  });
 });

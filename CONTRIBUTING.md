@@ -92,6 +92,13 @@ ego-lite/
 
 ## 4. Local Development Setup
 
+`package/ego-browser-v2` tracks `citrolabs/ego-lite`'s `package/ego-browser`
+at upstream tag `v2.3.0`. Keep the site-learning overlay when updating it:
+upstream removed learning packs and the code that runs them, but this fork
+still ships both. The overlay retains `src/learning/`, the learning helpers,
+the bundled packs, and their validator. Keep other port extensions in
+`package/ego-v2-ext`, not in the vendored runtime.
+
 > All commands run from `package/ego-browser-v2/`.
 
 ```bash

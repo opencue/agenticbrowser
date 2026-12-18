@@ -97,6 +97,9 @@ after(async () => {
 // loginPreflight
 // ---------------------------------------------------------------------------
 
+// v2.3 appends a round status after the script's own output.
+const readResult = (stdout) => JSON.parse(stdout.split("\n", 1)[0]);
+
 describe("task.loginPreflight (browser)", () => {
   it("empty form → needsUser:true, no credential values in result", async () => {
     const fixture = `file://${join(FIXTURE_DIR, "auth-login.html")}`;
@@ -108,7 +111,7 @@ const r = await task.loginPreflight({ waitForAutofill: 0 });
 console.log(JSON.stringify(r));
 await task.finish({ keep: [] });
 `);
-    const r = JSON.parse(out.trim());
+    const r = readResult(out);
     assert.equal(r.detected, true, "login form should be detected");
     assert.equal(r.ready, false, "empty fields: not ready");
     assert.equal(r.needsUser, true, "empty fields: needsUser");
@@ -129,7 +132,7 @@ const submitted = await page.evaluate(() => document.body.dataset.submitted === 
 console.log(JSON.stringify({ ...r, pageSubmitted: submitted }));
 await task.finish({ keep: [] });
 `);
-    const r = JSON.parse(out.trim());
+    const r = readResult(out);
     assert.equal(r.detected, true, "login form detected");
     assert.equal(r.ready, true, "pre-filled: ready");
     assert.equal(r.needsUser, false, "pre-filled: no user needed");
@@ -156,7 +159,7 @@ const r = await task.handleChallenge({ waitForAutomatic: 0 });
 console.log(JSON.stringify(r));
 await task.finish({ keep: [] });
 `);
-    const r = JSON.parse(out.trim());
+    const r = readResult(out);
     assert.deepEqual(r, { detected: false, handled: false });
   });
 
@@ -176,9 +179,10 @@ try {
   result = { detected: true, provider: 'hcaptcha', kind: 'captcha', handled: false, error: err.message };
 }
 console.log(JSON.stringify(result));
-await task.finish({ keep: [] });
+const cleanup = await takeOverTaskSpace(task.spaceId);
+await cleanup.finish({ keep: [] });
 `);
-    const r = JSON.parse(out.trim());
+    const r = readResult(out);
     assert.equal(r.detected, true, "challenge detected");
     assert.equal(r.provider, "hcaptcha", "provider is hcaptcha");
     assert.equal(r.kind, "captcha", "kind is captcha");
@@ -199,9 +203,10 @@ try {
   err = e.message;
 }
 console.log(JSON.stringify({ threw: Boolean(err), msg: err || '' }));
-await task.finish({ keep: [] });
+const cleanup = await takeOverTaskSpace(task.spaceId);
+await cleanup.finish({ keep: [] });
 `);
-    const r = JSON.parse(out.trim());
+    const r = readResult(out);
     assert.equal(r.threw, true, "should have thrown in headless mode");
     assert.match(r.msg, /not visible/i, "error mentions 'not visible'");
   });

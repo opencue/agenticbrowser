@@ -177,6 +177,12 @@ export async function createEgoShim({
       cursor.reading();
       return snapshot.snapshot(options);
     },
+    async snapshotInSession(options, sessions) {
+      const error = taskSpaces.pageControlErrorSync();
+      if (error) return error;
+      cursor.reading();
+      return snapshot.snapshot(options, sessions);
+    },
 
     // --- Task spaces --------------------------------------------------------
     listTaskSpaces: taskSpaces.listTaskSpaces,
@@ -247,6 +253,7 @@ export async function createEgoShim({
     notifyUserAction,
     async takeOverTaskSpace(id) {
       const result = await taskSpaces.takeOverTaskSpace(id);
+      if (result?.error) return result;
       await userActions.markResumed().catch(() => {});
       await userActions.clear().catch(() => {});
       cursor.show();
@@ -254,6 +261,7 @@ export async function createEgoShim({
     },
     completeTaskSpace: taskSpaces.completeTaskSpace,
     closeTaskSpace: taskSpaces.closeTaskSpace,
+    closeTaskSpaceIfUnchanged: taskSpaces.closeTaskSpaceIfUnchanged,
     prepareFailedTaskSpaceCleanup: taskSpaces.prepareFailedTaskSpaceCleanup,
 
     // --- The agent's cursor -------------------------------------------------

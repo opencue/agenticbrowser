@@ -142,6 +142,12 @@ function fakeLiveTargetsCdp(initial) {
     live,
     async call(method, params) {
       calls.push({ method, params });
+      if (
+        method === "Target.getTargetInfo" &&
+        !live.includes(params.targetId)
+      ) {
+        throw new Error("No target with given id found");
+      }
       if (method === "Target.getTargets") {
         return {
           targetInfos: live.map((targetId) => ({
@@ -202,6 +208,292 @@ const baseSpace = {
 };
 
 describe("the space's blank anchor tab is used, not stranded", () => {
+  it("rejects a guarded close whose tracked IDs repeat and omit a live target", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: undefined,
+      targetIds: ["anchor", "anchor"],
+    });
+    const live = new Map(
+      ["anchor", "outside"].map((targetId) => [
+        targetId,
+        { type: "page", targetId, url: "about:blank" },
+      ]),
+    );
+    const closed = [];
+    const api = createTaskSpacesApi({
+      async call(method, params) {
+        if (method === "Target.getTargets") {
+          return { targetInfos: [...live.values()] };
+        }
+        if (method === "Target.getTargetInfo") {
+          if (!live.has(params.targetId))
+            throw new Error("No target with given id found");
+          return { targetInfo: live.get(params.targetId) };
+        }
+        if (method === "Target.closeTarget") {
+          closed.push(params.targetId);
+          live.delete(params.targetId);
+        }
+        return {};
+      },
+    });
+    const result = await api.closeTaskSpaceIfUnchanged({
+      spaceId: 1,
+      targetIds: ["anchor", "outside"],
+      blankTargetIds: [],
+    });
+    assert.deepEqual(closed, []);
+    assert.deepEqual(result, { closed: false });
+  });
+
+  it("rechecks every guarded anchor before closing other tabs", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: undefined,
+      targetIds: ["work", "anchor"],
+    });
+    const live = ["work", "anchor"].map((targetId) => ({
+      type: "page",
+      targetId,
+      url: targetId === "anchor" ? "about:blank" : "https://example.test/work",
+    }));
+    const closed = [];
+    const api = createTaskSpacesApi({
+      async call(method, params) {
+        if (method === "Target.getTargets") return { targetInfos: live };
+        if (method === "Target.getTargetInfo") {
+          if (params.targetId === "anchor")
+            return { targetInfo: { url: "https://example.test/user" } };
+          if (closed.includes(params.targetId))
+            throw new Error("No target with given id found");
+          return { targetInfo: live[0] };
+        }
+        if (method === "Target.closeTarget") closed.push(params.targetId);
+        return {};
+      },
+    });
+    const result = await api.closeTaskSpaceIfUnchanged({
+      spaceId: 1,
+      targetIds: ["work", "anchor"],
+      blankTargetIds: ["anchor"],
+    });
+    assert.deepEqual(result, { closed: false });
+    assert.deepEqual(closed, []);
+  });
+
+  for (const change of [
+    "navigate anchor",
+    "close pending",
+    "close delayed",
+    "unchanged",
+  ]) {
+    it(`guards a shared space close: ${change}`, async () => {
+      await seed({ ...baseSpace, browserContextId: undefined });
+      const live = new Map([
+        [
+          "anchor",
+          {
+            type: "page",
+            targetId: "anchor",
+            url: "about:blank",
+            browserContextId: "ctx",
+          },
+        ],
+      ]);
+      if (change === "navigate anchor")
+        live.get("anchor").url = "https://example.com/user";
+      const calls = [];
+      let closing = false;
+      let closingReads = 0;
+      const api = createTaskSpacesApi({
+        async call(method, params) {
+          calls.push(method);
+          if (method === "Target.getTargets")
+            return { targetInfos: closing ? [] : [...live.values()] };
+          if (method === "Target.getTargetInfo") {
+            if (closing && change === "close delayed" && ++closingReads === 2) {
+              live.delete(params.targetId);
+            }
+            const targetInfo = live.get(params.targetId);
+            if (!targetInfo) throw new Error("No target with given id found");
+            return { targetInfo };
+          }
+          if (method === "Target.closeTarget") {
+            if (change === "close pending" || change === "close delayed") {
+              closing = true;
+              return { success: true };
+            }
+            return { success: live.delete(params.targetId) };
+          }
+          return {};
+        },
+      });
+      const receipt = await api.closeTaskSpaceIfUnchanged({
+        spaceId: 1,
+        targetIds: ["anchor"],
+        blankTargetIds: ["anchor"],
+      });
+      assert.equal(
+        receipt.closed,
+        ["unchanged", "close delayed"].includes(change),
+      );
+      if (change === "close delayed") assert.equal(closingReads, 2);
+      assert.ok(!calls.includes("Target.disposeBrowserContext"));
+      if (change === "navigate anchor") {
+        assert.ok(!calls.includes("Target.closeTarget"));
+        assert.equal(live.has("anchor"), true);
+      }
+      if (change === "close pending") {
+        assert.ok(calls.includes("Target.closeTarget"));
+        assert.deepEqual((await api.listTaskSpaces()).taskSpaces[0].targetIds, [
+          "anchor",
+        ]);
+        live.delete("anchor");
+        assert.deepEqual((await api.listTaskSpaces()).taskSpaces, []);
+      }
+    });
+  }
+
+  it("persists surviving IDs after an anchor changes during a guarded close", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: undefined,
+      targetIds: ["work", "anchor"],
+      activeTargetId: "work",
+    });
+    const targets = new Map(
+      ["work", "anchor"].map((targetId) => [
+        targetId,
+        { type: "page", targetId, url: "about:blank" },
+      ]),
+    );
+    const closed = [];
+    const api = createTaskSpacesApi({
+      async call(method, params) {
+        if (method === "Target.getTargets") {
+          return { targetInfos: [...targets.values()] };
+        }
+        if (method === "Target.getTargetInfo") {
+          const targetInfo = targets.get(params.targetId);
+          if (!targetInfo) throw new Error("No target with given id found");
+          return { targetInfo };
+        }
+        if (method === "Target.closeTarget") {
+          closed.push(params.targetId);
+          targets.delete(params.targetId);
+          targets.get("anchor").url = "https://example.test/user";
+        }
+        return {};
+      },
+    });
+    assert.deepEqual(
+      await api.closeTaskSpaceIfUnchanged({
+        spaceId: 1,
+        targetIds: ["work", "anchor"],
+        blankTargetIds: ["anchor"],
+      }),
+      { closed: false },
+    );
+    assert.deepEqual(closed, ["work"]);
+    const disk = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.deepEqual(disk.spaces[0].targetIds, ["anchor"]);
+    assert.equal(disk.spaces[0].activeTargetId, "anchor");
+  });
+
+  it("uses the original guard even if its caller changes it during close", async () => {
+    await seed({
+      ...baseSpace,
+      browserContextId: undefined,
+      targetIds: ["live"],
+      activeTargetId: "live",
+    });
+    const page = { type: "page", targetId: "live", url: "about:blank" };
+    const guard = { spaceId: 1, targetIds: ["live"], blankTargetIds: [] };
+    const api = createTaskSpacesApi({
+      async call(method) {
+        if (method === "Target.getTargets") return { targetInfos: [page] };
+        if (method === "Target.getTargetInfo") return { targetInfo: page };
+        if (method === "Target.closeTarget") guard.targetIds.length = 0;
+        // Chrome may acknowledge the close while a Page is still alive.
+        return { success: true };
+      },
+    });
+    assert.deepEqual(await api.closeTaskSpaceIfUnchanged(guard), {
+      closed: false,
+    });
+    const disk = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.deepEqual(disk.spaces[0].targetIds, ["live"]);
+  });
+
+  it("keeps an isolated context registered and tracks late user tabs until explicit close", async () => {
+    await seed(baseSpace);
+    const calls = [];
+    const page = (targetId, url) => ({
+      type: "page",
+      targetId,
+      url,
+      browserContextId: "ctx",
+    });
+    const live = [page("anchor", "about:blank")];
+    let omitNewTab = false;
+    const api = createTaskSpacesApi({
+      async call(method, params) {
+        calls.push(method);
+        if (method === "Target.getTargets")
+          return { targetInfos: omitNewTab ? [] : live };
+        if (method === "Target.getTargetInfo") {
+          const targetInfo = live.find(
+            (tab) => tab.targetId === params.targetId,
+          );
+          if (!targetInfo) throw new Error("No target with given id found");
+          return { targetInfo };
+        }
+        if (method === "Target.closeTarget") {
+          live.splice(
+            live.findIndex((tab) => tab.targetId === params.targetId),
+            1,
+          );
+          return { success: true };
+        }
+        return {};
+      },
+    });
+    const receipt = await api.closeTaskSpaceIfUnchanged({
+      spaceId: 1,
+      targetIds: ["anchor"],
+      blankTargetIds: ["anchor"],
+    });
+    assert.equal(receipt.closed, false);
+    assert.ok(!calls.includes("Target.closeTarget"));
+    assert.ok(!calls.includes("Target.disposeBrowserContext"));
+
+    await api.completeTaskSpace();
+    live.splice(0, 1, page("late-user", "https://example.com/unsaved"));
+    omitNewTab = true;
+    assert.deepEqual((await api.listTaskSpaces()).taskSpaces[0]?.targetIds, []);
+    assert.ok(!calls.includes("Target.disposeBrowserContext"));
+    omitNewTab = false;
+    const { taskSpaces } = await api.listTaskSpaces();
+    assert.deepEqual(taskSpaces[0].targetIds, ["late-user"]);
+    assert.equal(taskSpaces[0].ownership, "user");
+    assert.ok(!calls.includes("Target.createTarget"));
+    assert.ok(!calls.includes("Target.disposeBrowserContext"));
+    assert.equal((await api.closeTaskSpace()).done, true);
+    assert.ok(calls.includes("Target.disposeBrowserContext"));
+  });
+
+  it("does not take over a finished task space without an explicit claim", async () => {
+    await seed({ ...baseSpace, ownership: "user" });
+    const api = createTaskSpacesApi(fakeCdp("about:blank"));
+    assert.equal(
+      (await api.takeOverTaskSpace()).error_code,
+      "EGO_TASK_SPACE_INACTIVE",
+    );
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.equal(state.spaces[0].ownership, "user");
+  });
+
   it("reuses another window's tab when the selected space has none", async () => {
     await seed({ ...baseSpace, targetIds: [], pendingFirstTab: true });
     const cdp = fakeLiveTargetsCdp(["user-tab"]);

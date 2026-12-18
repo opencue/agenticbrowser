@@ -79,7 +79,7 @@ class FakeEgo {
 
   async listTabs() {
     this.calls.push(["listTabs"]);
-    return { tabs: [] };
+    return { tabs: [{ targetId: `tab-${this.selectedId}`, active: true }] };
   }
 }
 
@@ -144,6 +144,7 @@ test("taskspace e2e creates and selects a missing task space", async () => {
     selected: 1,
   });
   assert.deepEqual(ego.calls, [
+    ["listTaskSpaces"],
     ["listTaskSpaces"],
     ["createTaskSpace", "checkout-flow"],
     ["useTaskSpace", 1],
@@ -217,7 +218,14 @@ test("taskspace e2e claims and selects an existing user-owned task space", async
     ["useTaskSpace", 7],
     ["useTaskSpace", 7],
     ["listTabs"],
+    // Round-end status verifies ownership before selection and around tab listing.
+    ["listTaskSpaces"],
+    ["useTaskSpace", 7],
+    ["listTaskSpaces"],
+    ["listTabs"],
+    ["listTaskSpaces"],
   ]);
+  assert.match(result.stdout, /\n\[7 "checkout-flow" ready(: [^\]]*)?\]\n$/);
 });
 
 test("taskspace e2e useOrCreateTaskSpace reports a user-owned name as in use without selecting or claiming it", async () => {
@@ -234,7 +242,7 @@ test("taskspace e2e useOrCreateTaskSpace reports a user-owned name as in use wit
   await assert.rejects(
     () =>
       runTaskspaceScript(ego, `await useOrCreateTaskSpace("checkout-flow")`),
-    /already exists and belongs to the user \(id 7\)/,
+    /already exists and belongs to the user\.\n.*claimTaskSpace\(7\)/,
   );
   assert.deepEqual(ego.calls, [["listTaskSpaces"]]);
 });

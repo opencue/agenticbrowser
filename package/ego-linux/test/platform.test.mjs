@@ -187,7 +187,7 @@ describe("platform: finding a browser", () => {
     );
   });
 
-  it("reads a Windows browser version from file metadata without launching it", async () => {
+  it("reads a Windows browser version without launching it, even with a slow PowerShell start", async () => {
     let invocation;
     const version = await browserExecutableVersion(
       "C:\\Program Files\\Google's Chrome\\chrome.exe",
@@ -195,6 +195,9 @@ describe("platform: finding a browser", () => {
         platform: "win32",
         run: async (command, args, options) => {
           invocation = { command, args, options };
+          if (options.timeoutMs < 8_000) {
+            return { ok: false, reason: "timeout" };
+          }
           return {
             ok: true,
             stdout: "140.0.7339.80\r\n",
@@ -207,7 +210,7 @@ describe("platform: finding a browser", () => {
     assert.equal(version, "140.0.7339.80");
     assert.equal(invocation.command, "powershell.exe");
     assert.match(invocation.args.at(-1), /Google''s Chrome/);
-    assert.equal(invocation.options.timeoutMs, 5000);
+    assert.equal(invocation.options.timeoutMs, 15_000);
   });
 
   it("points at the Windows profile directories logins can be imported from", () => {

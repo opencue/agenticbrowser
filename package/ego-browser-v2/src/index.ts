@@ -121,7 +121,7 @@ export function installEgoSdk(
       else cliLogFn(line);
     });
     target.ego.helpers = installed;
-    target.ego.learnings = {};
+    target.ego.learnings ??= {};
     if (!(target.ego as Record<symbol, unknown>)[EGO_WRAPPED]) {
       const taskSelection: { spaceId?: unknown } = {};
       wrapCreateTab(target.ego);
@@ -154,6 +154,10 @@ if (isDirectCli()) {
   }
 } else {
   installEgoSdk();
+  // The host runs each heredoc in a short-lived process and does not have to
+  // call disposeEgoSdk(), so process exit is the only reliable end of the SDK
+  // round. Cleanup is synchronous and idempotent, which `exit` requires.
+  process.once("exit", disposeDownloadArtifacts);
 }
 
 function createCliLog() {
@@ -242,7 +246,6 @@ function wrapCreateTab(ego: EgoRuntime) {
 function exposeEgoMethods(target: InstallTarget, ego: EgoRuntime) {
   const skip = new Set([
     "helpers",
-    "learnings",
     "useTaskSpace",
     "createTaskSpace",
     "claimTaskSpace",

@@ -198,26 +198,8 @@ function renderSnapshotTree(
   return output;
 }
 
-/** Return whether one advertised locator resolves uniquely to its source ref. */
-export async function validateSnapshotLocator(
-  cdp: CdpAdapter,
-  pageSessionId: string,
-  iframeSessions: Map<string, string>,
-  ref: SnapshotRef,
-): Promise<boolean> {
-  const candidates = snapshotLocatorCandidates([ref]);
-  if (candidates.length === 0) return false;
-  const valid = await validateLocatorBackendNodes(
-    cdp,
-    pageSessionId,
-    iframeSessions,
-    candidates,
-  );
-  return valid.has(0);
-}
-
 /** Omit invalid native stable locators while retaining their short-lived refs. */
-export async function sanitizeSnapshotLocators(
+async function sanitizeSnapshotLocators(
   result: SnapshotResult,
   validator: (ref: SnapshotRef) => Promise<boolean>,
 ): Promise<SnapshotResult> {

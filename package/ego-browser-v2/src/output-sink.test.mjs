@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import {
   bufferOutput,
+  finalizeRoundStatus,
   flushSink,
   installLifecycleFlush,
   markHardStop,
@@ -16,6 +17,7 @@ import {
   markPageObserved,
   recordUnhandledPage,
 } from "../dist/src/page-discovery.js";
+import { touchRoundSpace } from "../dist/src/round-status.js";
 
 test("lifecycle flush writes synchronously when stdout exposes an fd", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ego-output-sink-test-"));
@@ -73,6 +75,27 @@ test("a swallowed hard stop discards the buffer and prints the owned message onc
   const out = fakeStream();
   flushSink(out, false);
   assert.equal(out.text(), "HARD STOP MESSAGE\n");
+});
+
+test("round refresh suppresses its own hard stop but not another operation's", async () => {
+  resetSink();
+  bufferOutput("must not be printed\n");
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  touchRoundSpace(7, "research", async () => {
+    markHardStop("refresh-only stop");
+    entered.resolve();
+    await release.promise;
+    return { state: "user_control", pages: null };
+  });
+  const refreshing = finalizeRoundStatus();
+  await entered.promise;
+  markHardStop("unrelated hard stop");
+  release.resolve();
+  await refreshing;
+  const out = fakeStream();
+  flushSink(out, false);
+  assert.equal(out.text(), "unrelated hard stop\n");
 });
 
 test("a thrown hard stop stays silent so the propagating error is not echoed twice", () => {

@@ -72,6 +72,32 @@ test("NativeOperationGate holds the selected space for the full operation", asyn
   ]);
 });
 
+test("a queued Page attaches to the same target and space it reserved", async () => {
+  const blocker = deferred();
+  const selected = [];
+  const gate = new NativeOperationGate({
+    async selectSpace(spaceId) {
+      selected.push(spaceId);
+    },
+    async ensureSession(targetId) {
+      return `session:${targetId}`;
+    },
+  });
+  const first = gate.withSpace(1, () => blocker.promise);
+  const descriptor = { spaceId: 2, targetId: "original" };
+  const next = gate.withPage(descriptor, (context) => context);
+  descriptor.spaceId = 3;
+  descriptor.targetId = "replacement";
+  blocker.resolve();
+  await first;
+  assert.deepEqual(await next, {
+    spaceId: 2,
+    targetId: "original",
+    sessionId: "session:original",
+  });
+  assert.deepEqual(selected, [1, 2]);
+});
+
 test("NativeOperationGate releases the queue after an operation fails", async () => {
   const selected = [];
   const gate = new NativeOperationGate({
@@ -127,6 +153,37 @@ test("NativeOperationGate resolves an explicit page session inside the space loc
   });
   assert.deepEqual(log, ["select:7", "attach:target-a", "run:session-a"]);
 });
+
+for (const nested of [false, true]) {
+  test(`an abort during session attachment stops the Page callback (nested=${nested})`, async () => {
+    const started = deferred();
+    const attachment = deferred();
+    const controller = new AbortController();
+    let callbackRan = false;
+    const gate = new NativeOperationGate({
+      async selectSpace() {},
+      ensureSession() {
+        started.resolve();
+        return attachment.promise;
+      },
+    });
+    const withPage = () =>
+      gate.withPage(
+        { spaceId: 7, targetId: "target-a" },
+        () => {
+          callbackRan = true;
+        },
+        { signal: controller.signal },
+      );
+    const work = nested ? gate.withSpace(7, withPage) : withPage();
+    await started.promise;
+    controller.abort(new Error("attachment cancelled"));
+    attachment.resolve("session-a");
+    await assert.rejects(work, /attachment cancelled/);
+    assert.equal(callbackRan, false);
+    assert.equal(await gate.withSpace(8, () => "recovered"), "recovered");
+  });
+}
 
 test("NativeOperationGate reuses same-space ownership for nested operations", async () => {
   const log = [];
@@ -186,4 +243,288 @@ test("NativeOperationGate forwards the withPage session budget to ensureSession"
   });
 
   assert.deepEqual(budgets, [undefined, 1_234]);
+});
+
+function recordingGate(log) {
+  return new NativeOperationGate({
+    async selectSpace(spaceId) {
+      log.push(`select:${spaceId}`);
+    },
+    async ensureSession(targetId) {
+      return `session:${targetId}`;
+    },
+  });
+}
+
+/** Start an operation that logs its start and waits until released. */
+function held(gate, log, name, spaceId, mode, page) {
+  const release = deferred();
+  const operation = async () => {
+    log.push(`start:${name}`);
+    await release.promise;
+    log.push(`end:${name}`);
+    return name;
+  };
+  const done = page
+    ? gate.withPage({ spaceId, targetId: page }, operation, { mode })
+    : gate.withSpace(spaceId, operation, { mode });
+  return { done, release: release.resolve };
+}
+
+test("shared operations in one space run together and select it once", async () => {
+  const log = [];
+  const gate = recordingGate(log);
+  const a = held(gate, log, "a", 1, "shared", "t-a");
+  const b = held(gate, log, "b", 1, "shared", "t-b");
+  const c = held(gate, log, "c", 1, "shared");
+  await turn();
+  await turn();
+  assert.equal(log[0], "select:1");
+  assert.deepEqual(log.slice(1).sort(), ["start:a", "start:b", "start:c"]);
+  a.release();
+  b.release();
+  c.release();
+  assert.deepEqual(await Promise.all([a.done, b.done, c.done]), [
+    "a",
+    "b",
+    "c",
+  ]);
+});
+
+test("queued shared work retries after a failed shared selection", async () => {
+  const firstSelection = deferred();
+  let attempts = 0;
+  const gate = new NativeOperationGate({
+    async selectSpace() {
+      if (++attempts === 1) {
+        await firstSelection.promise;
+        throw new Error("first selection failed");
+      }
+    },
+    async ensureSession(targetId) {
+      return `session:${targetId}`;
+    },
+  });
+  const run = (targetId) =>
+    gate.withPage({ spaceId: 1, targetId }, () => targetId, { mode: "shared" });
+  const first = assert.rejects(run("a"), /first selection failed/);
+  const other = assert.rejects(run("b"), /first selection failed/);
+  const retry = run("a");
+  await turn();
+  firstSelection.resolve();
+  await Promise.all([first, other, assert.doesNotReject(retry)]);
+  assert.equal(await retry, "a");
+  assert.equal(attempts, 2);
+});
+
+test("switching spaces waits for every shared holder, and later shared work waits its turn", async () => {
+  const log = [];
+  const gate = recordingGate(log);
+  const a = held(gate, log, "a", 1, "shared");
+  const b = held(gate, log, "b", 1, "shared");
+  await turn();
+  const other = held(gate, log, "other", 2, "shared");
+  // Same space as the current lease, but queued behind the switch.
+  const late = held(gate, log, "late", 1, "shared");
+  await turn();
+  assert.deepEqual(log, ["select:1", "start:a", "start:b"]);
+
+  a.release();
+  await a.done;
+  await turn();
+  assert.equal(log.includes("start:other"), false, "b still holds space 1");
+
+  b.release();
+  await b.done;
+  await turn();
+  assert.deepEqual(log.slice(-2), ["select:2", "start:other"]);
+  assert.equal(log.includes("start:late"), false);
+
+  other.release();
+  await other.done;
+  await turn();
+  assert.deepEqual(log.slice(-2), ["select:1", "start:late"]);
+  late.release();
+  await late.done;
+});
+
+test("an exclusive operation waits for shared work and holds the space alone", async () => {
+  const log = [];
+  const gate = recordingGate(log);
+  const read = held(gate, log, "read", 1, "shared", "t-a");
+  await turn();
+  const input = held(gate, log, "input", 1, "exclusive", "t-b");
+  const laterRead = held(gate, log, "laterRead", 1, "shared", "t-c");
+  await turn();
+  assert.deepEqual(log, ["select:1", "start:read"]);
+
+  read.release();
+  await read.done;
+  await turn();
+  await turn();
+  assert.deepEqual(log.slice(-2), ["select:1", "start:input"]);
+  assert.equal(log.includes("start:laterRead"), false);
+
+  input.release();
+  await input.done;
+  await turn();
+  await turn();
+  assert.equal(log.at(-1), "start:laterRead");
+  laterRead.release();
+  await laterRead.done;
+});
+
+test("operations on the same Page run one at a time even when shared", async () => {
+  const log = [];
+  const gate = recordingGate(log);
+  const elsewhere = held(gate, log, "elsewhere", 1, "shared", "t-b");
+  const first = held(gate, log, "first", 1, "shared", "t-a");
+  const second = held(gate, log, "second", 1, "shared", "t-a");
+  // Requests keep their arrival order: work behind a busy Page waits too.
+  const later = held(gate, log, "later", 1, "shared", "t-c");
+  await turn();
+  await turn();
+  assert.deepEqual(log, ["select:1", "start:elsewhere", "start:first"]);
+
+  first.release();
+  await first.done;
+  await turn();
+  await turn();
+  assert.deepEqual(log.slice(-2), ["start:second", "start:later"]);
+  second.release();
+  elsewhere.release();
+  later.release();
+  await Promise.all([second.done, elsewhere.done, later.done]);
+});
+
+test("a queued operation that aborts never selects its space", async () => {
+  const log = [];
+  const gate = recordingGate(log);
+  const busy = held(gate, log, "busy", 1, "exclusive");
+  await turn();
+  const controller = new AbortController();
+  const queued = gate.withSpace(
+    2,
+    async () => {
+      log.push("start:queued");
+    },
+    { mode: "shared", signal: controller.signal },
+  );
+  controller.abort();
+  await assert.rejects(queued, { name: "AbortError" });
+
+  busy.release();
+  await busy.done;
+  await turn();
+  assert.deepEqual(log, ["select:1", "start:busy", "end:busy"]);
+});
+
+test("abort during native selection prevents Page attachment and the callback", async () => {
+  const selecting = deferred();
+  const selected = deferred();
+  const gate = new NativeOperationGate({
+    async selectSpace() {
+      selecting.resolve();
+      await selected.promise;
+    },
+    async ensureSession() {
+      assert.fail("an aborted operation must not attach a Page");
+    },
+  });
+  const controller = new AbortController();
+  const pending = gate.withPage(
+    { spaceId: 7, targetId: "target-waiting" },
+    () => assert.fail("an aborted operation must not invoke its callback"),
+    { signal: controller.signal },
+  );
+  await selecting.promise;
+  controller.abort();
+  selected.resolve();
+  await assert.rejects(pending, { name: "AbortError" });
+});
+
+test("nested Page work cannot upgrade or outgrow its shared lease", async () => {
+  const log = [];
+  const gate = recordingGate(log);
+  const result = await gate.withPage(
+    { spaceId: 1, targetId: "t-a" },
+    () =>
+      gate.withPage(
+        { spaceId: 1, targetId: "t-a" },
+        ({ sessionId }) => sessionId,
+        { mode: "shared" },
+      ),
+    { mode: "shared" },
+  );
+  assert.equal(result, "session:t-a");
+  assert.deepEqual(log, ["select:1"]);
+
+  await assert.rejects(
+    gate.withPage(
+      { spaceId: 1, targetId: "t-a" },
+      () =>
+        gate.withPage(
+          { spaceId: 1, targetId: "t-a" },
+          () => "should not reach",
+          { mode: "exclusive" },
+        ),
+      { mode: "shared" },
+    ),
+    /cannot nest exclusive operation inside shared operation/,
+  );
+});
+
+test("nested work respects another Page's lease and an aborted request", async () => {
+  const gate = recordingGate([]);
+  const b = held(gate, [], "b", 1, "shared", "t-b");
+  await turn();
+  try {
+    await gate.withPage(
+      { spaceId: 1, targetId: "t-a" },
+      async () => {
+        await assert.rejects(
+          gate.withPage({ spaceId: 1, targetId: "t-b" }, assert.fail, {
+            mode: "shared",
+          }),
+          /cannot nest operation on page t-b/,
+        );
+        await assert.rejects(
+          gate.withSpace(1, assert.fail, {
+            mode: "shared",
+            signal: AbortSignal.abort(),
+          }),
+          { name: "AbortError" },
+        );
+      },
+      { mode: "shared" },
+    );
+  } finally {
+    b.release();
+    await b.done;
+  }
+});
+
+test("a lifecycle operation does not overtake a Page request made before it", async () => {
+  const log = [];
+  const gate = recordingGate(log);
+  const a1 = held(gate, log, "a1", 1, "shared", "t-a");
+  await turn();
+  const a2 = held(gate, log, "a2", 1, "shared", "t-a");
+  const finish = held(gate, log, "finish", 1, "exclusive");
+  await turn();
+  assert.deepEqual(log, ["select:1", "start:a1"]);
+
+  a1.release();
+  await a1.done;
+  await turn();
+  await turn();
+  assert.equal(log.at(-1), "start:a2", "a2 was requested before finish");
+
+  a2.release();
+  await a2.done;
+  await turn();
+  await turn();
+  assert.deepEqual(log.slice(-2), ["select:1", "start:finish"]);
+  finish.release();
+  await finish.done;
 });

@@ -25,6 +25,11 @@ import {
 export type SnapshotOptions = {
   scope?: "only_within_viewport" | "full_page" | "subtree";
   root?: number;
+  /**
+   * Frame that owns `root`. Backend node ids are only unique per renderer, so
+   * without it native snapshot prefers a main-document node with the same id.
+   */
+  frameId?: string;
   includeActionMarks?: boolean;
   includeStableLocator?: boolean;
 };
@@ -39,6 +44,13 @@ type ScreenshotClip = {
 
 export type ScreenshotScale = "css";
 
+export type SnapshotSessions = {
+  sessionId: string;
+  frames: Map<string, string> & {
+    parentFrameIds?: ReadonlyMap<string, string | undefined>;
+  };
+};
+
 export type CaptureScreenshotOptions = {
   full?: boolean;
   raw?: boolean;
@@ -51,10 +63,17 @@ export async function drainEvents() {
   return drainBrowserEvents(sessionId);
 }
 
-export async function snapshot(options: SnapshotOptions = {}) {
-  const result: any = await invokeEgo("snapshot", () =>
-    browserEgo().snapshot(options),
-  );
+export async function snapshot(
+  options: SnapshotOptions = {},
+  getSessions?: () => Promise<SnapshotSessions>,
+) {
+  const result: any = await invokeEgo("snapshot", async () => {
+    const ego = browserEgo();
+    if (getSessions && typeof ego.snapshotInSession === "function") {
+      return ego.snapshotInSession(options, await getSessions());
+    }
+    return ego.snapshot(options);
+  });
   compactSnapshotResult(result);
   browserSnapshotRefsToRefMap(browserRefMap, result.refs || []);
   return result;
@@ -69,7 +88,9 @@ export const snapshotRaw = snapshot;
  * @param {{scope?: "only_within_viewport"|"full_page"|"subtree", root?: number, includeActionMarks?: boolean, includeStableLocator?: boolean}} [options]
  * @returns {Promise<string>}
  */
-export async function snapshotText(options: SnapshotOptions = {}) {
+export async function snapshotText(
+  options: Omit<SnapshotOptions, "frameId"> = {},
+) {
   const result = await snapshot({
     scope: options.scope ?? "full_page",
     ...(options.root === undefined ? {} : { root: options.root }),

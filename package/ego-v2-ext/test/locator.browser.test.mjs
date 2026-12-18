@@ -91,6 +91,28 @@ after(async () => {
 
 // ---------------------------------------------------------------------------
 
+it("keeps port extensions when creating and reopening a v2.3 task space", async () => {
+  const created = await runScript(`
+const task = await createTaskSpace("v23 lifecycle");
+const page = task.page("p1");
+await page.goto(${JSON.stringify(FIXTURE)});
+console.log("SPACE:" + task.spaceId + ":" + typeof task.requestUserAction);
+`);
+  const match = created.match(/SPACE:(\d+):function/);
+  assert.ok(match, created);
+  assert.match(created, /"v23 lifecycle" ready: p1/);
+
+  const resumed = await runScript(`
+const task = await useTaskSpace(${match[1]});
+const page = task.page("p1");
+await page.getByRole("button", { name: "Submit" }).click();
+console.log("OUTPUT:" + await page.evaluate("document.getElementById('output').textContent"));
+await task.finish({ keep: [] });
+`);
+  assert.match(resumed, /OUTPUT:submitted/);
+  assert.match(resumed, /"v23 lifecycle" closed/);
+});
+
 describe("getByRole — click and read", () => {
   it("clicks a button by role and name, DOM updates", async () => {
     const out = await runScript(`

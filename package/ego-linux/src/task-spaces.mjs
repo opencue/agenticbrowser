@@ -11,6 +11,7 @@ import {
   ensurePrivateStateDir,
   securePrivateStateFile,
 } from "./private-state.mjs";
+import { targetIsGone } from "./tabs.mjs";
 
 /**
  * Task spaces, emulated as tracked sets of tabs.
@@ -328,40 +329,99 @@ export function createTaskSpacesApi(
   }
 
   /** Close one space's tabs without letting the last window disappear. */
-  async function closeTargets(state, targetIds, beforeClose) {
+  async function closeTargets(state, targetIds, beforeClose, assertTarget) {
     const ids = [...(targetIds || [])];
     await keepWindowOpen(state, ids);
     if (beforeClose) await beforeClose();
-    const failed = [];
     for (const targetId of ids) {
-      const result = await cdp
-        .call("Target.closeTarget", { targetId })
-        .catch(() => ({ success: false }));
-      if (result?.success === false) failed.push(targetId);
+      if (assertTarget) await assertTarget(targetId);
+      await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
     }
-    return failed;
   }
 
-  async function removeSpace(state, space) {
-    const failed = await closeTargets(state, space.targetIds, async () => {
-      // Keep target ownership durable until closure succeeds. If the final
-      // write fails, reconciliation will discard closed targets, not live ones.
-      delete space.pendingFirstTab;
-      await writeState(state);
-    });
-    if (failed.length > 0) {
-      const live = await livePageTargets().catch(() => null);
-      const remaining = live ? failed.filter((id) => live.has(id)) : failed;
-      if (remaining.length) {
-        space.targetIds = remaining;
-        space.activeTargetId = remaining.includes(space.activeTargetId)
-          ? space.activeTargetId
-          : remaining[0];
-        await writeState(state);
-        return false;
-      }
+  async function guardedTargetsMatch(space, guard) {
+    const live = await livePageTargets();
+    const expected = new Set(guard.targetIds);
+    const scoped = space.targetIds || [];
+    return (
+      expected.size > 0 &&
+      expected.size === guard.targetIds.length &&
+      expected.size === scoped.length &&
+      new Set(scoped).size === scoped.length &&
+      scoped.every((id) => expected.has(id) && live.has(id)) &&
+      guard.blankTargetIds.every(
+        (id) => expected.has(id) && live.get(id)?.url === "about:blank",
+      )
+    );
+  }
+
+  async function removeSpace(state, space, guard) {
+    // CDP cannot dispose a context conditional on its target set. Automated
+    // finish keeps the last existing tab instead; only explicit close can
+    // dispose the entire context.
+    if (
+      guard &&
+      (space.browserContextId || !(await guardedTargetsMatch(space, guard)))
+    ) {
+      return false;
     }
-    if (space.browserContextId) await disposeContext(space.browserContextId);
+    const ids = guard?.targetIds ?? space.targetIds ?? [];
+    const blankIds = new Set(guard?.blankTargetIds);
+    const changed = new Error("Task space tabs changed");
+    const assertBlank = async (id) => {
+      if (!blankIds.has(id)) return;
+      const { targetInfo } = await cdp
+        .call("Target.getTargetInfo", { targetId: id })
+        .catch(() => ({}));
+      if (targetInfo?.url !== "about:blank") throw changed;
+    };
+    let started = false;
+    await closeTargets(
+      state,
+      ids,
+      async () => {
+        // Keep target ownership durable until closure succeeds. If the final
+        // write fails, reconciliation will discard closed targets, not live ones.
+        delete space.pendingFirstTab;
+        await writeState(state);
+        if (guard) {
+          if (!(await guardedTargetsMatch(space, guard))) throw changed;
+          // Verify all anchors before any other tab is closed, then recheck
+          // each anchor immediately before closing it.
+          for (const id of blankIds) await assertBlank(id);
+        }
+        started = true;
+      },
+      guard ? assertBlank : undefined,
+    ).catch((error) => {
+      if (error !== changed) throw error;
+    });
+    // A guard may trip after some tabs closed. Reconcile confirmed closures
+    // before returning, so retry cannot mistake them for live tracked targets.
+    if (!started) return false;
+    // ACK and absence from a bulk inventory are not proof of destruction.
+    const deadline = Date.now() + 500;
+    const gone = await Promise.all(
+      ids.map(async (id) => {
+        while (!(await targetIsGone(cdp, id))) {
+          if (Date.now() >= deadline) return false;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        return true;
+      }),
+    );
+    const remaining = ids.filter((_, i) => !gone[i]);
+    if (remaining.length) {
+      space.targetIds = remaining;
+      space.activeTargetId = remaining.includes(space.activeTargetId)
+        ? space.activeTargetId
+        : remaining[0];
+      await writeState(state);
+      return false;
+    }
+    if (space.browserContextId) {
+      await disposeContext(space.browserContextId);
+    }
     state.spaces = state.spaces.filter((candidate) => candidate !== space);
     if (state.selectedId === space.id) state.selectedId = null;
     await writeState(state);
@@ -521,7 +581,7 @@ export function createTaskSpacesApi(
       const ids = space.targetIds || [];
       if (ids.length === 0) return space.pendingFirstTab === true;
       const tabs = ids.map((id) => live.get(id)).filter(Boolean);
-      if (tabs.length === 0) return false;
+      if (tabs.length !== ids.length) return false;
       return tabs.every((target) => target.url === "about:blank");
     });
     if (doomed.length === 0) return false;
@@ -645,8 +705,26 @@ export function createTaskSpacesApi(
     let changed = false;
 
     for (const space of state.spaces) {
-      const kept = (space.targetIds || []).filter((id) => live.has(id));
-      if (kept.length !== (space.targetIds || []).length) {
+      const tracked = space.targetIds || [];
+      const gone = await Promise.all(
+        tracked.map((id) => !live.has(id) && targetIsGone(cdp, id)),
+      );
+      const kept = tracked.filter((_, i) => !gone[i]);
+      if (space.browserContextId) {
+        const alreadyKept = new Set(kept);
+        for (const [id, target] of live) {
+          if (
+            target.browserContextId === space.browserContextId &&
+            !alreadyKept.has(id)
+          ) {
+            kept.push(id);
+          }
+        }
+      }
+      if (
+        kept.length !== tracked.length ||
+        kept.some((id, i) => id !== tracked[i])
+      ) {
         space.targetIds = kept;
         changed = true;
       }
@@ -657,17 +735,20 @@ export function createTaskSpacesApi(
           changed = true;
         }
       }
-      // Remembered while the pages are alive, so a restart has something to
-      // match them back by.
-      if (kept.length > 0) {
+      // One observed work page is enough to rule out an unused space.
+      if (
+        !space.lastContentAt &&
+        kept.some((id) => {
+          const url = live.get(id)?.url;
+          return url && url !== "about:blank";
+        })
+      ) {
+        space.lastContentAt = Date.now();
+        changed = true;
+      }
+      // Only replace the restore record with a complete observation.
+      if (kept.length > 0 && kept.every((id) => live.has(id))) {
         const urls = kept.map((id) => live.get(id).url).filter(Boolean);
-        // A space that has ever held a real page is never "opened and never
-        // used", however blank it looks right now — a tab is momentarily
-        // about:blank on every navigation.
-        if (!space.lastContentAt && urls.some((url) => url !== "about:blank")) {
-          space.lastContentAt = Date.now();
-          changed = true;
-        }
         if (urls.join("\n") !== (space.urls || []).join("\n")) {
           space.urls = urls;
           changed = true;
@@ -678,19 +759,26 @@ export function createTaskSpacesApi(
     if (readoptRestoredPages(state, live)) changed = true;
     if (await pruneAbandoned(state, live)) changed = true;
 
+    const emptyIsolated = state.spaces.some(
+      (space) =>
+        space.targetIds.length === 0 &&
+        space.pendingFirstTab !== true &&
+        space.browserContextId,
+    );
+    const contexts = emptyIsolated
+      ? await cdp.call("Target.getBrowserContexts").catch(() => ({}))
+      : {};
     const surviving = state.spaces.filter(
-      (space) => space.targetIds.length > 0 || space.pendingFirstTab === true,
+      (space) =>
+        space.targetIds.length > 0 ||
+        space.pendingFirstTab === true ||
+        // A missing tab is not proof that its context is empty. Continue to
+        // track it until explicitly closed or Chrome confirms it is gone.
+        (space.browserContextId &&
+          (!Array.isArray(contexts.browserContextIds) ||
+            contexts.browserContextIds.includes(space.browserContextId))),
     );
     if (surviving.length !== state.spaces.length) {
-      // Losing its last tab is how a space ends when the user closes tabs by
-      // hand, so an opt-in isolated context has to go the same way
-      // closeTaskSpace disposes one. Dropping the record alone would strand a
-      // live context holding a full cookie copy until the browser restarts.
-      for (const space of state.spaces) {
-        if (space.targetIds.length === 0 && space.browserContextId) {
-          await disposeContext(space.browserContextId);
-        }
-      }
       state.spaces = surviving;
       changed = true;
     }
@@ -1419,12 +1507,13 @@ export function createTaskSpacesApi(
     async claimTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "claimTaskSpace");
+        const previousOwnership = space.ownership;
         space.ownership = "agent";
         state.selectedId = space.id;
         pinnedSpaceId = space.id;
         await writeState(state);
         await focusSpace(space);
-        return space;
+        return { ...space, previousOwnership };
       });
     },
 
@@ -1456,12 +1545,19 @@ export function createTaskSpacesApi(
     async takeOverTaskSpace(id) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "takeOverTaskSpace");
+        const previousOwnership = space.ownership;
+        if (previousOwnership === "user") {
+          return {
+            error: "Finished task spaces must be claimed explicitly.",
+            error_code: "EGO_TASK_SPACE_INACTIVE",
+          };
+        }
         space.ownership = "agent";
         state.selectedId = space.id;
         pinnedSpaceId = space.id;
         await writeState(state);
         await focusSpace(space);
-        return { done: true };
+        return { done: true, previousOwnership };
       });
     },
 
@@ -1487,6 +1583,28 @@ export function createTaskSpacesApi(
           };
         }
         return { done: true };
+      });
+    },
+
+    async closeTaskSpaceIfUnchanged(guard) {
+      const request = {
+        spaceId: guard.spaceId,
+        targetIds: [...guard.targetIds],
+        blankTargetIds: [...guard.blankTargetIds],
+      };
+      return withStateLock(async (state) => {
+        const space = await requireSpace(
+          state,
+          request.spaceId,
+          "closeTaskSpaceIfUnchanged",
+        );
+        if (
+          space.ownership !== "agent" ||
+          effectiveSelectedId(state) !== space.id
+        ) {
+          return { closed: false };
+        }
+        return { closed: await removeSpace(state, space, request) };
       });
     },
 
@@ -1557,7 +1675,7 @@ export function createTaskSpacesApi(
                 .call("Target.activateTarget", { targetId: anchor })
                 .catch(() => {});
             }
-            return { targetId: anchor };
+            return { targetId: anchor, created: false };
           } finally {
             if (sessionId) {
               await cdp
@@ -1601,7 +1719,7 @@ export function createTaskSpacesApi(
           await closeUnusedWindowAnchor(state);
           await writeState(state);
         }
-        return result;
+        return { ...result, created: true };
       });
     },
 

@@ -78,6 +78,7 @@ export async function requestUserAction(
     );
   }
   const id = task.spaceId;
+  const handedOff = task.ownership === "agent";
 
   let presentation;
   if (task.ownership === "user") {
@@ -187,6 +188,7 @@ export async function requestUserAction(
     await takeOver(id);
   }
   await ego.clearUserAction(actionKey);
+  if (handedOff) await task.waitForControl();
   return { ...base, userResult: "done", resumed: true };
 }
 

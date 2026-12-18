@@ -19,6 +19,12 @@ export type PageOrigin = "agent" | "unknown";
 export type PageLedgerEntry = {
   targetId: string;
   openedBy: PageOrigin;
+  /**
+   * Counts against the current task's page budget. This is separate from
+   * origin: a legacy host can return an unverified tab for newPage().
+   * finish() clears the flag on the Pages it keeps.
+   */
+  createdInTask?: boolean;
   refs?: PageRefState;
 };
 
@@ -34,9 +40,24 @@ export type PageLedger = {
   releasedLabels: string[];
   initialized: boolean;
   userControlPending: boolean;
+  controlGeneration: number;
+  /**
+   * Tabs that are not Pages. Current runtimes record only the SDK's blank
+   * anchor tabs here (origin "agent"); "unknown" entries come from earlier
+   * runtimes and become Pages at the next reconcile with control.
+   */
   unmanagedTargets: Record<string, PageOrigin>;
-  /** Agent tabs an earlier finish() left open for the user. */
+  /**
+   * Written by earlier runtimes: agent tabs a finish() left open for the
+   * user. Read once and converted into agent-origin Pages.
+   */
   retainedTargets: string[];
+  /**
+   * Written by runtimes that track `createdInTask`. Without it, the agent
+   * Pages of an earlier runtime's ledger belong to a task still in progress
+   * and are read as budgeted.
+   */
+  budgetTracked: true;
   pages: Record<string, PageLedgerEntry>;
 };
 
@@ -87,24 +108,51 @@ class LedgerLockedError extends Error {
 
 type LedgerFile = { seq: number; path: string };
 
-/** Stable across Agent rounds and Node-service restarts in one Ego Lite run. */
+/** Stable across Agent rounds and Node-service restarts in one ego lite run. */
 export function runtimeInstanceId(parentPid = process.ppid): string {
   return `browser-host:${parentPid}`;
 }
 
 type AddPageOptions = {
-  as?: string;
   openedBy?: PageOrigin;
+  countAgainstBudget?: boolean;
+  /** Creating one Page does not establish a baseline if the inventory was empty. */
+  initialize?: boolean;
+  /** Discovery must not take ownership of an already recorded non-Page tab. */
+  discovered?: boolean;
 };
 
 type ReconcileOptions = {
-  autoAdoptNew?: boolean;
+  /**
+   * The agent controls the space: every live tab that is not an SDK anchor
+   * becomes a Page. Without control, new tabs are left unrecorded.
+   */
+  assignLabels?: boolean;
   afterUserControl?: boolean;
+  /** False when the scoped tab inventory cannot prove a control baseline. */
+  completeInventory?: boolean;
+  /** Independent browser-level target list, used to confirm tab closure. */
+  browserLiveTargetIds?: ReadonlySet<string>;
+  /** Tracked targets individually confirmed closed after a list omitted them. */
+  confirmedClosedTargetIds?: ReadonlySet<string>;
+  /** Ledger read before obtaining the tab inventory, when available. */
+  before?: PageLedger;
+  /**
+   * Live tabs still showing a blank document. An SDK anchor outside this set
+   * is treated as an unknown-origin Page; without the set, anchors stay anchors.
+   */
+  blankTargetIds?: Iterable<string>;
+  /**
+   * Aborts a reconcile the caller no longer waits for (the round-end status
+   * refresh after its deadline): it is checked after each read and before
+   * the write, so a late result never replaces newer ledger state.
+   */
+  signal?: AbortSignal;
 };
 
 /**
  * Stores durable page labels in one JSON document per task space and browser
- * instance. Space ids restart at 1 in every Ego Lite instance, so concurrent
+ * instance. Space ids restart at 1 in every ego lite instance, so concurrent
  * instances sharing the state directory must not share a file.
  *
  * Every write creates a new numbered version (`space-<id>@<instance>.<n>.json`)
@@ -163,7 +211,11 @@ export class PageLedgerStore {
     await this.#cleanupExpiredLedgers(browserInstanceId);
     const ledger = emptyLedger(spaceId, browserInstanceId);
     const label = nextAutomaticLabel(ledger, new Set());
-    const entry: PageLedgerEntry = { targetId, openedBy: "agent" };
+    const entry: PageLedgerEntry = {
+      targetId,
+      openedBy: "agent",
+      createdInTask: true,
+    };
     ledger.initialized = true;
     ledger.usedLabels.push(label);
     ledger.pages[label] = entry;
@@ -183,20 +235,22 @@ export class PageLedgerStore {
   }
 
   /**
-   * End a task whose space stays open for the user. Labels end with the task,
-   * but the origin of the tabs the agent left open survives so a later claim
-   * does not mistake them for user tabs. The ledger stays uninitialized: every
-   * other tab found at the claim is still treated as unknown.
+   * End a task whose space stays open for the user. The Pages left open keep
+   * their labels and origin, so a later claim continues with the same labels
+   * and closes only the agent's own Pages. Label numbering continues, the
+   * Pages stop counting against the budget, and tabs the user opens before
+   * the next claim are recorded as unknown origin.
    */
-  async retainForUser(spaceId: number, targetIds: string[]): Promise<void> {
-    assertSpaceId(spaceId);
-    targetIds.forEach(assertTargetId);
-    const ledger = emptyLedger(spaceId, await this.#currentBrowserInstanceId());
-    for (const targetId of targetIds) {
-      ledger.unmanagedTargets[targetId] = "agent";
-    }
-    ledger.retainedTargets = [...targetIds];
-    await this.#writeLatest(spaceId, ledger);
+  async retainForUser(spaceId: number): Promise<void> {
+    await this.#update(spaceId, (ledger) => {
+      for (const page of Object.values(ledger.pages)) {
+        delete page.createdInTask;
+        // The user can change the document; do not later reuse its ref IDs.
+        if (page.refs) page.refs = { nextRef: page.refs.nextRef, refs: [] };
+      }
+      ledger.userControlPending = true;
+      ledger.controlGeneration++;
+    });
   }
 
   async getPage(spaceId: number, label: string): Promise<ManagedPage> {
@@ -219,7 +273,6 @@ export class PageLedgerStore {
     options: AddPageOptions = {},
   ): Promise<ManagedPage> {
     assertTargetId(targetId);
-    if (options.as !== undefined) assertLabel(options.as);
     let added: ManagedPage;
     await this.#update(spaceId, (ledger) => {
       const existing = Object.entries(ledger.pages).find(
@@ -228,17 +281,26 @@ export class PageLedgerStore {
       if (existing) {
         throw new Error(`target ${targetId} is already page ${existing[0]}`);
       }
-
-      const used = new Set(ledger.usedLabels);
-      const label = options.as || nextAutomaticLabel(ledger, used);
-      if (used.has(label)) {
-        throw new Error(`page label already used: ${label}`);
+      if (
+        options.discovered &&
+        (Object.hasOwn(ledger.unmanagedTargets, targetId) ||
+          ledger.retainedTargets.includes(targetId))
+      ) {
+        throw new Error(
+          `target ${targetId} was already recorded outside discovery`,
+        );
       }
+
+      const label = nextAutomaticLabel(ledger, new Set(ledger.usedLabels));
+      const openedBy = options.openedBy || "agent";
       const entry: PageLedgerEntry = {
         targetId,
-        openedBy: options.openedBy || "agent",
+        openedBy,
+        ...(openedBy === "agent" || options.countAgainstBudget
+          ? { createdInTask: true }
+          : {}),
       };
-      ledger.initialized = true;
+      if (options.initialize !== false) ledger.initialized = true;
       delete ledger.unmanagedTargets[targetId];
       ledger.usedLabels.push(label);
       ledger.pages[label] = entry;
@@ -280,28 +342,6 @@ export class PageLedgerStore {
     return removed!;
   }
 
-  async releasePage(spaceId: number, label: string): Promise<ManagedPage> {
-    assertLabel(label);
-    let removed: ManagedPage;
-    await this.#update(spaceId, (ledger) => {
-      const entry = ledger.pages[label];
-      if (!entry) {
-        if (ledger.releasedLabels.includes(label)) {
-          throw new Error(`page ${label} was released`);
-        }
-        if (ledger.usedLabels.includes(label)) {
-          throw new Error(`page ${label} was closed`);
-        }
-        throw new Error(`page label not found: ${label}`);
-      }
-      removed = { label, ...entry };
-      delete ledger.pages[label];
-      ledger.releasedLabels.push(label);
-      ledger.unmanagedTargets[entry.targetId] = entry.openedBy;
-    });
-    return removed!;
-  }
-
   async keepUnmanaged(
     spaceId: number,
     targetId: string,
@@ -327,6 +367,7 @@ export class PageLedgerStore {
   async beginUserControl(spaceId: number): Promise<void> {
     await this.#update(spaceId, (ledger) => {
       ledger.userControlPending = true;
+      ledger.controlGeneration++;
     });
   }
 
@@ -343,97 +384,186 @@ export class PageLedgerStore {
     options: ReconcileOptions = {},
   ): Promise<PageLedger> {
     const live = new Set(liveTargetIds);
-    const current = await this.read(spaceId);
-    const hasMissingPage = Object.values(current.pages).some(
-      (page) => !live.has(page.targetId),
+    const current = options.before ?? (await this.read(spaceId));
+    options.signal?.throwIfAborted();
+    const assertUsableInventory = (ledger: PageLedger) => {
+      if (
+        live.size === 0 &&
+        (ledger.userControlPending ||
+          ledger.retainedTargets.length > 0 ||
+          Object.keys(ledger.pages).length > 0 ||
+          Object.keys(ledger.unmanagedTargets).length > 0)
+      ) {
+        throw new Error(
+          `task space ${spaceId} did not expose tabs; retry before changing Pages`,
+        );
+      }
+    };
+    if (live.size === 0) {
+      const latest = options.before ? await this.read(spaceId) : current;
+      options.signal?.throwIfAborted();
+      assertUsableInventory(latest);
+      // An empty first inventory cannot establish the control baseline.
+      return latest;
+    }
+    const blank = options.blankTargetIds
+      ? new Set(options.blankTargetIds)
+      : undefined;
+    const atUserBoundary = (ledger: PageLedger) =>
+      !ledger.initialized ||
+      options.afterUserControl === true ||
+      ledger.userControlPending;
+    const confirmedMissing = (targetId: string, origin: PageOrigin) =>
+      !live.has(targetId) &&
+      (options.confirmedClosedTargetIds?.has(targetId) ??
+        (options.browserLiveTargetIds
+          ? !options.browserLiveTargetIds.has(targetId)
+          : origin === "agent" &&
+            options.completeInventory !== false &&
+            !atUserBoundary(current)));
+    const hasMissingPage = Object.values(current.pages).some((page) =>
+      confirmedMissing(page.targetId, page.openedBy),
     );
-    const hasMissingUnmanaged = Object.keys(current.unmanagedTargets).some(
-      (targetId) => !live.has(targetId),
+    const hasMissingUnmanaged = Object.entries(current.unmanagedTargets).some(
+      ([targetId, origin]) => confirmedMissing(targetId, origin),
     );
-    const knownTargets = new Set([
-      ...Object.values(current.pages).map((page) => page.targetId),
-      ...Object.keys(current.unmanagedTargets),
-    ]);
-    const newTargets = [...live].filter(
-      (targetId) => !knownTargets.has(targetId),
+    const retiredRetained = new Set(
+      current.retainedTargets.filter(
+        (id) =>
+          !live.has(id) &&
+          (options.confirmedClosedTargetIds?.has(id) ??
+            (options.browserLiveTargetIds
+              ? !options.browserLiveTargetIds.has(id)
+              : options.completeInventory === true)),
+      ),
     );
-    const needsInitialization = !current.initialized;
-    const protectsUserTabs =
-      options.afterUserControl || current.userControlPending;
-    const shouldAdopt =
-      current.initialized &&
-      options.autoAdoptNew &&
-      !protectsUserTabs &&
-      newTargets.length > 0;
+    const unlabeled = unlabeledTargets(current, live, blank);
+    const needsLabels =
+      options.assignLabels === true &&
+      (unlabeled.length > 0 ||
+        !current.initialized ||
+        current.userControlPending);
+    const assertUnchangedControl = (ledger: PageLedger) => {
+      if (
+        ledger.controlGeneration !== current.controlGeneration ||
+        ledger.userControlPending !== current.userControlPending ||
+        ledger.initialized !== current.initialized
+      ) {
+        throw new Error(
+          `task space ${spaceId} changed control during tab reconciliation; retry`,
+        );
+      }
+    };
     if (
       !hasMissingPage &&
       !hasMissingUnmanaged &&
-      !needsInitialization &&
-      !protectsUserTabs &&
-      !shouldAdopt
+      retiredRetained.size === 0 &&
+      !needsLabels
     ) {
-      return current;
+      // Another writer may have changed the ledger since the inventory began.
+      const latest = options.before ? await this.read(spaceId) : current;
+      options.signal?.throwIfAborted();
+      if (options.assignLabels) assertUnchangedControl(latest);
+      return latest;
     }
 
-    return this.#update(spaceId, (ledger) => {
-      for (const [label, page] of Object.entries(ledger.pages)) {
-        if (!live.has(page.targetId)) delete ledger.pages[label];
-      }
-      for (const targetId of Object.keys(ledger.unmanagedTargets)) {
-        if (!live.has(targetId)) delete ledger.unmanagedTargets[targetId];
-      }
-      ledger.retainedTargets = ledger.retainedTargets.filter((targetId) =>
-        live.has(targetId),
-      );
-
-      const managedTargets = new Set(
-        Object.values(ledger.pages).map((page) => page.targetId),
-      );
-      const untracked = [...live].filter(
-        (targetId) =>
-          !managedTargets.has(targetId) &&
-          !Object.hasOwn(ledger.unmanagedTargets, targetId),
-      );
-      if (!ledger.initialized) {
-        // The first observable tab set is the control boundary. It may contain
-        // user pages from before claim/takeover, so preserve it rather than
-        // guessing that those tabs were opened by the current agent.
-        for (const targetId of untracked) {
-          ledger.unmanagedTargets[targetId] = "unknown";
+    return this.#update(
+      spaceId,
+      (ledger) => {
+        assertUnchangedControl(ledger);
+        // A later writer may have registered a live tab after the inventory
+        // was taken. Absence from that inventory is evidence only for entries
+        // that already existed and still describe the same target. Retire
+        // user tabs only when the independent browser list confirms closure.
+        for (const [label, page] of Object.entries(ledger.pages)) {
+          const known = current.pages[label];
+          if (
+            known?.targetId === page.targetId &&
+            known.openedBy === page.openedBy &&
+            confirmedMissing(page.targetId, page.openedBy)
+          ) {
+            delete ledger.pages[label];
+          }
         }
+        for (const targetId of Object.keys(ledger.unmanagedTargets)) {
+          if (
+            current.unmanagedTargets[targetId] ===
+              ledger.unmanagedTargets[targetId] &&
+            (retiredRetained.has(targetId) ||
+              confirmedMissing(targetId, ledger.unmanagedTargets[targetId]))
+          ) {
+            delete ledger.unmanagedTargets[targetId];
+          }
+        }
+        ledger.retainedTargets = ledger.retainedTargets.filter(
+          (targetId) => !retiredRetained.has(targetId),
+        );
+        if (!options.assignLabels) return;
+
+        // A tab first seen without a ledger, or after the user had control, may
+        // be the user's: record it as unknown origin so finish() leaves it open.
+        // It is still a Page the agent can operate.
+        const fromUser = atUserBoundary(ledger);
+        const retained = new Set(ledger.retainedTargets);
+        const used = new Set(ledger.usedLabels);
+        const previouslyManaged = new Set(
+          Object.values(current.pages).map((page) => page.targetId),
+        );
+        const previouslyUnlabeled = new Set([
+          ...Object.keys(current.unmanagedTargets),
+          ...current.retainedTargets,
+        ]);
+        for (const targetId of unlabeledTargets(ledger, live, blank)) {
+          // Don't resurrect any target another writer already removed.
+          if (
+            previouslyManaged.has(targetId) ||
+            (previouslyUnlabeled.has(targetId) &&
+              !retained.has(targetId) &&
+              !Object.hasOwn(ledger.unmanagedTargets, targetId))
+          )
+            continue;
+          // A tab's appearance in a list—even after agent control began—is
+          // not evidence the SDK opened it. Explicit creation and attributed
+          // target events register their origin separately.
+          const openedBy: PageOrigin = retained.has(targetId)
+            ? "agent"
+            : "unknown";
+          const label = nextAutomaticLabel(ledger, used);
+          used.add(label);
+          ledger.usedLabels.push(label);
+          ledger.pages[label] = {
+            targetId,
+            openedBy,
+          };
+          delete ledger.unmanagedTargets[targetId];
+        }
+        const labeled = new Set(
+          Object.values(ledger.pages).map((page) => page.targetId),
+        );
+        ledger.retainedTargets = ledger.retainedTargets.filter(
+          (targetId) => !labeled.has(targetId),
+        );
         ledger.initialized = true;
-        ledger.userControlPending = false;
-        return;
-      }
-      if (protectsUserTabs) {
-        for (const targetId of untracked) {
-          ledger.unmanagedTargets[targetId] = "unknown";
-        }
-        ledger.userControlPending = false;
-        return;
-      }
-      if (!options.autoAdoptNew) return;
-
-      const used = new Set(ledger.usedLabels);
-      for (const targetId of untracked) {
-        const label = nextAutomaticLabel(ledger, used);
-        used.add(label);
-        ledger.usedLabels.push(label);
-        ledger.pages[label] = {
-          targetId,
-          openedBy: "agent",
-        };
-      }
-    });
+        // A nonempty scoped list may still omit a user tab, including one
+        // never seen before. Keep treating first sightings conservatively
+        // until a browser-level inventory rules that out.
+        ledger.userControlPending =
+          fromUser && options.completeInventory === false;
+      },
+      options.signal,
+    );
   }
 
   async #update(
     spaceId: number,
     mutate: (ledger: PageLedger) => void,
+    signal?: AbortSignal,
   ): Promise<PageLedger> {
     assertSpaceId(spaceId);
     for (let conflicts = 0; ; conflicts++) {
       const { ledger, files } = await this.#load(spaceId);
+      // Loading may wait on a locked version; do not write once aborted.
+      signal?.throwIfAborted();
       mutate(ledger);
       try {
         await this.#write(spaceId, ledger, files);
@@ -733,8 +863,10 @@ function emptyLedger(spaceId: number, browserInstanceId?: string): PageLedger {
     releasedLabels: [],
     initialized: false,
     userControlPending: false,
+    controlGeneration: 0,
     unmanagedTargets: {},
     retainedTargets: [],
+    budgetTracked: true,
     pages: {},
   };
 }
@@ -748,6 +880,29 @@ function ledgerBrowserInstanceId(value: unknown): string | undefined {
   return typeof browserInstanceId === "string" && browserInstanceId.length > 0
     ? browserInstanceId
     : undefined;
+}
+
+/**
+ * Live tabs that are neither Pages nor SDK anchors. An agent-origin
+ * unmanaged tab is an anchor unless an earlier runtime retained it for the
+ * user or a current URL no longer proves it is blank.
+ */
+function unlabeledTargets(
+  ledger: PageLedger,
+  live: Set<string>,
+  blankTargets?: Set<string>,
+): string[] {
+  const managed = new Set(
+    Object.values(ledger.pages).map((page) => page.targetId),
+  );
+  const retained = new Set(ledger.retainedTargets);
+  return [...live].filter(
+    (targetId) =>
+      !managed.has(targetId) &&
+      (ledger.unmanagedTargets[targetId] !== "agent" ||
+        retained.has(targetId) ||
+        (blankTargets !== undefined && !blankTargets.has(targetId))),
+  );
 }
 
 function nextAutomaticLabel(ledger: PageLedger, used: Set<string>): string {
@@ -779,8 +934,13 @@ function validateLedger(
   const userControlPending =
     stored.userControlPending ??
     (legacyHandoffBaseline !== undefined && legacyHandoffBaseline !== null);
+  const controlGeneration = stored.controlGeneration ?? 0;
   const unmanagedTargets = stored.unmanagedTargets ?? {};
   const retainedTargets = stored.retainedTargets ?? [];
+  // An earlier runtime discarded the ledger at finish(), so its agent Pages
+  // always belong to the task in progress.
+  const legacyBudget =
+    (stored as { budgetTracked?: unknown }).budgetTracked !== true;
   if (
     (stored.browserInstanceId !== undefined &&
       (typeof stored.browserInstanceId !== "string" ||
@@ -799,6 +959,8 @@ function validateLedger(
     ) ||
     typeof initialized !== "boolean" ||
     typeof userControlPending !== "boolean" ||
+    !Number.isSafeInteger(controlGeneration) ||
+    controlGeneration < 0 ||
     (legacyHandoffBaseline !== undefined &&
       legacyHandoffBaseline !== null &&
       (!Array.isArray(legacyHandoffBaseline) ||
@@ -829,7 +991,9 @@ function validateLedger(
       !stored.usedLabels.includes(label) ||
       !page ||
       typeof page.targetId !== "string" ||
-      !["agent", "user", "unknown"].includes(page.openedBy)
+      !["agent", "user", "unknown"].includes(page.openedBy) ||
+      (page.createdInTask !== undefined &&
+        typeof page.createdInTask !== "boolean")
     ) {
       throw new Error(`invalid page ledger ${path}: invalid page ${label}`);
     }
@@ -841,6 +1005,10 @@ function validateLedger(
     pages[label] = {
       targetId: page.targetId,
       openedBy: normalizePageOrigin(page.openedBy),
+      ...(page.createdInTask ||
+      (legacyBudget && normalizePageOrigin(page.openedBy) === "agent")
+        ? { createdInTask: true }
+        : {}),
       ...(page.refs === undefined
         ? {}
         : { refs: validatePageRefState(page.refs) }),
@@ -862,8 +1030,10 @@ function validateLedger(
     releasedLabels: [...releasedLabels],
     initialized,
     userControlPending,
+    controlGeneration,
     unmanagedTargets: normalizedUnmanagedTargets,
     retainedTargets: [...retainedTargets],
+    budgetTracked: true,
     pages,
   };
 }

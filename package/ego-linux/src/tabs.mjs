@@ -12,6 +12,18 @@
  * also tracks tabs the user switches to by hand.
  */
 
+export async function targetIsGone(cdp, targetId) {
+  try {
+    await cdp.call("Target.getTargetInfo", { targetId }, undefined, {
+      timeoutMs: 750,
+      retries: 0,
+    });
+  } catch (error) {
+    return error?.message === "No target with given id found";
+  }
+  return false;
+}
+
 export function createTabsApi(
   cdp,
   {
@@ -61,18 +73,25 @@ export function createTabsApi(
       // context, so they fall back to the tracked target ids, which are exact
       // for tabs the shim opened.
       const scope = getScope ? await getScope() : null;
+      let verifiedScope = false;
       if (scope) {
         const scoped = pages.filter((target) =>
           scope.browserContextId
             ? target.browserContextId === scope.browserContextId
             : scope.targetIds.has(target.targetId),
         );
-        // A newly created space intentionally has no target until its
-        // first destination is known. Preserve that empty list so page.goto can
-        // create the first visible tab directly at the requested URL. Existing
-        // spaces retain the old fallback while a tracked target is momentarily
-        // absent during navigation.
-        if (scoped.length > 0 || scope.targetIds.size === 0) pages = scoped;
+        // Even a partial or empty result must not expose another space's tabs.
+        pages = scoped;
+        const visibleIds = new Set(scoped.map((target) => target.targetId));
+        const missingIds = [...scope.targetIds].filter(
+          (id) => !visibleIds.has(id),
+        );
+        // A tab closed externally may still be tracked until reconciliation.
+        // Only a definitive individual lookup can distinguish that from an
+        // incomplete bulk list.
+        verifiedScope = (
+          await Promise.all(missingIds.map((id) => targetIsGone(cdp, id)))
+        ).every(Boolean);
       }
 
       const order = await mruOrder();
@@ -94,10 +113,15 @@ export function createTabsApi(
           ? hinted
           : pages[0]?.targetId;
       return {
+        ...(scope ? { verifiedScope } : {}),
+        ...(scope?.browserContextId ? { retainLastTab: true } : {}),
         tabs: pages.map((target, index) => ({
           targetId: target.targetId,
           title: target.title || "",
           url: target.url || "",
+          ...(typeof target.openerId === "string"
+            ? { openerId: target.openerId }
+            : {}),
           active: target.targetId === activeId,
           index,
         })),

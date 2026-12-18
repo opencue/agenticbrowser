@@ -199,7 +199,7 @@ export function createEgoBrowserMcpServer({
 } = {}) {
   const server = new McpServer({
     name: "ego-browser",
-    version: "2.3.0-linux.2",
+    version: "2.3.0-linux.3",
   });
   let queue = Promise.resolve();
 
