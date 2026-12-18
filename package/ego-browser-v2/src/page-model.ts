@@ -961,7 +961,7 @@ const touchRoundToken = Symbol("touchRound");
 type UserBoundary = {
   captured: boolean;
   page?: Page | UnmanagedPage;
-  persist?: Promise<void>;
+  persist?: () => Promise<void>;
 };
 type TaskLifetime = {
   operations: AbortController;
@@ -1681,13 +1681,17 @@ class TaskSpace {
     );
     this.#ownership = "agentDelegatedToUser";
     const boundary = this.#lifetime.userBoundary!;
-    boundary.persist ??= this.#services.ledger
-      .beginUserControl(this.spaceId)
-      .catch((error) => {
-        boundary.persist = undefined;
-        throw error;
-      });
-    await Promise.all([boundary.persist, this.#disposeInterceptions()]);
+    if (!boundary.persist) {
+      let pending: Promise<void> | undefined;
+      boundary.persist = () =>
+        (pending ??= this.#services.ledger
+          .beginUserControl(this.spaceId)
+          .catch((error) => {
+            pending = undefined;
+            throw error;
+          }));
+    }
+    await Promise.all([boundary.persist(), this.#disposeInterceptions()]);
   }
 
   #acceptUserBoundary(): void {
@@ -1714,7 +1718,7 @@ class TaskSpace {
       this.#userPage = boundary.page;
       return true;
     }
-    await boundary.persist;
+    await boundary.persist?.();
     await this.#disposeInterceptions();
     await this.#repairTerminalLedger();
     const before = await this.#readPageInventory();
@@ -1883,11 +1887,14 @@ class TaskSpace {
   /** Finish the task with an explicit managed-Page retention policy. */
   async finish(options: FinishOptions): Promise<TaskFinishReceipt> {
     validatePublicApiOptions("TaskSpace.finish", options);
-    if (!Object.hasOwn(options, "keep") || options.keep === undefined) {
+    const requested = options.keep;
+    if (!Object.hasOwn(options, "keep") || requested === undefined) {
       throw new TypeError(
         "task.finish requires the keep option. Expected: await task.finish({ keep })",
       );
     }
+    const keep = requested === "all" ? "all" : [...requested];
+    const keepsNothing = keep !== "all" && keep.length === 0;
     return this.#withOpenSpace(async () => {
       // Interception restoration can await native calls while the user
       // changes tabs. Only use inventory captured after it completes.
@@ -1897,7 +1904,6 @@ class TaskSpace {
       }
       const before = await this.#readPageInventory();
       const tabs = await this.#services.listTabs();
-      const keepsNothing = options.keep !== "all" && options.keep.length === 0;
       if (tabs.length === 0) {
         const known = ledgerTargetIds(before);
         // A guarded close can time out before the last target vanishes. An
@@ -1949,10 +1955,7 @@ class TaskSpace {
           `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
         );
       }
-      const keepLabels =
-        options.keep === "all"
-          ? new Set(Object.keys(ledger.pages))
-          : new Set(options.keep);
+      const keepLabels = new Set(keep === "all" ? Object.keys(ledger.pages) : keep);
       for (const label of keepLabels) {
         if (!ledger.pages[label]) {
           // Reuse the ledger's permanent-label diagnostics and validate every

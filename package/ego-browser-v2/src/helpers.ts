@@ -336,6 +336,7 @@ export async function createTaskSpace(
 ) {
   assertTaskSpaceName("createTaskSpace", name);
   validatePublicApiOptions("createTaskSpace", options);
+  const { profileId } = options;
   const resolution = await withSelection(async () => {
     const spaces = await listTaskSpaces();
     const existing = spaces.find((space) => space.name === name);
@@ -373,7 +374,7 @@ export async function createTaskSpace(
         "createTaskSpace",
       );
     }
-    return createTaskSpaceResolution(name, options.profileId, {
+    return createTaskSpaceResolution(name, profileId, {
       select: false,
       op: "createTaskSpace",
     });
@@ -715,6 +716,11 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
     const result = await invokeEgo("takeOverTaskSpace", () =>
       ego.takeOverTaskSpace(),
     );
+    if (result?.ownership !== undefined && result.ownership !== "agent") {
+      throw new Error(
+        `takeOverTaskSpace did not transfer Agent control of task space ${id}`,
+      );
+    }
     return createTaskSpaceHandle(
       {
         ...descriptor,
