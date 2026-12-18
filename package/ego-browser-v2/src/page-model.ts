@@ -1955,7 +1955,9 @@ class TaskSpace {
           `task space ${this.id} has an incomplete tab inventory; retry before finishing`,
         );
       }
-      const keepLabels = new Set(keep === "all" ? Object.keys(ledger.pages) : keep);
+      const keepLabels = new Set(
+        keep === "all" ? Object.keys(ledger.pages) : keep,
+      );
       for (const label of keepLabels) {
         if (!ledger.pages[label]) {
           // Reuse the ledger's permanent-label diagnostics and validate every
