@@ -649,6 +649,52 @@ export async function completeTaskSpace(
 }
 
 /**
+ * Close every task space, including user-owned ones, and verify each is gone.
+ * Spaces are selected one at a time before closing, so a stale native selection
+ * cannot make this close the wrong space. There is no undo: use it to clear
+ * stale spaces left behind by earlier rounds.
+ * @returns {Promise<{closed: number[], failed: Array<{id: number, error: string}>}>} Numeric ids confirmed absent from a fresh listing, plus any ids that could not be closed and why.
+ */
+export async function closeAllTaskSpaces() {
+  const ego = globalThis.ego;
+  if (!ego) {
+    throw new Error("closeAllTaskSpaces requires ego runtime");
+  }
+  if (
+    typeof ego.listTaskSpaces !== "function" ||
+    typeof ego.useTaskSpace !== "function" ||
+    typeof ego.closeTaskSpace !== "function"
+  ) {
+    throw new Error(
+      "closeAllTaskSpaces requires ego.listTaskSpaces, ego.useTaskSpace and ego.closeTaskSpace",
+    );
+  }
+  const spaces = await listTaskSpaces();
+  const closed: number[] = [];
+  const failed: Array<{ id: number; error: string }> = [];
+  for (const space of spaces) {
+    const id = taskSpaceNumericId(space, "closeAllTaskSpaces");
+    try {
+      await invokeEgo("closeAllTaskSpaces", () => ego.useTaskSpace(id));
+      await invokeEgo("closeAllTaskSpaces", () => ego.closeTaskSpace());
+      const stillListed = (await listTaskSpaces()).some(
+        (candidate) => candidate.id === id,
+      );
+      if (stillListed) {
+        throw new Error(`task space ${id} is still listed after close`);
+      }
+      closed.push(id);
+    } catch (error) {
+      failed.push({
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return { closed, failed };
+}
+
+/**
  * Hand off a task space back to the user, hiding the agent overlay.
  * User-owned spaces are skipped (the user already controls them) and resolve
  * `{ done: false, skipped: "user-owned" }`.
@@ -968,6 +1014,7 @@ export function helperContext(
     learnContext,
     profiles,
     listTaskSpaces,
+    closeAllTaskSpaces,
     switchTaskSpace,
     newTaskSpace,
     createTaskSpace,

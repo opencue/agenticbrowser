@@ -9,6 +9,14 @@ import { replaceFile } from "./atomic-write.mjs";
 import { BROWSER_STATE_FILE, PROFILE_DIR } from "./paths.mjs";
 import { acquireDirectoryLock } from "./launch-lock.mjs";
 import { LOW_MEMORY_FLAGS } from "./low-memory.mjs";
+
+/**
+ * Headless automation never needs the profile's browser extensions. Their
+ * background service workers keep a long-lived headless browser busy even with
+ * no pages open, which makes every subsequent CDP call slow. Skip them for
+ * headless launches regardless of host memory pressure.
+ */
+export const HEADLESS_FLAGS = ["--disable-extensions"];
 import { writePrivateStateFile } from "./private-state.mjs";
 import {
   browserDisplayFlags,
@@ -668,6 +676,7 @@ async function launch({ headless, lowMemory = false }, running) {
   const args = [
     ...LAUNCH_FLAGS,
     ...(lowMemory ? LOW_MEMORY_FLAGS : []),
+    ...(headless ? HEADLESS_FLAGS : []),
     ...browserDisplayFlags({ headless }),
     `${PROFILE_FLAG}${PROFILE_DIR}`,
     // A concrete port, never 0: Chrome 148 reports navigator.webdriver === true

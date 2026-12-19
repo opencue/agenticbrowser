@@ -79,6 +79,12 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
       "List Agent-owned and user-owned spaces available to reuse or claim.",
   },
   {
+    name: "closeAllTaskSpaces",
+    signature: "await closeAllTaskSpaces()",
+    summary:
+      "Close every task space, including user-owned ones, verify each is gone, and return { closed, failed }. Irreversible; use it to clear stale spaces left by earlier rounds.",
+  },
+  {
     name: "createTaskSpace",
     signature: "await createTaskSpace(name, { profileId? })",
     summary:

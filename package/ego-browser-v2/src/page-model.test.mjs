@@ -1835,6 +1835,117 @@ test("TaskSpace finish closes the space when a new Page follows the last close",
   });
 });
 
+test("TaskSpace finish force-closes the space when the guarded close is refused", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { ledger, task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async closeTaskSpaceIfUnchanged() {
+        return false;
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    const receipt = await task.finish({ keep: [] });
+
+    assert.equal(receipt.closedSpace, true);
+    assert.deepEqual(
+      lifecycleCalls,
+      ["close"],
+      "a refused guard must not fall through to a user-owned hand-off",
+    );
+    assert.deepEqual(
+      (await ledger.read(7)).pages,
+      {},
+      "the closed space's page ledger is discarded",
+    );
+  });
+});
+
+test("TaskSpace finish removes the space from a listing shared with the next process", async () => {
+  await withFixture(async (fixture) => {
+    // Simulates a host without the guarded close: the old fall-through called
+    // completeTaskSpace(), which only flips ownership to "user" and leaves the
+    // space listed for the next heredoc process.
+    const nativeSpaces = new Map([[7, { id: 7, ownership: "agent" }]]);
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async taskSpaceOwnership(spaceId) {
+        return nativeSpaces.get(spaceId)?.ownership ?? null;
+      },
+      async closeTaskSpaceIfUnchanged() {
+        return false;
+      },
+      async closeTaskSpace() {
+        nativeSpaces.delete(7);
+        lifecycleCalls.push("close");
+      },
+      async completeTaskSpace() {
+        const space = nativeSpaces.get(7);
+        if (space) space.ownership = "user";
+        lifecycleCalls.push("finish");
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    const receipt = await task.finish({ keep: [] });
+
+    assert.equal(receipt.closedSpace, true);
+    assert.deepEqual(lifecycleCalls, ["close"]);
+    assert.equal(
+      nativeSpaces.has(7),
+      false,
+      "a fresh listTaskSpaces no longer sees the space",
+    );
+  });
+});
+
+test("TaskSpace finish reconciles native target ids before the guarded close", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async taskSpaceOwnership() {
+        calls.push("ownership");
+        return "agent";
+      },
+      async closeTaskSpaceIfUnchanged() {
+        calls.push("guard");
+        return true;
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    await task.finish({ keep: [] });
+
+    const guardIndex = calls.indexOf("guard");
+    assert.ok(guardIndex > 0, "the guarded close was attempted");
+    assert.ok(
+      calls.slice(0, guardIndex).includes("ownership"),
+      "listTaskSpaces reconciles stale target ids before the guard checks them",
+    );
+  });
+});
+
+test("TaskSpace finish never turns a failed close into a user-owned hand-off", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async closeTaskSpaceIfUnchanged() {
+        return false;
+      },
+      async closeTaskSpace() {
+        throw new Error("native close refused");
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    await assert.rejects(
+      () => task.finish({ keep: [] }),
+      /native close refused/,
+    );
+    assert.deepEqual(lifecycleCalls, [], "completeTaskSpace is not called");
+  });
+});
+
 async function finishKeepingFirstPage(fixture, lifecycleCalls) {
   const { task } = finishFixtureTask(fixture, lifecycleCalls);
   const kept = await openTestPage(task, "https://example.test/kept");

@@ -128,7 +128,12 @@ export function installEgoSdk(
       wrapUseTaskSpace(target.ego, taskSelection);
       wrapInvalidating(
         target.ego,
-        ["closeTaskSpace", "createTaskSpace", "claimTaskSpace"],
+        [
+          "closeTaskSpace",
+          "completeTaskSpace",
+          "createTaskSpace",
+          "claimTaskSpace",
+        ],
         () => {
           taskSelection.spaceId = undefined;
         },

@@ -13,6 +13,7 @@ const BIN = join(HERE, "..", "bin", "ego-browser.mjs");
 const {
   browserLaunchEnvironment,
   browserStartupFlags,
+  HEADLESS_FLAGS,
   unsafeBrowserLaunchFlags,
 } = await import("../src/chrome.mjs");
 const { APP_DIR, browserDisplayFlags } = await import("../src/platform.mjs");
@@ -65,6 +66,10 @@ it("starts headed Chrome without mapping a focus-stealing bootstrap window", () 
     "--headless=new",
     "about:blank",
   ]);
+});
+
+it("disables profile extensions for headless automation browsers", () => {
+  assert.deepEqual(HEADLESS_FLAGS, ["--disable-extensions"]);
 });
 
 it("uses XWayland for a headed browser on a Wayland desktop", () => {
