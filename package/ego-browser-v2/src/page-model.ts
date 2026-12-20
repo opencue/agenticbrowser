@@ -1133,13 +1133,11 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     const result = await invokeEgo("task.finish", () =>
       ego.closeTaskSpaceIfUnchanged(guard),
     );
-    // A refused guard is an expected answer, not an error: isolated spaces
-    // carry a browser context that the native guard cannot dispose, and a
-    // stale target inventory can fail the exact-match check. finish() verifies
-    // ownership and the agent-only page inventory itself and force-closes the
-    // whole space when the caller kept nothing. Returning false here keeps
-    // that decision in one place instead of turning a normal refusal into a
-    // hard stop that leaves the space registered for the next process.
+    // A refusal is an expected answer, not an error: the host rechecks
+    // ownership, selection and targets under the lock, so false means the
+    // space changed after our snapshot. finish() must fail closed on a
+    // refusal; a guard refusal is never authorization for an unconditional
+    // close. The boolean is returned so the caller can decide how to report it.
     return result?.closed === true;
   },
   async cdp(method, params = {}, sessionId, timeoutMs) {
@@ -1931,23 +1929,35 @@ class TaskSpace {
           const ownership = await this.#services.taskSpaceOwnership?.(
             this.spaceId,
           );
-          let closed = false;
-          if (ownership === "agent") {
-            closed = await this.#services.closeTaskSpaceIfUnchanged({
-              spaceId: this.spaceId,
-              targetIds: [],
-              blankTargetIds: [],
-            });
-            if (!closed) {
-              // The native guard cannot close an isolated space and rejects an
-              // empty target list. Every tracked tab is confirmed gone and the
-              // space is still agent-owned, so a plain close only removes the
-              // now-empty registration instead of discarding a live user tab.
-              await this.#services.closeTaskSpace();
-              closed = true;
-            }
+          if (
+            ownership === "user" ||
+            ownership === "agentDelegatedToUser"
+          ) {
+            // The space changed hands after the inventory was taken. Stop
+            // before removing anything and fail closed so the caller can
+            // claim the space and retry.
+            throw new Error(
+              `task space ${this.id} is no longer under agent control; inspect it and retry finish`,
+            );
           }
-          if (closed) return this.#closedReceipt(closedLabels);
+          // A host without taskSpaceOwnership reports undefined here. Unknown
+          // ownership is not a reason to skip the guarded close: that host
+          // operation enforces ownership, selection and targets itself.
+          const closed = await this.#services.closeTaskSpaceIfUnchanged({
+            spaceId: this.spaceId,
+            targetIds: [],
+            blankTargetIds: [],
+          });
+          if (!closed) {
+            // A refused guard is never authorization to plain-close. The host
+            // rechecked ownership, selection and targets under the lock and
+            // found a conflict (a handoff or a new tab between inventory and
+            // close). Fail closed instead of removing the space unguarded.
+            throw new Error(
+              `task space ${this.id} could not be closed; inspect it and retry finish`,
+            );
+          }
+          return this.#closedReceipt(closedLabels);
         }
         throw new Error(
           `task space ${this.id} did not expose tabs; retry before finishing`,
@@ -2024,13 +2034,28 @@ class TaskSpace {
       const nativeOwnership = await this.#services.taskSpaceOwnership?.(
         this.spaceId,
       );
+      if (
+        nativeOwnership === "user" ||
+        nativeOwnership === "agentDelegatedToUser"
+      ) {
+        // An explicit handoff after the inventory is a conflict: the caller no
+        // longer controls this space. Stop before any per-tab mutation so the
+        // handoff anchor and the user's tabs are left untouched.
+        throw new Error(
+          `task space ${this.id} is no longer under agent control; inspect it and retry finish`,
+        );
+      }
+      // A host without taskSpaceOwnership reports undefined here. Unknown
+      // ownership is not a reason to skip a working guarded close: that host
+      // operation enforces ownership, selection and targets under the lock and
+      // refuses on any conflict. Only an explicit user/delegated ownership is
+      // rejected above; everything else still goes through the guard.
       const canCloseWholeSpace =
         nothingLeft &&
         completeInventory &&
         !mayHaveProtectedTabs &&
         !tabs.retainLastTab &&
-        tabs.verifiedScope === true &&
-        nativeOwnership === "agent";
+        tabs.verifiedScope === true;
       if (canCloseWholeSpace) {
         const closed = await this.#services.closeTaskSpaceIfUnchanged({
           spaceId: this.spaceId,
@@ -2038,14 +2063,14 @@ class TaskSpace {
           blankTargetIds: agentUnmanagedTargets,
         });
         if (!closed) {
-          // Isolated spaces (those with a browser context) always refuse the
-          // guard, and older hosts do not implement it at all. The inventory
-          // above proves every tab in this space belongs to the agent and the
-          // caller explicitly kept nothing, so an unguarded close is safe and
-          // removes the space in one native call. Without this the old path
-          // closed each tab separately and then registered the space as
-          // user-owned, leaving a ghost with all its tabs for the next run.
-          await this.#services.closeTaskSpace();
+          // A refused guard is never authorization to plain-close. The host
+          // rechecked ownership, selection and targets under the lock and
+          // found a conflict (a handoff, a newly opened tab, or stale targets)
+          // after our snapshot. Fail closed so the caller can inspect and retry
+          // instead of discarding live tabs through an unguarded close.
+          throw new Error(
+            `task space ${this.id} could not be closed; inspect it and retry finish`,
+          );
         }
         return this.#closedReceipt(labelsToClose);
       }

@@ -127,6 +127,33 @@ export function browserStartupFlags({ headless = false } = {}) {
 }
 
 /**
+ * Full Chrome argument vector passed to `spawn()` by `launch()`. Exported so
+ * tests can assert the real arguments for each mode instead of a standalone
+ * flag constant that could drift from what Chrome actually receives.
+ */
+export function browserLaunchArgs({
+  headless = false,
+  lowMemory = false,
+  debugPort,
+  profileDir = PROFILE_DIR,
+} = {}) {
+  return [
+    ...LAUNCH_FLAGS,
+    ...(lowMemory ? LOW_MEMORY_FLAGS : []),
+    ...(headless ? HEADLESS_FLAGS : []),
+    ...browserDisplayFlags({ headless }),
+    `${PROFILE_FLAG}${profileDir}`,
+    // A concrete port, never 0: Chrome 148 reports navigator.webdriver === true
+    // to every page when it binds an OS-assigned debugging port, and Cloudflare
+    // (chatgpt.com, …) then loops forever on "Just a moment…". A fixed port
+    // keeps navigator.webdriver false.
+    `--remote-debugging-port=${debugPort}`,
+    "--remote-debugging-address=127.0.0.1",
+    ...browserStartupFlags({ headless }),
+  ];
+}
+
+/**
  * Is this directory *provably* absent?
  *
  * A plain "could I stat it" collapses every failure into false — fine for
@@ -673,20 +700,7 @@ async function launch({ headless, lowMemory = false }, running) {
   // A stale port file would be read as this launch's port.
   await rm(join(PROFILE_DIR, PORT_FILE), { force: true });
 
-  const args = [
-    ...LAUNCH_FLAGS,
-    ...(lowMemory ? LOW_MEMORY_FLAGS : []),
-    ...(headless ? HEADLESS_FLAGS : []),
-    ...browserDisplayFlags({ headless }),
-    `${PROFILE_FLAG}${PROFILE_DIR}`,
-    // A concrete port, never 0: Chrome 148 reports navigator.webdriver === true
-    // to every page when it binds an OS-assigned debugging port, and Cloudflare
-    // (chatgpt.com, …) then loops forever on "Just a moment…". A fixed port
-    // keeps navigator.webdriver false.
-    `--remote-debugging-port=${debugPort}`,
-    "--remote-debugging-address=127.0.0.1",
-    ...browserStartupFlags({ headless }),
-  ];
+  const args = browserLaunchArgs({ headless, lowMemory, debugPort });
   const child = spawn(
     binary,
     args,

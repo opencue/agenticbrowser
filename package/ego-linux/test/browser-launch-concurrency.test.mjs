@@ -11,9 +11,9 @@ const WORKER = join(HERE, "fixture", "browser-launch-worker.mjs");
 const BIN = join(HERE, "..", "bin", "ego-browser.mjs");
 
 const {
+  browserLaunchArgs,
   browserLaunchEnvironment,
   browserStartupFlags,
-  HEADLESS_FLAGS,
   unsafeBrowserLaunchFlags,
 } = await import("../src/chrome.mjs");
 const { APP_DIR, browserDisplayFlags } = await import("../src/platform.mjs");
@@ -68,8 +68,34 @@ it("starts headed Chrome without mapping a focus-stealing bootstrap window", () 
   ]);
 });
 
-it("disables profile extensions for headless automation browsers", () => {
-  assert.deepEqual(HEADLESS_FLAGS, ["--disable-extensions"]);
+it("disables profile extensions only in the computed headless launch arguments", () => {
+  const base = { debugPort: 9222, profileDir: "/tmp/ego-profile" };
+  const headlessArgs = browserLaunchArgs({ ...base, headless: true });
+  const headedArgs = browserLaunchArgs({ ...base, headless: false });
+
+  assert.ok(
+    headlessArgs.includes("--disable-extensions"),
+    "headless launch args must include --disable-extensions",
+  );
+  assert.ok(
+    !headedArgs.includes("--disable-extensions"),
+    "headed launch args must not include --disable-extensions",
+  );
+  assert.ok(headlessArgs.includes("--headless=new"));
+  assert.ok(headlessArgs.includes("about:blank"));
+  assert.ok(headedArgs.includes("--no-startup-window"));
+
+  // The same real launch surface is present in both modes.
+  for (const arg of [
+    "--class=ego-lite-linux",
+    "--window-size=1280,900",
+    "--remote-debugging-port=9222",
+    "--remote-debugging-address=127.0.0.1",
+    `--user-data-dir=${base.profileDir}`,
+  ]) {
+    assert.ok(headlessArgs.includes(arg), `headless args missing ${arg}`);
+    assert.ok(headedArgs.includes(arg), `headed args missing ${arg}`);
+  }
 });
 
 it("uses XWayland for a headed browser on a Wayland desktop", () => {

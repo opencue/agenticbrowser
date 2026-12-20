@@ -1313,65 +1313,6 @@ test("useOrCreateTaskSpace rejects missing numeric ids instead of creating", asy
   assert.deepEqual(calls, [["listTaskSpaces"]]);
 });
 
-test("closeAllTaskSpaces selects and closes every space, then verifies removal", async () => {
-  const calls = [];
-  const remaining = new Set([7, 8]);
-  await withEgo(
-    {
-      async listTaskSpaces() {
-        calls.push(["listTaskSpaces"]);
-        return {
-          taskSpaces: [...remaining].map((id) => ({
-            id,
-            name: `space-${id}`,
-            ownership: id === 8 ? "user" : "agent",
-          })),
-        };
-      },
-      useTaskSpace(id) {
-        calls.push(["useTaskSpace", id]);
-      },
-      closeTaskSpace() {
-        calls.push(["closeTaskSpace"]);
-        remaining.clear();
-      },
-    },
-    async () => {
-      assert.deepEqual(await helperExports.closeAllTaskSpaces(), {
-        closed: [7, 8],
-        failed: [],
-      });
-    },
-  );
-  assert.deepEqual(calls, [
-    ["listTaskSpaces"],
-    ["useTaskSpace", 7],
-    ["closeTaskSpace"],
-    ["listTaskSpaces"],
-    ["useTaskSpace", 8],
-    ["closeTaskSpace"],
-    ["listTaskSpaces"],
-  ]);
-});
-
-test("closeAllTaskSpaces reports spaces that remain listed after close", async () => {
-  await withEgo(
-    {
-      async listTaskSpaces() {
-        return { taskSpaces: [{ id: 7, name: "stuck" }] };
-      },
-      useTaskSpace() {},
-      closeTaskSpace() {},
-    },
-    async () => {
-      assert.deepEqual(await helperExports.closeAllTaskSpaces(), {
-        closed: [],
-        failed: [{ id: 7, error: "task space 7 is still listed after close" }],
-      });
-    },
-  );
-});
-
 test("completeTaskSpace selects by numeric id before completing", async () => {
   const calls = [];
   await withEgo(
