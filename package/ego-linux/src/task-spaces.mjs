@@ -1917,7 +1917,9 @@ export function createTaskSpacesApi(
         const doomed = popups.filter((_, i) => verdicts[i]).map(([id]) => id);
         if (doomed.length > 0) {
           await closeTargets(state, doomed);
-          space.targetIds = space.targetIds.filter((id) => !doomed.includes(id));
+          space.targetIds = space.targetIds.filter(
+            (id) => !doomed.includes(id),
+          );
           forgetClosedPopups(space);
           if (doomed.includes(space.activeTargetId)) {
             space.activeTargetId = space.targetIds[0];

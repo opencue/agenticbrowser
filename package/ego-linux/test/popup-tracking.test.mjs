@@ -92,7 +92,8 @@ function space(id, targetId, ownership = "agent") {
   };
 }
 
-const stateNow = async () => JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+const stateNow = async () =>
+  JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
 
 describe("popups opened by a task space's pages", () => {
   let browser;
@@ -210,9 +211,11 @@ describe("popups opened by a task space's pages", () => {
 
   it("keeps a popup whose use was noted as the run ended", async () => {
     await browser.run(() => browser.open("popup", { openerId: "page" }));
+    let noted;
     await browser.run(({ use }) => {
-      void use("popup");
+      noted = use("popup"); // not awaited by the run, as in the shim
     });
+    await noted;
     await browser.run();
     assert.ok(browser.openIds().includes("popup"));
   });
