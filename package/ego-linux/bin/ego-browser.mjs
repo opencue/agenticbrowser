@@ -868,6 +868,8 @@ async function main() {
     // This is creator-scoped inside the shim, so other agents' spaces and every
     // space that loaded content or moved to user control remain untouched.
     await shim.cleanupCreatedEmptySpaces().catch(() => {});
+    // Windows the space's pages opened in earlier runs and nobody used.
+    await shim.settlePopups().catch(() => {});
     shim.close();
   }
 }
