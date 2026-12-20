@@ -208,6 +208,23 @@ describe("popups opened by a task space's pages", () => {
     assert.ok(browser.openIds().includes("popup"));
   });
 
+  it("keeps a popup whose use was noted as the run ended", async () => {
+    await browser.run(() => browser.open("popup", { openerId: "page" }));
+    await browser.run(({ use }) => {
+      void use("popup");
+    });
+    await browser.run();
+    assert.ok(browser.openIds().includes("popup"));
+  });
+
+  it("keeps a popup another run opened in the same space meanwhile", async () => {
+    await browser.run(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await browser.run(() => browser.open("popup", { openerId: "page" }));
+    });
+    assert.ok(browser.openIds().includes("popup"));
+  });
+
   it("can be turned off", async () => {
     process.env.EGO_LINUX_KEEP_POPUPS = "1";
     try {

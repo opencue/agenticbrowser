@@ -130,6 +130,7 @@ export function createTaskSpacesApi(
   // what settlePopups() may close when the run ends.
   const freshPopupIds = new Set();
   const usedPopupIds = new Set();
+  const runStartedAt = Date.now();
 
   function emptyState() {
     return { spaces: [], selectedId: null, nextId: 1, closedSpaces: [] };
@@ -744,7 +745,10 @@ export function createTaskSpacesApi(
     const found = untrackedPopups(state, live);
     for (const { space, targetId, openerId } of found) {
       space.targetIds.push(targetId);
-      space.popups = { ...space.popups, [targetId]: { openerId } };
+      space.popups = {
+        ...space.popups,
+        [targetId]: { openerId, openedAt: Date.now() },
+      };
       freshPopupIds.add(targetId);
     }
     return found.length > 0;
@@ -1848,6 +1852,8 @@ export function createTaskSpacesApi(
     /** Note that the script worked in a tab; a popup in use is never "unused". */
     async noteTargetUsed(targetId) {
       if (usedPopupIds.has(targetId)) return;
+      // Marked before any await: the run may end while the write is pending.
+      usedPopupIds.add(targetId);
       const isUnusedPopup = (space) =>
         space.popups?.[targetId] && !space.popups[targetId].used;
       if (!(await readState()).spaces.some(isUnusedPopup)) return;
@@ -1857,7 +1863,6 @@ export function createTaskSpacesApi(
           space.popups[targetId].used = true;
           await writeState(state);
         }
-        usedPopupIds.add(targetId);
       });
     },
 
@@ -1880,29 +1885,36 @@ export function createTaskSpacesApi(
         const space = state.spaces.find(({ id }) => id === pinnedSpaceId);
         if (space?.ownership !== "agent") return { closed: 0 };
         const live = await livePageTargets();
-        const adopted = adoptPopups(state, live);
+        let changed = adoptPopups(state, live);
         const popups = Object.entries(space.popups || {}).filter(([id]) =>
           live.has(id),
         );
-        const doomed = [];
-        for (const [id, { openerId, used }] of popups) {
-          if (freshPopupIds.has(id)) continue;
-          if (!used && !usedPopupIds.has(id)) {
+        for (const [id, popup] of popups) {
+          if (popup.used || !usedPopupIds.has(id)) continue;
+          popup.used = true;
+          changed = true;
+        }
+        const leftBehind = async ([id, { openerId, openedAt, used }]) => {
+          // Opened during this run, by it or by another run in the same space.
+          if (freshPopupIds.has(id) || openedAt > runStartedAt) return false;
+          if (!used) {
             // No script ever sent this page input, so any activation is a
             // person's. A page that cannot answer is kept.
             const touched = await evaluateInTarget(
               id,
               "navigator.userActivation.hasBeenActive",
             );
-            if (touched === false) doomed.push(id);
-            continue;
+            return touched === false;
           }
           const replaced = popups.some(
             ([other, popup]) =>
               freshPopupIds.has(other) && popup.openerId === openerId,
           );
-          if (replaced && (await opensOwnWindow(id, openerId))) doomed.push(id);
-        }
+          return replaced && (await opensOwnWindow(id, openerId));
+        };
+        // Together, so one hung page cannot hold the state lock for long.
+        const verdicts = await Promise.all(popups.map(leftBehind));
+        const doomed = popups.filter((_, i) => verdicts[i]).map(([id]) => id);
         if (doomed.length > 0) {
           await closeTargets(state, doomed);
           space.targetIds = space.targetIds.filter((id) => !doomed.includes(id));
@@ -1911,7 +1923,7 @@ export function createTaskSpacesApi(
             space.activeTargetId = space.targetIds[0];
           }
         }
-        if (adopted || doomed.length > 0) await writeState(state);
+        if (changed || doomed.length > 0) await writeState(state);
         return { closed: doomed.length };
       });
     },
