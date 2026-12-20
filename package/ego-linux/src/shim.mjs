@@ -97,6 +97,9 @@ export async function createEgoShim({
   cdp.watchActiveTarget((targetId) => {
     if (targetId) void taskSpaces.noteActiveTarget(targetId).catch(() => {});
   });
+  cdp.watchAttachedTarget?.((targetId) => {
+    void taskSpaces.noteTargetUsed(targetId).catch(() => {});
+  });
   cdp.setPageControlGuard(() => taskSpaces.pageControlErrorSync());
   cdp.setBeforeCloseTarget?.((targetIds) =>
     taskSpaces.keepWindowBeforeClose(targetIds),
@@ -107,7 +110,7 @@ export async function createEgoShim({
   cdp.setDownloadContext(() => taskSpaces.selectedContextId());
   const tabs = createTabsApi(cdp, {
     port,
-    getScope: () => taskSpaces.selectedScope(),
+    getScope: (live) => taskSpaces.selectedScope(live),
     shouldAutoFocus: shouldAutoFocusAgentTab,
     guardBackground: desktopFocus.run,
   });
@@ -297,6 +300,7 @@ export async function createEgoShim({
     cdp,
     ensureWindowTarget: taskSpaces.ensureWindowTarget,
     cleanupCreatedEmptySpaces: taskSpaces.cleanupCreatedEmptySpaces,
+    settlePopups: taskSpaces.settlePopups,
     cleanupAgentSessionSpaces: taskSpaces.cleanupAgentSessionSpaces,
     dismissCursor: cursor.dismiss,
     collaborationStore,

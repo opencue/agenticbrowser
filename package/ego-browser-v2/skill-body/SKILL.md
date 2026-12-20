@@ -368,6 +368,12 @@ popups that opened immediately as `{ label, targetId }` entries. Get the Page
 with `task.page(receipt.popups[0].label)` and continue there; when the
 destination matters, also wait for the URL.
 
+Close a popup with `await popupPage.close()` once you are done with it, and before
+`finish()`, which leaves a popup open because a person may have opened it. On Linux,
+a popup that no script has worked in closes by itself when the following round
+ends, and a popup window is closed when the same Page opens another one in a
+later round. Popups the user has clicked or typed in stay open.
+
 Synchronous JavaScript dialogs appear in `receipt.dialog`. Accept or dismiss the
 dialog before running further commands on that Page:
 

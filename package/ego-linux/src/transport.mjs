@@ -171,6 +171,7 @@ export async function connectCdp(
   const commandKey = ({ id, sessionId }) => `${sessionId ?? ""}:${id}`;
   let viewportWatcher = null;
   let activeTargetWatcher = null;
+  let attachedTargetWatcher = null;
   let downloadContextResolver = null;
   let pageControlGuard = null;
   let beforeCloseTarget = null;
@@ -236,6 +237,7 @@ export async function connectCdp(
         // shim's own page reads (snapshot) must target the same tab, or the
         // agent observes one page while acting on another.
         attachedTargetId = message.params.targetId;
+        attachedTargetWatcher?.(attachedTargetId);
       } else if (
         message.method === "Target.closeTarget" &&
         message.params?.targetId === activeTargetId
@@ -588,6 +590,11 @@ export async function connectCdp(
       } catch {
         // Selection tracking is best-effort at this transport boundary.
       }
+    },
+
+    /** Observe which targets the harness attaches to, i.e. works in. */
+    watchAttachedTarget(watcher) {
+      attachedTargetWatcher = typeof watcher === "function" ? watcher : null;
     },
 
     /** Persist logical tab selection outside this short-lived connection. */

@@ -72,7 +72,11 @@ export function createTabsApi(
       // Default shared-profile spaces and restart-adopted spaces have no
       // context, so they fall back to the tracked target ids, which are exact
       // for tabs the shim opened.
-      const scope = getScope ? await getScope() : null;
+      const scope = getScope
+        ? await getScope(
+            new Map(pages.map((target) => [target.targetId, target])),
+          )
+        : null;
       let verifiedScope = false;
       if (scope) {
         const scoped = pages.filter((target) =>

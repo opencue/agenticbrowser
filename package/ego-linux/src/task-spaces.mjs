@@ -126,6 +126,10 @@ export function createTaskSpacesApi(
   // its script returns before opening a page. Keep this process's creations
   // local so cleanup cannot close an empty space opened by another agent.
   const createdSpaceIds = new Set();
+  // Popups this process saw open, and popups its script worked in. Both decide
+  // what settlePopups() may close when the run ends.
+  const freshPopupIds = new Set();
+  const usedPopupIds = new Set();
 
   function emptyState() {
     return { spaces: [], selectedId: null, nextId: 1, closedSpaces: [] };
@@ -699,10 +703,116 @@ export function createTaskSpacesApi(
     return true;
   }
 
+  /** Live tabs opened by an agent-owned space's pages that no space tracks yet. */
+  function untrackedPopups(state, live) {
+    const owners = new Map();
+    for (const space of state.spaces) {
+      for (const id of space.targetIds || []) owners.set(id, space);
+    }
+    const found = [];
+    // A popup can open another popup, so repeat until nothing new turns up.
+    for (let before = -1; before !== found.length; ) {
+      before = found.length;
+      for (const [targetId, target] of live) {
+        if (owners.has(targetId)) continue;
+        const space = owners.get(target.openerId);
+        // Tabs opened while the user has control are the user's own.
+        if (space?.ownership !== "agent") continue;
+        // An isolated space never reaches into another browser context.
+        if (
+          space.browserContextId &&
+          target.browserContextId !== space.browserContextId
+        ) {
+          continue;
+        }
+        owners.set(targetId, space);
+        found.push({ space, targetId, openerId: target.openerId });
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Track the tabs and windows a space's own pages opened.
+   *
+   * A shared-profile space knows its tabs by id, and only createTab() added
+   * ids. A window.open() popup was therefore in no space at all: the script
+   * could not list it, finish() could not close it, and every further run left
+   * one more window on the user's screen. Caller persists `state`.
+   */
+  function adoptPopups(state, live) {
+    const found = untrackedPopups(state, live);
+    for (const { space, targetId, openerId } of found) {
+      space.targetIds.push(targetId);
+      space.popups = { ...space.popups, [targetId]: { openerId } };
+      freshPopupIds.add(targetId);
+    }
+    return found.length > 0;
+  }
+
+  /** Drop popup records for tabs the space no longer holds. */
+  function forgetClosedPopups(space) {
+    if (!space.popups) return false;
+    const open = Object.entries(space.popups).filter(([id]) =>
+      space.targetIds.includes(id),
+    );
+    if (open.length === Object.keys(space.popups).length) return false;
+    if (open.length > 0) space.popups = Object.fromEntries(open);
+    else delete space.popups;
+    return true;
+  }
+
+  /** Run a short read in one tab without selecting or foregrounding it. */
+  async function evaluateInTarget(targetId, expression) {
+    const once = { timeoutMs: 1500, retries: 0 };
+    let sessionId;
+    try {
+      ({ sessionId } = await cdp.call(
+        "Target.attachToTarget",
+        { targetId, flatten: true },
+        undefined,
+        once,
+      ));
+      cdp.claimSession?.(sessionId);
+      const { result } = await cdp.call(
+        "Runtime.evaluate",
+        { expression, returnByValue: true },
+        sessionId,
+        once,
+      );
+      return result?.value;
+    } catch {
+      return undefined;
+    } finally {
+      if (sessionId) {
+        await cdp
+          .call("Target.detachFromTarget", { sessionId }, undefined, once)
+          .catch(() => {});
+        cdp.releaseSession?.(sessionId);
+      }
+    }
+  }
+
+  async function windowIdOf(targetId) {
+    const { windowId } = await cdp
+      .call("Browser.getWindowForTarget", { targetId })
+      .catch(() => ({}));
+    return windowId;
+  }
+
+  /** Whether a popup is a window of its own rather than a tab beside its opener. */
+  async function opensOwnWindow(targetId, openerId) {
+    const [own, opener] = await Promise.all([
+      windowIdOf(targetId),
+      windowIdOf(openerId),
+    ]);
+    return own !== undefined && opener !== undefined && own !== opener;
+  }
+
   /** Drop tabs the user closed, and spaces left with none. */
   async function reconcile(state) {
     const live = await livePageTargets();
-    let changed = false;
+    let changed = adoptPopups(state, live);
 
     for (const space of state.spaces) {
       const tracked = space.targetIds || [];
@@ -728,6 +838,7 @@ export function createTaskSpacesApi(
         space.targetIds = kept;
         changed = true;
       }
+      if (forgetClosedPopups(space)) changed = true;
       if (!kept.includes(space.activeTargetId)) {
         const replacement = kept[0];
         if (space.activeTargetId !== replacement) {
@@ -1524,6 +1635,8 @@ export function createTaskSpacesApi(
         // raises the managed browser over the user's current application.
         const presentation = await presentSpace(space);
         space.ownership = "agentDelegatedToUser";
+        // Whatever is open now is what the user was asked to look at.
+        delete space.popups;
         await writeState(state);
         if (!presentation.visible) {
           // Headless handoff is valid, but the caller must not claim it is seen.
@@ -1569,6 +1682,7 @@ export function createTaskSpacesApi(
         // `keep: true` leaves a page for the user without taking application focus.
         const presentation = await presentSpace(space);
         space.ownership = "user";
+        delete space.popups;
         await writeState(state);
         return { done: true, ...presentation };
       });
@@ -1624,9 +1738,17 @@ export function createTaskSpacesApi(
      * and spaces re-adopted after a restart, whose context died with the
      * browser.
      */
-    async selectedScope() {
-      const state = await readState();
+    async selectedScope(live) {
+      let state = await readState();
       if (!effectiveSelectedId(state)) return null;
+      // Every tab listing passes through here, so a popup is visible to the
+      // script that opened it. Only a real discovery takes the state lock.
+      if (live && untrackedPopups(state, live).length > 0) {
+        state = await withStateLock(async (locked) => {
+          if (adoptPopups(locked, live)) await writeState(locked);
+          return locked;
+        });
+      }
       const space = state.spaces.find(
         (candidate) => candidate.id === effectiveSelectedId(state),
       );
@@ -1720,6 +1842,77 @@ export function createTaskSpacesApi(
           await writeState(state);
         }
         return { ...result, created: true };
+      });
+    },
+
+    /** Note that the script worked in a tab; a popup in use is never "unused". */
+    async noteTargetUsed(targetId) {
+      if (usedPopupIds.has(targetId)) return;
+      const isUnusedPopup = (space) =>
+        space.popups?.[targetId] && !space.popups[targetId].used;
+      if (!(await readState()).spaces.some(isUnusedPopup)) return;
+      await withStateLock(async (state) => {
+        const space = state.spaces.find(isUnusedPopup);
+        if (space) {
+          space.popups[targetId].used = true;
+          await writeState(state);
+        }
+        usedPopupIds.add(targetId);
+      });
+    },
+
+    /**
+     * Close popups earlier runs left behind in this run's space.
+     *
+     * A popup keeps its place for the run that opened it and for the next one,
+     * so a script can follow a link in one round and read the new page in the
+     * round after. What goes when a later run ends:
+     * - a popup no script ever worked in, unless a person has used it;
+     * - a popup window whose opener has just opened another one, which is what
+     *   retrying a sign-in or consent dialog does.
+     * EGO_LINUX_KEEP_POPUPS=1 turns this off.
+     */
+    async settlePopups() {
+      if (/^(1|true|yes|on)$/i.test(process.env.EGO_LINUX_KEEP_POPUPS || "")) {
+        return { closed: 0 };
+      }
+      return withStateLock(async (state) => {
+        const space = state.spaces.find(({ id }) => id === pinnedSpaceId);
+        if (space?.ownership !== "agent") return { closed: 0 };
+        const live = await livePageTargets();
+        const adopted = adoptPopups(state, live);
+        const popups = Object.entries(space.popups || {}).filter(([id]) =>
+          live.has(id),
+        );
+        const doomed = [];
+        for (const [id, { openerId, used }] of popups) {
+          if (freshPopupIds.has(id)) continue;
+          if (!used && !usedPopupIds.has(id)) {
+            // No script ever sent this page input, so any activation is a
+            // person's. A page that cannot answer is kept.
+            const touched = await evaluateInTarget(
+              id,
+              "navigator.userActivation.hasBeenActive",
+            );
+            if (touched === false) doomed.push(id);
+            continue;
+          }
+          const replaced = popups.some(
+            ([other, popup]) =>
+              freshPopupIds.has(other) && popup.openerId === openerId,
+          );
+          if (replaced && (await opensOwnWindow(id, openerId))) doomed.push(id);
+        }
+        if (doomed.length > 0) {
+          await closeTargets(state, doomed);
+          space.targetIds = space.targetIds.filter((id) => !doomed.includes(id));
+          forgetClosedPopups(space);
+          if (doomed.includes(space.activeTargetId)) {
+            space.activeTargetId = space.targetIds[0];
+          }
+        }
+        if (adopted || doomed.length > 0) await writeState(state);
+        return { closed: doomed.length };
       });
     },
 
