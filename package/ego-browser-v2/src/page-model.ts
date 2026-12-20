@@ -1929,10 +1929,7 @@ class TaskSpace {
           const ownership = await this.#services.taskSpaceOwnership?.(
             this.spaceId,
           );
-          if (
-            ownership === "user" ||
-            ownership === "agentDelegatedToUser"
-          ) {
+          if (ownership === "user" || ownership === "agentDelegatedToUser") {
             // The space changed hands after the inventory was taken. Stop
             // before removing anything and fail closed so the caller can
             // claim the space and retry.
