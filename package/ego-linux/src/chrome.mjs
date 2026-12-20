@@ -9,6 +9,14 @@ import { replaceFile } from "./atomic-write.mjs";
 import { BROWSER_STATE_FILE, PROFILE_DIR } from "./paths.mjs";
 import { acquireDirectoryLock } from "./launch-lock.mjs";
 import { LOW_MEMORY_FLAGS } from "./low-memory.mjs";
+
+/**
+ * Headless automation never needs the profile's browser extensions. Their
+ * background service workers keep a long-lived headless browser busy even with
+ * no pages open, which makes every subsequent CDP call slow. Skip them for
+ * headless launches regardless of host memory pressure.
+ */
+export const HEADLESS_FLAGS = ["--disable-extensions"];
 import { writePrivateStateFile } from "./private-state.mjs";
 import {
   browserDisplayFlags,
@@ -116,6 +124,33 @@ export function browserLaunchEnvironment(source = process.env) {
  */
 export function browserStartupFlags({ headless = false } = {}) {
   return headless ? ["--headless=new", "about:blank"] : ["--no-startup-window"];
+}
+
+/**
+ * Full Chrome argument vector passed to `spawn()` by `launch()`. Exported so
+ * tests can assert the real arguments for each mode instead of a standalone
+ * flag constant that could drift from what Chrome actually receives.
+ */
+export function browserLaunchArgs({
+  headless = false,
+  lowMemory = false,
+  debugPort,
+  profileDir = PROFILE_DIR,
+} = {}) {
+  return [
+    ...LAUNCH_FLAGS,
+    ...(lowMemory ? LOW_MEMORY_FLAGS : []),
+    ...(headless ? HEADLESS_FLAGS : []),
+    ...browserDisplayFlags({ headless }),
+    `${PROFILE_FLAG}${profileDir}`,
+    // A concrete port, never 0: Chrome 148 reports navigator.webdriver === true
+    // to every page when it binds an OS-assigned debugging port, and Cloudflare
+    // (chatgpt.com, …) then loops forever on "Just a moment…". A fixed port
+    // keeps navigator.webdriver false.
+    `--remote-debugging-port=${debugPort}`,
+    "--remote-debugging-address=127.0.0.1",
+    ...browserStartupFlags({ headless }),
+  ];
 }
 
 /**
@@ -665,19 +700,7 @@ async function launch({ headless, lowMemory = false }, running) {
   // A stale port file would be read as this launch's port.
   await rm(join(PROFILE_DIR, PORT_FILE), { force: true });
 
-  const args = [
-    ...LAUNCH_FLAGS,
-    ...(lowMemory ? LOW_MEMORY_FLAGS : []),
-    ...browserDisplayFlags({ headless }),
-    `${PROFILE_FLAG}${PROFILE_DIR}`,
-    // A concrete port, never 0: Chrome 148 reports navigator.webdriver === true
-    // to every page when it binds an OS-assigned debugging port, and Cloudflare
-    // (chatgpt.com, …) then loops forever on "Just a moment…". A fixed port
-    // keeps navigator.webdriver false.
-    `--remote-debugging-port=${debugPort}`,
-    "--remote-debugging-address=127.0.0.1",
-    ...browserStartupFlags({ headless }),
-  ];
+  const args = browserLaunchArgs({ headless, lowMemory, debugPort });
   const child = spawn(
     binary,
     args,

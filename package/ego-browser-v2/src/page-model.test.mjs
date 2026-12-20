@@ -1835,6 +1835,266 @@ test("TaskSpace finish closes the space when a new Page follows the last close",
   });
 });
 
+test("TaskSpace finish fails closed when the guarded close is refused", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { ledger, task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async closeTaskSpaceIfUnchanged() {
+        return false;
+      },
+      async closeTaskSpace() {
+        assert.fail("a refused guard must never plain-close the space");
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    await assert.rejects(
+      () => task.finish({ keep: [] }),
+      /could not be closed; inspect it and retry finish/,
+    );
+    assert.deepEqual(
+      lifecycleCalls,
+      [],
+      "a refused guard neither plain-closes nor hands the space off",
+    );
+    assert.equal(
+      Object.keys((await ledger.read(7)).pages).length,
+      1,
+      "the space and its managed Page are left intact",
+    );
+  });
+});
+
+test("TaskSpace finish stops before closing tabs when ownership is handed off after inventory", async () => {
+  await withFixture(async (fixture) => {
+    let ownership = "agent";
+    let handoffOnList = false;
+    const lifecycleCalls = [];
+    const { ledger, task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async taskSpaceOwnership() {
+        return ownership;
+      },
+      async listTabs() {
+        const tabs = await fixture.services.listTabs();
+        // The user takes control as the inventory is returned, before finish()
+        // closes any Page. An explicit loss of control must stop immediately.
+        if (handoffOnList) ownership = "user";
+        return tabs;
+      },
+      async closeTaskSpace() {
+        assert.fail("a handed-off space must not be plain-closed");
+      },
+    });
+    const first = await openTestPage(task, "https://example.test/one");
+    const second = await openTestPage(task, "https://example.test/two");
+    handoffOnList = true;
+
+    await assert.rejects(
+      () => task.finish({ keep: [] }),
+      /no longer under agent control/,
+    );
+
+    assert.equal(fixture.tabs.size, 2, "no per-tab close ran");
+    assert.ok(fixture.tabs.has(first.targetId));
+    assert.ok(fixture.tabs.has(second.targetId));
+    assert.deepEqual(lifecycleCalls, []);
+    assert.equal(
+      Object.keys((await ledger.read(7)).pages).length,
+      2,
+      "both managed Pages survive the handoff",
+    );
+  });
+});
+
+test("TaskSpace finish fails closed when a user tab opens between inventory and close", async () => {
+  await withFixture(async (fixture) => {
+    let guards = 0;
+    const lifecycleCalls = [];
+    const { ledger, task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async closeTaskSpaceIfUnchanged() {
+        guards += 1;
+        // A user tab appears after our inventory, before the host takes its
+        // lock. The guard notices the target mismatch and refuses.
+        fixture.addExternalTab("target-late-user", "https://example.test/user");
+        return false;
+      },
+      async closeTaskSpace() {
+        assert.fail("a refused guard must not plain-close");
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    await assert.rejects(
+      () => task.finish({ keep: [] }),
+      /could not be closed; inspect it and retry finish/,
+    );
+    assert.equal(guards, 1, "the guarded close was attempted");
+    assert.ok(fixture.tabs.has("target-late-user"), "the user tab survives");
+    assert.deepEqual(lifecycleCalls, []);
+    assert.equal(
+      Object.keys((await ledger.read(7)).pages).length,
+      1,
+      "no managed Page was closed",
+    );
+  });
+});
+
+test("TaskSpace finish uses the guarded close when taskSpaceOwnership is unavailable", async () => {
+  await withFixture(async (fixture) => {
+    let guarded = 0;
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+      // A host without the optional ownership service: finish() must not skip
+      // a working guarded close just because ownership is unknown.
+      taskSpaceOwnership: undefined,
+      async closeTaskSpaceIfUnchanged() {
+        guarded += 1;
+        return true;
+      },
+      async closeTaskSpace() {
+        assert.fail("a working guarded close must be used, not plain close");
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    assert.equal((await task.finish({ keep: [] })).closedSpace, true);
+    assert.equal(guarded, 1, "the guarded close ran");
+    assert.deepEqual(lifecycleCalls, []);
+  });
+});
+
+test("TaskSpace finish removes the space from a listing shared with the next process", async () => {
+  await withFixture(async (fixture) => {
+    // The guarded close removes the registration itself. An unconditional
+    // plain close is never needed: only the guard removes the space.
+    const nativeSpaces = new Map([[7, { id: 7, ownership: "agent" }]]);
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async taskSpaceOwnership(spaceId) {
+        return nativeSpaces.get(spaceId)?.ownership ?? null;
+      },
+      async closeTaskSpaceIfUnchanged() {
+        nativeSpaces.delete(7);
+        lifecycleCalls.push("close");
+        return true;
+      },
+      async closeTaskSpace() {
+        assert.fail("finish must not use an unconditional close");
+      },
+      async completeTaskSpace() {
+        const space = nativeSpaces.get(7);
+        if (space) space.ownership = "user";
+        lifecycleCalls.push("finish");
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    const receipt = await task.finish({ keep: [] });
+
+    assert.equal(receipt.closedSpace, true);
+    assert.deepEqual(lifecycleCalls, ["close"]);
+    assert.equal(
+      nativeSpaces.has(7),
+      false,
+      "a fresh listTaskSpaces no longer sees the space",
+    );
+  });
+});
+
+test("TaskSpace finish reconciles native target ids before the guarded close", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    const { task } = finishFixtureTask(fixture, calls, {
+      async taskSpaceOwnership() {
+        calls.push("ownership");
+        return "agent";
+      },
+      async closeTaskSpaceIfUnchanged() {
+        calls.push("guard");
+        return true;
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    await task.finish({ keep: [] });
+
+    const guardIndex = calls.indexOf("guard");
+    assert.ok(guardIndex > 0, "the guarded close was attempted");
+    assert.ok(
+      calls.slice(0, guardIndex).includes("ownership"),
+      "listTaskSpaces reconciles stale target ids before the guard checks them",
+    );
+  });
+});
+
+test("TaskSpace finish never turns a failed close into a user-owned hand-off", async () => {
+  await withFixture(async (fixture) => {
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls, {
+      async closeTaskSpaceIfUnchanged() {
+        return false;
+      },
+      async closeTaskSpace() {
+        assert.fail("a refused guard must not plain-close");
+      },
+    });
+    await openTestPage(task, "https://example.test/one");
+
+    await assert.rejects(
+      () => task.finish({ keep: [] }),
+      /could not be closed; inspect it and retry finish/,
+    );
+    assert.deepEqual(lifecycleCalls, [], "completeTaskSpace is not called");
+  });
+});
+
+test("verified-empty retry fails closed when a tab opens before the guarded close", async () => {
+  await withFixture(async (fixture) => {
+    let hide = false;
+    const guards = [];
+    const { task } = finishFixtureTask(fixture, [], {
+      async listTabs() {
+        return hide
+          ? Object.assign([], { verifiedScope: true })
+          : fixture.services.listTabs();
+      },
+      async closeTaskSpaceIfUnchanged(guard) {
+        guards.push(guard);
+        // The user opens a tab after the empty inventory was verified but
+        // before the host takes its lock. The guard must refuse it.
+        fixture.addExternalTab("target-late-user", "https://example.test/late");
+        return false;
+      },
+      async closeTaskSpace() {
+        assert.fail("a refused guard must not plain-close an empty space");
+      },
+      async completeTaskSpace() {
+        assert.fail("finish must not hand off after a refused guard");
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/last");
+    hide = true;
+    // Confirm the only agent target is really gone so the verified-empty path
+    // arms the guarded close, then race a new user tab into that close.
+    fixture.tabs.delete(page.targetId);
+
+    await assert.rejects(
+      () => task.finish({ keep: [] }),
+      /could not be closed; inspect it and retry finish/,
+    );
+    assert.equal(guards.length, 1);
+    assert.deepEqual(guards[0], {
+      spaceId: 7,
+      targetIds: [],
+      blankTargetIds: [],
+    });
+    assert.ok(
+      fixture.tabs.has("target-late-user"),
+      "the late user tab survives a refused guard",
+    );
+  });
+});
+
 async function finishKeepingFirstPage(fixture, lifecycleCalls) {
   const { task } = finishFixtureTask(fixture, lifecycleCalls);
   const kept = await openTestPage(task, "https://example.test/kept");
