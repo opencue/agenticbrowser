@@ -13,6 +13,7 @@
  * function that the PRELUDE calls with the v2 script parameters.
  */
 
+import { createHash } from "node:crypto";
 import { installPageLocators } from "./locator.mjs";
 import { setDefaultTimeout } from "./timeout.mjs";
 
@@ -62,6 +63,7 @@ function sameUrl(a, b) {
  * Create a compat instance with encapsulated state.
  */
 function createCompatInstance({
+  codexThreadId,
   taskSpace,
   claimTaskSpace,
   takeOverTaskSpace,
@@ -73,6 +75,11 @@ function createCompatInstance({
   runSiteBrowserTool,
   learnContext,
 }) {
+  // Concurrent Codex sessions share a browser. Keep implicit tabs local to
+  // the conversation without exposing its identifier in window titles.
+  const defaultName = codexThreadId
+    ? "codex-" + createHash("sha256").update(codexThreadId).digest("hex").slice(0, 16)
+    : "default";
   let currentTask = null;
   let currentTaskSpaceName = null;
   // One Page object is kept: v2 holds mouse/keyboard state on the instance.
@@ -133,7 +140,7 @@ function createCompatInstance({
 
   /**
    * Get or create the current task. If no task exists and nameOrId is not provided,
-   * creates a default task space named "default".
+   * creates the caller's implicit task space.
    */
   async function getOrCreateCurrentTask(nameOrId) {
     // A caller arriving after failure cleanup has started must not receive the
@@ -143,7 +150,7 @@ function createCompatInstance({
       await closing;
     }
     if (refersToCurrent(nameOrId)) return currentTask;
-    const name = nameOrId ?? "default";
+    const name = nameOrId ?? defaultName;
     let pending = pendingTasks.get(name);
     if (!pending) {
       pending = Promise.resolve(taskSpace(name))
@@ -155,7 +162,7 @@ function createCompatInstance({
   }
 
   function pendingFailedCleanup(nameOrId) {
-    return closingFailedSpaces.get(nameOrId ?? currentTask?.id ?? "default");
+    return closingFailedSpaces.get(nameOrId ?? currentTask?.id ?? defaultName);
   }
 
   async function ensurePage() {
@@ -351,7 +358,7 @@ function createCompatInstance({
         try {
           if (
             !refersToCurrent(nameOrId) &&
-            !pendingTasks.has(nameOrId ?? "default")
+            !pendingTasks.has(nameOrId ?? defaultName)
           ) {
             cleanupFailedTaskSpace = prepareFailedTaskSpaceCleanup?.();
           }
@@ -384,7 +391,7 @@ function createCompatInstance({
                       }
                     })
                     .catch(() => release(task));
-                  const keys = new Set([id, task.name, nameOrId ?? "default"]);
+                  const keys = new Set([id, task.name, nameOrId ?? defaultName]);
                   for (const key of keys) closingFailedSpaces.set(key, cleanup);
                   try {
                     await cleanup;
@@ -510,6 +517,7 @@ export function installCompat(params) {
   const target = globalThis;
   const { globals, _internals } = createCompatInstance({
     ...params,
+    codexThreadId: process.env.CODEX_THREAD_ID,
     prepareFailedTaskSpaceCleanup:
       target.ego?.prepareFailedTaskSpaceCleanup?.bind(target.ego),
   });

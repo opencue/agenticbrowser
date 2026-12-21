@@ -624,6 +624,19 @@ describe("v1 compatibility layer", () => {
   });
 
   describe("global page proxy", () => {
+    it("keeps implicit pages separate across Codex threads and reuses them within a thread", async () => {
+      const session = (codexThreadId) => createCompat({ codexThreadId }).globals;
+      const first = session("first");
+      const other = session("other");
+      await first.page.goto("https://signup.example.com");
+      await other.page.goto("https://checks.example.com");
+      assert.equal(await session("first").page.url(), "https://signup.example.com");
+      assert.equal(await other.page.url(), "https://checks.example.com");
+      await other.taskSpaces.useOrCreate("explicit");
+      await first.taskSpaces.useOrCreate("explicit");
+      assert.equal(runtime.createdSpaces.size, 3);
+    });
+
     it("auto-creates default task space on first method call", async () => {
       const { globals } = createCompat(); // Fresh instance
       // This should auto-create "default" space and navigate
