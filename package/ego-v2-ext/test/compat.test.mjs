@@ -624,6 +624,27 @@ describe("v1 compatibility layer", () => {
   });
 
   describe("global page proxy", () => {
+    it("retries a failed implicit run without closing the other thread", async () => {
+      const { globals } = createCompat({
+        codexThreadId: "first",
+        prepareFailedTaskSpaceCleanup: () => async (id) => {
+          for (const [name, task] of runtime.createdSpaces) {
+            if (task.spaceId === id) return runtime.createdSpaces.delete(name);
+          }
+          return false;
+        },
+      });
+      const other = createCompat({ codexThreadId: "other" }).globals;
+      await other.page.goto("https://signup.example.com");
+      let failed;
+      await assert.rejects(globals.taskSpaces.run(undefined, async (task) => {
+        failed = task.spaceId;
+        throw new Error("failed check");
+      }), /failed check/);
+      assert.notEqual((await globals.taskSpaces.useOrCreate()).spaceId, failed);
+      assert.equal(await other.page.url(), "https://signup.example.com");
+    });
+
     it("keeps implicit pages separate across Codex threads and reuses them within a thread", async () => {
       const session = (codexThreadId) => createCompat({ codexThreadId }).globals;
       const first = session("first");
@@ -758,6 +779,21 @@ describe("v1 compatibility layer", () => {
 });
 
 describe("PRELUDE integration", () => {
+  it("uses the Codex thread from the environment when installing compat", async () => {
+    const saved = process.env.CODEX_THREAD_ID;
+    const runtime = makeFakeRuntime();
+    try {
+      process.env.CODEX_THREAD_ID = "signup";
+      await installCompat(runtime).page.goto("https://signup.example.com");
+      process.env.CODEX_THREAD_ID = "check";
+      await installCompat(runtime).page.goto("https://checks.example.com");
+      assert.equal(runtime.createdSpaces.size, 2);
+    } finally {
+      if (saved === undefined) delete process.env.CODEX_THREAD_ID;
+      else process.env.CODEX_THREAD_ID = saved;
+    }
+  });
+
   it("PRELUDE contains installCompat call and no newlines", async () => {
     const { PRELUDE } = await import("../src/index.mjs");
     assert.doesNotMatch(PRELUDE, /\n/);
