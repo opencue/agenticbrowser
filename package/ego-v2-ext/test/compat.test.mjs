@@ -625,9 +625,13 @@ describe("v1 compatibility layer", () => {
 
   describe("global page proxy", () => {
     it("retries a failed implicit run without closing the other thread", async () => {
+      const started = Promise.withResolvers();
+      const finish = Promise.withResolvers();
       const { globals } = createCompat({
         codexThreadId: "first",
         prepareFailedTaskSpaceCleanup: () => async (id) => {
+          started.resolve(id);
+          await finish.promise;
           for (const [name, task] of runtime.createdSpaces) {
             if (task.spaceId === id) return runtime.createdSpaces.delete(name);
           }
@@ -636,13 +640,28 @@ describe("v1 compatibility layer", () => {
       });
       const other = createCompat({ codexThreadId: "other" }).globals;
       await other.page.goto("https://signup.example.com");
-      let failed;
-      await assert.rejects(globals.taskSpaces.run(undefined, async (task) => {
-        failed = task.spaceId;
-        throw new Error("failed check");
-      }), /failed check/);
-      assert.notEqual((await globals.taskSpaces.useOrCreate()).spaceId, failed);
-      assert.equal(await other.page.url(), "https://signup.example.com");
+      const failed = assert.rejects(
+        globals.taskSpaces.run(undefined, async () => {
+          throw new Error("failed check");
+        }),
+        /failed check/,
+      );
+      const oldId = await started.promise;
+      let acquired = false;
+      const retry = globals.taskSpaces.useOrCreate().then(task => {
+        acquired = true;
+        return task;
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      try {
+        assert.equal(acquired, false);
+      } finally {
+        finish.resolve();
+      }
+      await failed;
+      assert.notEqual((await retry).spaceId, oldId);
+      const resumed = createCompat({ codexThreadId: "other" }).globals;
+      assert.equal(await resumed.page.url(), "https://signup.example.com");
     });
 
     it("keeps implicit pages separate across Codex threads and reuses them within a thread", async () => {
