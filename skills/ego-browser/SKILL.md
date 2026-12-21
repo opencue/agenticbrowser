@@ -44,7 +44,7 @@ Call `help()` or `help("page.click")` to print signatures and uncommon options
 of APIs named below; it prints by itself, so do not wrap it in `console.log`.
 For installation or connection problems, read `references/install.md` in the
 ego-browser Skill directory and follow its link for your operating system.
-If a run fails with `Failed to open new tab - no browser is open`, the browser runs in visible-on-demand mode and has no window yet. Run `ego-browser --open` once, then rerun the same script. Do not stop and do not hand this error to the user.
+If a run fails with `Failed to open new tab - no browser is open`, the browser runs in visible-on-demand mode and has no window yet. Run `ego-browser --open` once, then rerun the same script once. Only if `--open` fails or the rerun fails the same way, stop and report both errors to the user.
 
 ## Run browser scripts
 
