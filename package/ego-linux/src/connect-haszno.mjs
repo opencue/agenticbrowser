@@ -69,6 +69,8 @@ export async function listenForCode({ state, redeem, timeoutMs = 5 * 60_000 }) {
     // Resolves once the answer has left, so closing cannot cut it off.
     const send = (status, title, text) =>
       new Promise((resolve) => {
+        // A tab closed while the code was redeemed: nobody is left to answer.
+        if (response.destroyed) return resolve();
         response.once("close", resolve);
         response.writeHead(status, {
           "content-type": "text/html; charset=utf-8",

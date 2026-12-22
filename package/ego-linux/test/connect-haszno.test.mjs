@@ -74,6 +74,33 @@ test("the listener ignores a wrong state and redeems one code once", async () =>
   }
 });
 
+test("closing the tab early does not turn a sign-in into a failure", async () => {
+  let gone;
+  const closed = new Promise((resolve) => (gone = resolve));
+  const listener = await listenForCode({
+    state: "s",
+    redeem: async () => {
+      request.destroy();
+      await closed;
+      return { email: "a@b.hu" };
+    },
+    timeoutMs: 2000,
+  });
+  const request = get({
+    host: "127.0.0.1",
+    port: listener.port,
+    path: `/callback?state=s&code=${CODE}`,
+  });
+  // The client's own close comes first; give the server a moment to see it.
+  request.on("error", () => {});
+  request.on("close", () => setTimeout(gone, 100));
+  try {
+    assert.deepEqual(await listener.result, { email: "a@b.hu" });
+  } finally {
+    listener.close();
+  }
+});
+
 test("waiting for the confirmation ends", async () => {
   const listener = await listenForCode({
     state: "s",
