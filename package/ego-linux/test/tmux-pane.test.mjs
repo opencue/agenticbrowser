@@ -77,6 +77,8 @@ test("says why a pane could not be shown", async () => {
   assert.match(gone.message, /closed/);
   assert.deepEqual(closed.selected(), []);
   assert.equal((await showPane(null)).done, false);
+  const silent = await showPane(PANE, { tmux: async () => null });
+  assert.match(silent.message, /did not answer/);
 
   const detached = await showPane(PANE, {
     tmux: fakeTmux().tmux,

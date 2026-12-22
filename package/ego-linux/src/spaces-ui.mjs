@@ -656,6 +656,9 @@ function newSpaceButton({ primary = false } = {}) {
   return button;
 }
 
+const NOTICE_MS = 10000;
+let notice = { text: "", until: 0 };
+
 async function act(path, method, body) {
   if (busy) return;
   busy = true;
@@ -676,6 +679,8 @@ async function act(path, method, body) {
     } else {
       note.textContent = "";
     }
+    // The refresh below, and the one the server pushes, would wipe it unread.
+    notice = { text: note.textContent, until: Date.now() + NOTICE_MS };
     // A refresh started before the POST can still contain the old request.
     await refreshInFlight;
     await refresh();
@@ -774,7 +779,9 @@ async function loadSpaces(withPreviews) {
       );
     }
 
-    note.textContent = spaces.length
+    note.textContent = notice.text && Date.now() < notice.until
+      ? notice.text
+      : spaces.length
       ? "Spaces share the live agent profile by default, so logins and site storage carry between them."
       : "";
   } catch (error) {

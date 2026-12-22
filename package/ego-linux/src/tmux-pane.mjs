@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
 
-import { activateWindowById } from "./platform.mjs";
+import { activateWindowById, terminalWindowId } from "./platform.mjs";
 
 /**
  * The tmux pane an agent runs in, so the Spaces overview can say which terminal
@@ -17,6 +16,8 @@ export function currentPane(env = process.env) {
 }
 
 const LOOKUP_TIMEOUT_MS = 400;
+/** A click can wait longer than drawing a card. */
+const ACTION_TIMEOUT_MS = 3_000;
 const CACHE_MS = 3_000;
 const FORMAT =
   "#{pane_id} #{session_name}:#{window_index}.#{pane_index} #{pane_title}";
@@ -64,21 +65,10 @@ function runTmux(socket, args) {
     execFile(
       "tmux",
       ["-S", socket, ...args],
-      { timeout: LOOKUP_TIMEOUT_MS },
+      { timeout: ACTION_TIMEOUT_MS },
       (error, stdout) => resolve(error ? null : stdout),
     );
   });
-}
-
-/** The X11/XWayland window of the terminal a tmux client runs in. */
-async function terminalWindow(clientPid) {
-  try {
-    const env = await readFile(`/proc/${clientPid}/environ`, "utf8");
-    const entry = env.split("\0").find((line) => line.startsWith("WINDOWID="));
-    return entry ? entry.slice("WINDOWID=".length) : null;
-  } catch {
-    return null;
-  }
 }
 
 const rows = (text) =>
@@ -95,21 +85,21 @@ export async function showPane(
   pane,
   {
     tmux = runTmux,
-    windowOf = terminalWindow,
+    windowOf = terminalWindowId,
     activate = (windowId) => activateWindowById({ windowId }),
   } = {},
 ) {
   if (!pane?.id || !pane.socket) {
     return { done: false, message: "this space was not opened from tmux" };
   }
-  const homes = rows(
-    await tmux(pane.socket, [
-      "list-panes",
-      "-a",
-      "-F",
-      "#{pane_id} #{session_id} #{window_id}",
-    ]),
-  ).filter(([id]) => id === pane.id);
+  const panes = await tmux(pane.socket, [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{pane_id} #{session_id} #{window_id}",
+  ]);
+  if (panes === null) return { done: false, message: "tmux did not answer" };
+  const homes = rows(panes).filter(([id]) => id === pane.id);
   if (homes.length === 0) {
     return { done: false, message: "that tmux pane is closed" };
   }

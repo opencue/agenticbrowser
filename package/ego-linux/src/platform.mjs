@@ -136,6 +136,18 @@ export async function captureDesktopFocus(
   return null;
 }
 
+/** The X11/XWayland window of the terminal a process runs in, if it says so. */
+export async function terminalWindowId(pid, { platform = process.platform } = {}) {
+  if (platform !== "linux") return null;
+  try {
+    const env = await readFile(`/proc/${pid}/environ`, "utf8");
+    const entry = env.split("\0").find((line) => line.startsWith("WINDOWID="));
+    return entry ? validWindowId(entry.slice("WINDOWID=".length)) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Restore one exact X11/XWayland window captured before background work. */
 export async function activateWindowById(
   { windowId, env = process.env, platform = process.platform },
