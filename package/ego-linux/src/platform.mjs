@@ -137,7 +137,10 @@ export async function captureDesktopFocus(
 }
 
 /** The X11/XWayland window of the terminal a process runs in, if it says so. */
-export async function terminalWindowId(pid, { platform = process.platform } = {}) {
+export async function terminalWindowId(
+  pid,
+  { platform = process.platform } = {},
+) {
   if (platform !== "linux") return null;
   try {
     const env = await readFile(`/proc/${pid}/environ`, "utf8");

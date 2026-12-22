@@ -662,6 +662,7 @@ let notice = { text: "", until: 0 };
 async function act(path, method, body) {
   if (busy) return;
   busy = true;
+  notice = { text: "", until: 0 };
   try {
     const result = await api(path, { method, body: body ? JSON.stringify(body) : undefined });
     if (result?.message) {
