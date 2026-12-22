@@ -508,6 +508,17 @@ function card(space) {
     act("/api/spaces/" + space.id + "/" + (agentOwned ? "stop" : "takeover"), "POST");
   });
   controls.append(open, action);
+  if (space.terminal) {
+    const pane = document.createElement("button");
+    pane.className = "ctl";
+    pane.textContent = "Go to pane";
+    pane.title = "show the terminal that opened this space: tmux " + space.terminal;
+    pane.addEventListener("click", (event) => {
+      event.stopPropagation();
+      act("/api/spaces/" + space.id + "/pane", "POST");
+    });
+    controls.append(pane);
+  }
 
   wrap.append(frame, meta, controls);
   if (space.trail?.length) wrap.append(trail(space.trail));
@@ -645,12 +656,18 @@ function newSpaceButton({ primary = false } = {}) {
   return button;
 }
 
+const NOTICE_MS = 10000;
+let notice = { text: "", until: 0 };
+
 async function act(path, method, body) {
   if (busy) return;
   busy = true;
+  notice = { text: "", until: 0 };
   try {
     const result = await api(path, { method, body: body ? JSON.stringify(body) : undefined });
-    if (result?.visible === false) {
+    if (result?.message) {
+      note.textContent = result.message;
+    } else if (result?.visible === false) {
       if (result.reason === "headless") {
         note.textContent =
           "handed off, but the browser is headless; unset EGO_LINUX_HEADLESS and run ego-browser --open";
@@ -663,6 +680,8 @@ async function act(path, method, body) {
     } else {
       note.textContent = "";
     }
+    // The refresh below, and the one the server pushes, would wipe it unread.
+    notice = { text: note.textContent, until: Date.now() + NOTICE_MS };
     // A refresh started before the POST can still contain the old request.
     await refreshInFlight;
     await refresh();
@@ -761,7 +780,9 @@ async function loadSpaces(withPreviews) {
       );
     }
 
-    note.textContent = spaces.length
+    note.textContent = notice.text && Date.now() < notice.until
+      ? notice.text
+      : spaces.length
       ? "Spaces share the live agent profile by default, so logins and site storage carry between them."
       : "";
   } catch (error) {

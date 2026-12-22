@@ -869,6 +869,24 @@ describe("Spaces overview server", () => {
     await api(`/api/spaces/${target.id}/close`, { method: "POST" });
   });
 
+  it("answers with a reason when a space has no tmux pane to go to", async () => {
+    const { body: created } = await api("/api/spaces", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "no pane space" }),
+    });
+    const shown = await api(`/api/spaces/${created.space.id}/pane`, {
+      method: "POST",
+    });
+    assert.equal(shown.status, 200);
+    assert.equal(shown.body.done, false);
+    assert.match(shown.body.message, /tmux/);
+    await api(`/api/spaces/${created.space.id}/close`, { method: "POST" });
+
+    const missing = await api("/api/spaces/999999/pane", { method: "POST" });
+    assert.match(missing.body.message, /closed/);
+  });
+
   it("keeps an unrelated user view visible during background input and screenshots until Open", async () => {
     const name = "background foreground e2e";
     const { targetId: userViewId } = await shim.cdp.call(
