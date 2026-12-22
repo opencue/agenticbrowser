@@ -57,11 +57,7 @@ const page = (title, text) =>
  * Listen on a free loopback port for the one confirmed code. `redeem(code)`
  * runs before the person's tab is answered, so that tab reports the real result.
  */
-export async function listenForCode({
-  state,
-  redeem,
-  timeoutMs = 5 * 60_000,
-}) {
+export async function listenForCode({ state, redeem, timeoutMs = 5 * 60_000 }) {
   let settle;
   const result = new Promise((resolve, reject) => {
     settle = { resolve, reject };

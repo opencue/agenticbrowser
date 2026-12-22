@@ -55,10 +55,13 @@ test("the listener ignores a wrong state and redeems one code once", async () =>
     assert.equal((await fetch(`${base}?state=wrong&code=${CODE}`)).status, 404);
     assert.equal((await fetch(`${base}?state=right&code=short`)).status, 404);
     const malformed = await new Promise((resolve, reject) => {
-      get({ host: "127.0.0.1", port: listener.port, path: "//" }, (response) => {
-        response.resume();
-        resolve(response.statusCode);
-      }).on("error", reject);
+      get(
+        { host: "127.0.0.1", port: listener.port, path: "//" },
+        (response) => {
+          response.resume();
+          resolve(response.statusCode);
+        },
+      ).on("error", reject);
     });
     assert.equal(malformed, 404);
     assert.deepEqual(seen, []);
