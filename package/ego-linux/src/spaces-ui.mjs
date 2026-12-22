@@ -474,6 +474,13 @@ function card(space) {
   context.className = "page-context";
   context.textContent = pageContext(space);
   pageMeta.append(pageTitle, context);
+  if (space.terminal) {
+    const terminal = document.createElement("span");
+    terminal.className = "page-context terminal";
+    terminal.textContent = "tmux " + space.terminal;
+    terminal.title = "the tmux pane that opened this space";
+    pageMeta.append(terminal);
+  }
   meta.append(metaTop, pageMeta);
 
   // The ownership handshake, the same pair the native app puts on its Space

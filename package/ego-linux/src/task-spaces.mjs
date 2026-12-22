@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { agentIdentity } from "./agent-identity.mjs";
+import { currentPane } from "./tmux-pane.mjs";
 import { replaceFile } from "./atomic-write.mjs";
 import { acquireDirectoryLock } from "./launch-lock.mjs";
 import { visibleOnDemand } from "./low-memory.mjs";
@@ -1459,6 +1460,7 @@ export function createTaskSpacesApi(
           createdBy: "agent",
           // Which agent profile opened it — the overview's right-hand label.
           ...identity,
+          pane: currentPane(),
           browserContextId,
           ...(browserContextId && syncIsolatedLocalStorage()
             ? { storageSeed: "localStorage" }

@@ -5,6 +5,9 @@ import { basename, dirname } from "node:path";
 import { CURSOR_PROBE_EXPRESSION } from "./cursor.mjs";
 import { COLLABORATION_REQUEST_FILE, TASK_SPACE_FILE } from "./paths.mjs";
 import { SPACES_HTML } from "./spaces-ui.mjs";
+import { createPaneLabels } from "./tmux-pane.mjs";
+
+const paneLabel = createPaneLabels();
 
 /**
  * The Spaces overview.
@@ -519,6 +522,7 @@ export async function startSpacesServer(shim, options = {}) {
             ownership: space.ownership,
             profile: space.profile || null,
             session: space.session || null,
+            terminal: await paneLabel(space.pane),
             tabCount: live.length,
             title: lead ? byTarget.get(lead).title : "",
             url: lead ? byTarget.get(lead).url : "",
