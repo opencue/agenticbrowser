@@ -974,3 +974,25 @@ export const processAncestry = native.processAncestry;
 export const terminateProcess = native.terminateProcess;
 export const readSingletonOwner = native.readSingletonOwner;
 export const clearSingletonArtifacts = native.clearSingletonArtifacts;
+
+/**
+ * Open a link in the person's own default browser. Not being able to is no
+ * error: the caller prints the link as well.
+ */
+export async function openInDefaultBrowser(
+  url,
+  { platform = process.platform, run = spawn } = {},
+) {
+  const [command, args] =
+    platform === "win32"
+      ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+      : [platform === "darwin" ? "open" : "xdg-open", [url]];
+  await new Promise((resolve) => {
+    const child = run(command, args, detachedSpawnOptions());
+    child.once("error", resolve);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
+}

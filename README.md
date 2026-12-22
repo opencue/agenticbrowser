@@ -428,6 +428,7 @@ Bridge internals, method by method, are in
 | `ego-browser --doctor [--json]`       | Inspect installation and runtime state without starting or attaching to the browser.               |
 | `ego-browser --cleanup-session`       | Close this agent session's spaces and stop its recognised dev servers.                             |
 | `ego-browser --stop`                  | Terminate the backing browser and clear its profile lock.                                          |
+| `ego-browser connect haszno [--switch]` | Sign the agent browser in to haszno.com with the account open in your own browser, after one confirming click. |
 | `ego-browser --import-chrome-profile` | Copy your real Chrome profile in, so agent tasks inherit your logins.                              |
 | `ego-browser --install-desktop-entry` | Add it to your app launcher, with an icon.                                                         |
 | `ego-browser --headless`              | Run the backing browser headless. Only affects the first launch.                                   |
