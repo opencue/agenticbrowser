@@ -508,6 +508,17 @@ function card(space) {
     act("/api/spaces/" + space.id + "/" + (agentOwned ? "stop" : "takeover"), "POST");
   });
   controls.append(open, action);
+  if (space.terminal) {
+    const pane = document.createElement("button");
+    pane.className = "ctl";
+    pane.textContent = "Go to pane";
+    pane.title = "show the terminal that opened this space: tmux " + space.terminal;
+    pane.addEventListener("click", (event) => {
+      event.stopPropagation();
+      act("/api/spaces/" + space.id + "/pane", "POST");
+    });
+    controls.append(pane);
+  }
 
   wrap.append(frame, meta, controls);
   if (space.trail?.length) wrap.append(trail(space.trail));
@@ -650,7 +661,9 @@ async function act(path, method, body) {
   busy = true;
   try {
     const result = await api(path, { method, body: body ? JSON.stringify(body) : undefined });
-    if (result?.visible === false) {
+    if (result?.message) {
+      note.textContent = result.message;
+    } else if (result?.visible === false) {
       if (result.reason === "headless") {
         note.textContent =
           "handed off, but the browser is headless; unset EGO_LINUX_HEADLESS and run ego-browser --open";

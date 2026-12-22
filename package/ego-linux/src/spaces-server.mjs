@@ -5,7 +5,7 @@ import { basename, dirname } from "node:path";
 import { CURSOR_PROBE_EXPRESSION } from "./cursor.mjs";
 import { COLLABORATION_REQUEST_FILE, TASK_SPACE_FILE } from "./paths.mjs";
 import { SPACES_HTML } from "./spaces-ui.mjs";
-import { createPaneLabels } from "./tmux-pane.mjs";
+import { createPaneLabels, showPane } from "./tmux-pane.mjs";
 
 const paneLabel = createPaneLabels();
 
@@ -711,7 +711,7 @@ export async function startSpacesServer(shim, options = {}) {
     // takeover / stop are the panel's half of the ownership handshake the
     // native app puts on its Space overlay: stop hands the space back to you
     // (the agent's cursor goes away), takeover claims it for the agent again.
-    const match = /^\/api\/spaces\/(\d+)\/(use|close|stop|takeover)$/.exec(
+    const match = /^\/api\/spaces\/(\d+)\/(use|close|stop|takeover|pane)$/.exec(
       url.pathname,
     );
     if (request.method === "POST" && match) {
@@ -724,6 +724,12 @@ export async function startSpacesServer(shim, options = {}) {
           : ego.presentTaskSpace
             ? await ego.presentTaskSpace(id)
             : { done: true };
+      } else if (match[2] === "pane") {
+        const { taskSpaces = [] } = await ego.listTaskSpaces();
+        const space = taskSpaces.find((candidate) => candidate.id === id);
+        result = space
+          ? await showPane(space.pane)
+          : { done: false, message: "that space is closed" };
       } else if (match[2] === "stop") {
         result = await ego.handOffTaskSpace(id);
       } else if (match[2] === "takeover") {
