@@ -84,6 +84,9 @@ Scripts run on the v2 TaskSpace/Page runtime plus the port's extensions
 \`ego-browser skill\`.
 
   skill                     print the ego-browser usage guide (SKILL.md)
+  connect haszno [--switch] sign the agent browser in to haszno.com with the
+                            account open in your own browser, after one
+                            confirming click there; --switch changes accounts
 
 Port commands:
   --doctor [--json]         inspect installation and runtime state without
@@ -637,6 +640,45 @@ async function openPages(urls) {
   return 0;
 }
 
+async function connectSite(args) {
+  const flags = args.slice(1);
+  if (args[0] !== "haszno" || flags.some((flag) => flag !== "--switch")) {
+    process.stderr.write("usage: ego-browser connect haszno [--switch]\n");
+    return 2;
+  }
+  const { connectHaszno, hasznoOrigin } =
+    await import("../src/connect-haszno.mjs");
+  const { openInDefaultBrowser } = await import("../src/platform.mjs");
+  const { browserStatus } = await import("../src/chrome.mjs");
+  const origin = hasznoOrigin(process.env.EGO_HASZNO_URL || undefined);
+  const status = await browserStatus();
+  const shim = await createEgoShim({
+    headless: status.running
+      ? status.headless === true
+      : readHeadlessPreference() === true,
+  });
+  try {
+    const account = await connectHaszno({
+      cdp: shim.cdp,
+      origin,
+      openUrl: openInDefaultBrowser,
+      switchAccount: flags.includes("--switch"),
+      log: (text) => process.stderr.write(text),
+    });
+    const who = account.shop
+      ? `${account.email} (${account.shop})`
+      : account.email;
+    process.stdout.write(
+      account.already
+        ? `already signed in to Haszno as ${who}; --switch changes the account\n`
+        : `connected to Haszno as ${who}\n`,
+    );
+  } finally {
+    shim.close();
+  }
+  return 0;
+}
+
 async function main() {
   const argv = process.argv.slice(2);
 
@@ -677,6 +719,7 @@ async function main() {
     process.stdout.write(await readSkillGuide());
     return 0;
   }
+  if (argv[0] === "connect") return connectSite(argv.slice(1));
   const { browserStatus, stopBrowser } = await import("../src/chrome.mjs");
   if (argv[0] === "--status") {
     process.stdout.write(`${JSON.stringify(await browserStatus(), null, 2)}\n`);

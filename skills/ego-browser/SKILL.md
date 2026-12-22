@@ -24,6 +24,11 @@ metadata:
 > with `const task = await createTaskSpace(name)`. Use `useTaskSpace(id)`
 > to reopen an existing agent-owned space without creating one.
 
+> **Haszno sign-in.** If haszno.com shows its login page, run
+> `ego-browser connect haszno`. The user confirms the account once in their own
+> browser; never ask for a password. `--switch` changes the account, so use it
+> only when the user asks for another one.
+
 > **Routing invariant:** use the `ego-browser` CLI for every browser task. Never
 > fall back to Codex's Browser/Chrome plugins, a Chrome-extension automation
 > tool, or a direct Chrome/Playwright launch. On Linux and Windows the Ego host
