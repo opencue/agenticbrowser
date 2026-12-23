@@ -937,7 +937,10 @@ async function main() {
       const { withExtensions } = await import(V2_EXTENSIONS.href);
       return await runMain({
         argv: rest,
-        stdinText: withExtensions(stdinText),
+        // Before the status line is printed, so it never lists the closed tab.
+        stdinText: withExtensions(stdinText, {
+          beforeStatus: () => shim.closeUnusedStartTabs().catch(() => {}),
+        }),
       });
     }
     return await runMain({ argv: rest, stdinText });
@@ -950,7 +953,8 @@ async function main() {
     // Windows the space's pages opened in earlier runs and nobody used.
     await shim.settlePopups().catch(() => {});
     // The blank tab a new space starts with, if the script worked in another.
-    await shim.closeUnusedStartTabs().catch(() => {});
+    // Usually gone already (beforeStatus above); this covers --sdk-path runs.
+    await shim.closeUnusedStartTabs({ leaving: true }).catch(() => {});
     shim.close();
   }
 }

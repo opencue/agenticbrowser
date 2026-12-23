@@ -129,6 +129,7 @@ export function extendTask(task) {
       enumerable: false,
     });
   }
+  installFinishCleanup(proto);
   installUserAction(proto, defineMethod);
   installAuthFlows(proto, defineMethod);
   return task;
@@ -141,8 +142,58 @@ export function wrap(factory) {
   return wrapped;
 }
 
-/** Make the wrappers reachable from PRELUDE and return the source to run. */
-export function withExtensions(code, target = globalThis) {
-  target[GLOBAL_KEY] = { wrap, extendTask, extendPage, installCompat };
-  return PRELUDE + code;
+/**
+ * finish({ keep: "all" }) reports the Pages it keeps, so clean up before it.
+ * With labels, finish() itself closes every agent Page that is not named.
+ */
+function installFinishCleanup(proto) {
+  const finish = proto.finish;
+  if (typeof finish !== "function") return;
+  Object.defineProperty(proto, "finish", {
+    value: async function (...args) {
+      if (args[0]?.keep === "all") {
+        await globalThis[GLOBAL_KEY]?.beforeStatus?.();
+      }
+      return finish.apply(this, args);
+    },
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
+/** Whether the script compiles the way v2 compiles it. */
+function compiles(code) {
+  const AsyncFunction = (async () => {}).constructor;
+  try {
+    new AsyncFunction(`"use strict";\n${code}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Make the wrappers reachable from PRELUDE and return the source to run.
+ *
+ * v2 prints its status line as soon as the script settles. `beforeStatus` runs
+ * just ahead of that, from a `finally` around the script. A script that cannot
+ * be wrapped is passed on as it is; the CLI cleans up after the status line.
+ */
+export function withExtensions(
+  code,
+  { target = globalThis, beforeStatus } = {},
+) {
+  target[GLOBAL_KEY] = {
+    wrap,
+    extendTask,
+    extendPage,
+    installCompat,
+    beforeStatus,
+  };
+  const plain = PRELUDE + code;
+  const wrapped = `${PRELUDE}try{${code}\n}finally{await globalThis.${GLOBAL_KEY}.beforeStatus();}`;
+  // Both: a stray brace can make only the wrapped text valid, and a function
+  // declared twice is valid only outside a block.
+  return beforeStatus && compiles(plain) && compiles(wrapped) ? wrapped : plain;
 }

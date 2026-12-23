@@ -148,6 +148,20 @@ export function createTaskSpacesApi(
   const usedPopupIds = new Set();
   const runStartedAt = Date.now();
 
+  /**
+   * Work in this space from now on, and leave this run's pid on it, so another
+   * run can tell that somebody is still here. The panel's daemon only shows
+   * spaces and lives for hours, so it does not count.
+   */
+  function pinToRun(space) {
+    pinnedSpaceId = space.id;
+    if (isPanelProcess()) return;
+    const others = (space.runPids || []).filter(
+      (pid) => pid !== process.pid && processIsAlive(pid),
+    );
+    space.runPids = [...others, process.pid];
+  }
+
   function emptyState() {
     return { spaces: [], selectedId: null, nextId: 1, closedSpaces: [] };
   }
@@ -1487,7 +1501,7 @@ export function createTaskSpacesApi(
         state.spaces.push(space);
         state.nextId += 1;
         state.selectedId = space.id;
-        pinnedSpaceId = space.id;
+        pinToRun(space);
 
         // useOrCreate lands here whenever it cannot find the name it was given —
         // including when a sweep closed that very space while its agent was
@@ -1668,7 +1682,7 @@ export function createTaskSpacesApi(
         }
         const readOnly = !isPanelProcess() && isUserControlled(space);
         state.selectedId = space.id;
-        pinnedSpaceId = space.id;
+        pinToRun(space);
         // Selected first, so this session's space is protected by the sweep.
         // A read-only observer must not perform cleanup as a side effect of
         // attaching to a space that is still in the user's hands.
@@ -1685,7 +1699,7 @@ export function createTaskSpacesApi(
         const previousOwnership = space.ownership;
         space.ownership = "agent";
         state.selectedId = space.id;
-        pinnedSpaceId = space.id;
+        pinToRun(space);
         await writeState(state);
         await focusSpace(space);
         return { ...space, previousOwnership };
@@ -1731,7 +1745,7 @@ export function createTaskSpacesApi(
         }
         space.ownership = "agent";
         state.selectedId = space.id;
-        pinnedSpaceId = space.id;
+        pinToRun(space);
         await writeState(state);
         await focusSpace(space);
         return { done: true, previousOwnership };
@@ -1898,10 +1912,7 @@ export function createTaskSpacesApi(
         if (space && result.targetId) {
           space.targetIds.push(result.targetId);
           space.activeTargetId = result.targetId;
-          if (startTab) {
-            space.startTargetId = result.targetId;
-            space.startTabPid = process.pid;
-          }
+          if (startTab) space.startTargetId = result.targetId;
           delete space.pendingFirstTab;
           if (!space.lastContentAt && url && !isBlankUrl(url)) {
             space.lastContentAt = Date.now();
@@ -2005,20 +2016,34 @@ export function createTaskSpacesApi(
      * A space this run opened is covered even if the run just handed it over;
      * otherwise only the agent's own space is, for runs that were cut short.
      */
-    async closeUnusedStartTabs() {
+    async closeUnusedStartTabs({ leaving = false } = {}) {
       return withStateLock(async (state) => {
+        // This run is done, so one ending at the same moment must not wait for
+        // its process to exit. Whichever leaves last closes the tab.
+        if (leaving) {
+          for (const space of state.spaces) {
+            if (!space.runPids?.includes(process.pid)) continue;
+            space.runPids = space.runPids.filter((pid) => pid !== process.pid);
+          }
+          await writeState(state);
+        }
         const live = await livePageTargets();
         const candidates = state.spaces.filter((space) => {
-          // Once another run has joined a new space, closing is up to that run.
-          const mine = createdSpaceIds.has(space.id)
-            ? !space.reusedByAnotherInvocation
-            : space.id === pinnedSpaceId &&
-              space.ownership === "agent" &&
-              // The run that opened it may still be about to use the tab.
-              !processIsAlive(space.startTabPid);
+          const mine =
+            space.ownership === "agent"
+              ? createdSpaceIds.has(space.id) || space.id === pinnedSpaceId
+              : // Handed over by this run, not by one that joined later.
+                createdSpaceIds.has(space.id) &&
+                !space.reusedByAnotherInvocation;
+          // Another run working here may be about to use the tab. The last one
+          // to end closes it.
+          const shared = (space.runPids || []).some(
+            (pid) => pid !== process.pid && processIsAlive(pid),
+          );
           const ids = space.targetIds || [];
           return (
             mine &&
+            !shared &&
             ids.includes(space.startTargetId) &&
             live.get(space.startTargetId)?.url === "about:blank" &&
             ids.some((id) => live.has(id) && !isBlankUrl(live.get(id).url))
@@ -2037,7 +2062,6 @@ export function createTaskSpacesApi(
           await closeTargets(state, [startId]);
           space.targetIds = space.targetIds.filter((id) => id !== startId);
           delete space.startTargetId;
-          delete space.startTabPid;
           if (space.activeTargetId === startId) {
             space.activeTargetId = space.targetIds.find(
               (id) => live.has(id) && !isBlankUrl(live.get(id).url),

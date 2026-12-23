@@ -648,11 +648,11 @@ describe("v1 compatibility layer", () => {
       );
       const oldId = await started.promise;
       let acquired = false;
-      const retry = globals.taskSpaces.useOrCreate().then(task => {
+      const retry = globals.taskSpaces.useOrCreate().then((task) => {
         acquired = true;
         return task;
       });
-      await new Promise(resolve => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
       try {
         assert.equal(acquired, false);
       } finally {
@@ -665,12 +665,16 @@ describe("v1 compatibility layer", () => {
     });
 
     it("keeps implicit pages separate across Codex threads and reuses them within a thread", async () => {
-      const session = (codexThreadId) => createCompat({ codexThreadId }).globals;
+      const session = (codexThreadId) =>
+        createCompat({ codexThreadId }).globals;
       const first = session("first");
       const other = session("other");
       await first.page.goto("https://signup.example.com");
       await other.page.goto("https://checks.example.com");
-      assert.equal(await session("first").page.url(), "https://signup.example.com");
+      assert.equal(
+        await session("first").page.url(),
+        "https://signup.example.com",
+      );
       assert.equal(await other.page.url(), "https://checks.example.com");
       await other.taskSpaces.useOrCreate("explicit");
       await first.taskSpaces.useOrCreate("explicit");
@@ -826,7 +830,7 @@ describe("PRELUDE integration", () => {
   it("withExtensions includes installCompat in target", async () => {
     const { withExtensions } = await import("../src/index.mjs");
     const target = {};
-    const code = withExtensions("console.log('test')", target);
+    const code = withExtensions("console.log('test')", { target });
     assert.ok(target.__egoV2Ext.installCompat);
     assert.equal(typeof target.__egoV2Ext.installCompat, "function");
     assert.match(code, /installCompat/);
