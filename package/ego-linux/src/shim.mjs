@@ -264,6 +264,8 @@ export async function createEgoShim({
       cursor.show();
       return result;
     },
+    pauseForTeam: taskSpaces.pauseForTeam,
+    resumeForTeam: taskSpaces.resumeForTeam,
     completeTaskSpace: taskSpaces.completeTaskSpace,
     closeTaskSpace: taskSpaces.closeTaskSpace,
     closeTaskSpaceIfUnchanged: taskSpaces.closeTaskSpaceIfUnchanged,

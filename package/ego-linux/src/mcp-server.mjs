@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 
+import { leadingNotes } from "./boss.mjs";
 import { registerOrcaBrowserTools } from "./orca-browser.mjs";
 import { searchSharp } from "./sharp-search.mjs";
 
@@ -182,7 +183,10 @@ export function runEgoBrowserScript(
 
 function toolText(result) {
   if (result.exitCode === 0 && result.terminationReason === "completed") {
-    return result.stdout || "ego-browser completed without output";
+    return (
+      [leadingNotes(result.stderr), result.stdout].filter(Boolean).join("\n") ||
+      "ego-browser completed without output"
+    );
   }
   return (
     [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n") ||
