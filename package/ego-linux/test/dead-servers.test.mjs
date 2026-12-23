@@ -48,12 +48,18 @@ describe("local server probe", () => {
       await portless([
         { hostname: "up.localhost", port: up },
         { hostname: "crashed.localhost", port: down },
+        { hostname: "branch.crashed.localhost", port: up },
       ]);
       assert.equal(await localServerIsDown(`http://localhost:${up}/a`), false);
       assert.equal(await localServerIsDown(`http://localhost:${down}/a`), true);
       assert.equal(await localServerIsDown("http://up.localhost/a"), false);
       assert.equal(await localServerIsDown("http://api.up.localhost/"), false);
       assert.equal(await localServerIsDown("http://crashed.localhost/"), true);
+      assert.equal(
+        await localServerIsDown("http://branch.crashed.localhost/"),
+        false,
+        "a worktree's own route beats its stopped parent's",
+      );
       assert.equal(await localServerIsDown("http://gone.localhost/"), true);
     } finally {
       server.close();

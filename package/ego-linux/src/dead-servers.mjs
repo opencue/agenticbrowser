@@ -75,9 +75,13 @@ export async function localServerIsDown(url) {
 
   const proxy = await portlessProxy();
   if (proxy?.port !== port) return portIsClosed(port);
-  const route = proxy.routes.find(
-    ({ hostname }) => host === hostname || host.endsWith(`.${hostname}`),
-  );
+  // The longest name wins: a worktree's branch.shop.localhost has its own
+  // server, whatever shop.localhost is doing.
+  const [route] = proxy.routes
+    .filter(
+      ({ hostname }) => host === hostname || host.endsWith(`.${hostname}`),
+    )
+    .sort((a, b) => b.hostname.length - a.hostname.length);
   return route ? portIsClosed(route.port) : true;
 }
 
