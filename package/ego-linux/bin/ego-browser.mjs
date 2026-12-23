@@ -19,6 +19,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { agentIdentity } from "../src/agent-identity.mjs";
 import { cleanupExpiredArtifacts } from "../src/artifact-retention.mjs";
+import {
+  closest,
+  emptyScriptHint,
+  ignoredFlagHint,
+  wrongCallHint,
+} from "../src/did-you-mean.mjs";
 import { acquireLaunchLock } from "../src/launch-lock.mjs";
 import {
   availableMemoryMb,
@@ -680,6 +686,15 @@ async function connectSite(args) {
   const flags = args.slice(1);
   if (args[0] !== "haszno" || flags.some((flag) => flag !== "--switch")) {
     process.stderr.write("usage: ego-browser connect haszno [--switch]\n");
+    const fixed = [
+      closest(args[0] ?? "haszno", ["haszno"]),
+      ...flags.map((flag) => closest(flag, ["--switch"])),
+    ];
+    if (fixed.every(Boolean)) {
+      process.stderr.write(
+        `WARNING! Did you mean \`ego-browser connect ${fixed.join(" ")}\`?\n`,
+      );
+    }
     return 2;
   }
   const { connectHaszno, hasznoOrigin } =
@@ -756,6 +771,8 @@ async function main() {
     return 0;
   }
   if (argv[0] === "connect") return connectSite(argv.slice(1));
+  // Warn only: these commands ignore what they do not know and keep doing so.
+  process.stderr.write(ignoredFlagHint(argv, { usage: USAGE }));
   const { browserStatus, stopBrowser } = await import("../src/chrome.mjs");
   if (argv[0] === "--status") {
     process.stdout.write(`${JSON.stringify(await browserStatus(), null, 2)}\n`);
@@ -855,6 +872,42 @@ async function main() {
     return openPages([]);
   }
 
+  let rest = argv.filter((arg) => arg !== "--headless");
+
+  // A plain script run (no harness flags, no --sdk-path) is read here and
+  // handed to the harness as text, so the port's extension prelude can be
+  // added. `-e '<code>'` is the same script passed as one argument, for shells
+  // and sandboxes without heredoc input. Every other call is answered here,
+  // before a browser is started for it.
+  let stdinText;
+  if (!rest.includes("--sdk-path")) {
+    const inline = rest[0] === "-e" && rest.length === 2;
+    const help = rest[0] === "-h" || rest[0] === "--help";
+    if (rest.length && !inline && !help) {
+      process.stderr.write(
+        wrongCallHint(rest, {
+          usage: USAGE,
+          headless: argv.includes("--headless"),
+        }),
+      );
+      return 2;
+    }
+    if (!help) {
+      // A terminal has no script to give; waiting for one looks like a hang.
+      stdinText = inline
+        ? rest[1]
+        : process.stdin.isTTY
+          ? ""
+          : await readStdin();
+      rest = [];
+      if (!stdinText.trim()) {
+        const flags = argv.includes("--headless") ? ["--headless"] : [];
+        process.stderr.write(emptyScriptHint({ flags }));
+        return 0;
+      }
+    }
+  }
+
   // EGO_LINUX_HEADLESS is for a machine whose owner does not want the agent
   // window in front of their work. The harness needs a page target to attach to,
   // so a visible browser always shows a window — headless is the only way to be
@@ -877,8 +930,6 @@ async function main() {
         "run `ego-browser --open` for a visible one\n",
     );
   }
-  const rest = argv.filter((arg) => arg !== "--headless");
-
   // `--sdk-path <file>` selects which harness bundle to run. Upstream's real
   // browser e2e runner passes it to test a local build; here the local build is
   // the only harness there is, so honour the path it names.
@@ -897,17 +948,6 @@ async function main() {
   // Site skills and learnings live in the repo's skill directory.
   process.env.EGO_BROWSER_AGENT_WORKSPACE ||= SKILL_WORKSPACE.pathname;
 
-  // A plain script run (no harness flags, no --sdk-path) is read here and
-  // handed to the harness as text, so the port's extension prelude can be
-  // added. `-e '<code>'` is the same script passed as one argument, for shells
-  // and sandboxes without heredoc input.
-  let stdinText;
-  if (rest[0] === "-e" && rest.length === 2 && sdkFlag === -1) {
-    stdinText = rest[1];
-    rest.length = 0;
-  } else if (rest.length === 0 && sdkFlag === -1) {
-    stdinText = await readStdin();
-  }
   const shim = await createEgoShim({
     headless,
     lowMemory,
