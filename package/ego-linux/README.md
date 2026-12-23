@@ -487,7 +487,8 @@ Two costs are Windows-specific and worth knowing:
 Every script runs on `package/ego-browser-v2`, upstream ego lite 2.3.0 with
 this fork's site-learning tools retained. The shim adds `ego.listProfiles()` (one profile,
 `Default`) and opens one `about:blank` tab in every new space, because v2 waits
-for that default tab. Before the script runs, the CLI:
+for that default tab. If the script works in another tab and never touches this
+one, it is closed when the run ends. Before the script runs, the CLI:
 
 - pins `process.ppid` to the browser's DevTools GUID, because v2 scopes its
   Page-label ledger by parent pid and every round is a new process

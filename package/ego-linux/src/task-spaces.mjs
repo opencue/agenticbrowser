@@ -104,6 +104,13 @@ function closureNote(name, previous) {
   );
 }
 
+/** True in a blank tab that was never navigated, written to or clicked. */
+const UNTOUCHED_BLANK_TAB = `location.href === "about:blank" &&
+  history.length === 1 &&
+  !navigator.userActivation.hasBeenActive &&
+  !document.head?.hasChildNodes() &&
+  !document.body?.hasChildNodes()`;
+
 export function createTaskSpacesApi(
   cdp,
   {
@@ -1824,7 +1831,7 @@ export function createTaskSpacesApi(
       return space ? { ...space } : null;
     },
 
-    async createTabInSelectedSpace(tabs, url) {
+    async createTabInSelectedSpace(tabs, url, { startTab = false } = {}) {
       return withStateLock(async (state) => {
         const space = state.spaces.find(
           (candidate) => candidate.id === effectiveSelectedId(state),
@@ -1890,6 +1897,7 @@ export function createTaskSpacesApi(
         if (space && result.targetId) {
           space.targetIds.push(result.targetId);
           space.activeTargetId = result.targetId;
+          if (startTab) space.startTargetId = result.targetId;
           delete space.pendingFirstTab;
           if (!space.lastContentAt && url && !isBlankUrl(url)) {
             space.lastContentAt = Date.now();
@@ -1978,6 +1986,57 @@ export function createTaskSpacesApi(
           }
         }
         if (changed || doomed.length > 0) await writeState(state);
+        return { closed: doomed.length };
+      });
+    },
+
+    /**
+     * Close the blank tab a space started with, once the work is elsewhere.
+     *
+     * v2 needs a default tab in every new space. A script that calls newPage()
+     * instead of using it leaves it blank beside the real page, and no sweep
+     * takes it: the space itself has held content. Only a tab nothing was ever
+     * done in goes, and only while another tab of the space shows a page.
+     *
+     * A space this run opened is covered even if the run just handed it over;
+     * otherwise only the agent's own space is, for runs that were cut short.
+     */
+    async closeUnusedStartTabs() {
+      return withStateLock(async (state) => {
+        const live = await livePageTargets();
+        const candidates = state.spaces.filter((space) => {
+          // Once another run has joined a new space, closing is up to that run.
+          const mine = createdSpaceIds.has(space.id)
+            ? !space.reusedByAnotherInvocation
+            : space.id === pinnedSpaceId && space.ownership === "agent";
+          const ids = space.targetIds || [];
+          return (
+            mine &&
+            ids.includes(space.startTargetId) &&
+            live.get(space.startTargetId)?.url === "about:blank" &&
+            ids.some((id) => live.has(id) && !isBlankUrl(live.get(id).url))
+          );
+        });
+        // A tab that cannot answer is kept.
+        const untouched = await Promise.all(
+          candidates.map((space) =>
+            evaluateInTarget(space.startTargetId, UNTOUCHED_BLANK_TAB),
+          ),
+        );
+        const doomed = candidates.filter((_, i) => untouched[i] === true);
+        if (doomed.length === 0) return { closed: 0 };
+        for (const space of doomed) {
+          const startId = space.startTargetId;
+          await closeTargets(state, [startId]);
+          space.targetIds = space.targetIds.filter((id) => id !== startId);
+          delete space.startTargetId;
+          if (space.activeTargetId === startId) {
+            space.activeTargetId = space.targetIds.find(
+              (id) => live.has(id) && !isBlankUrl(live.get(id).url),
+            );
+          }
+        }
+        await writeState(state);
         return { closed: doomed.length };
       });
     },

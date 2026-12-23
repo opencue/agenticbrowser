@@ -160,7 +160,8 @@ and diagnose the CLI or installation only if it fails.
 - Every invocation starts a new Node.js process. Task spaces, tabs, and Page labels
   persist; JavaScript variables do not.
 - A new task space starts with Page `p1`; navigate it instead of opening
-  another Page.
+  another Page. An untouched `p1` is closed when the run ends if another Page
+  has content.
 - Reuse a Page with `goto()` instead of opening a new Page for every URL.
 - All time values are milliseconds.
 
@@ -613,6 +614,7 @@ reach the whole browser profile.
 
 This port adds features on top of the v2 Page and TaskSpace that upstream ego
 lite does not have:
+
 - Playwright-style locators: `page.locator()` and `page.getByRole()` /
   `getByText()` / `getByLabel()` / … with `count()`, `textContent()`, `fill()`,
   `waitFor()` and more.

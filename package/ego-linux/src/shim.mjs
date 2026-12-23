@@ -205,7 +205,9 @@ export async function createEgoShim({
       }
       const result = await taskSpaces.createTaskSpace(name);
       if (defaultSpaceTab && !result?.error) {
-        await taskSpaces.createTabInSelectedSpace(tabs, "about:blank");
+        await taskSpaces.createTabInSelectedSpace(tabs, "about:blank", {
+          startTab: true,
+        });
       }
       void cursor.watchPage().catch(() => {});
       return result;
@@ -301,6 +303,7 @@ export async function createEgoShim({
     ensureWindowTarget: taskSpaces.ensureWindowTarget,
     cleanupCreatedEmptySpaces: taskSpaces.cleanupCreatedEmptySpaces,
     settlePopups: taskSpaces.settlePopups,
+    closeUnusedStartTabs: taskSpaces.closeUnusedStartTabs,
     closeDeadServerTabs: taskSpaces.closeDeadServerTabs,
     cleanupAgentSessionSpaces: taskSpaces.cleanupAgentSessionSpaces,
     dismissCursor: cursor.dismiss,
