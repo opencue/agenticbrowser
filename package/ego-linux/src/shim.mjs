@@ -301,6 +301,7 @@ export async function createEgoShim({
     ensureWindowTarget: taskSpaces.ensureWindowTarget,
     cleanupCreatedEmptySpaces: taskSpaces.cleanupCreatedEmptySpaces,
     settlePopups: taskSpaces.settlePopups,
+    closeDeadServerTabs: taskSpaces.closeDeadServerTabs,
     cleanupAgentSessionSpaces: taskSpaces.cleanupAgentSessionSpaces,
     dismissCursor: cursor.dismiss,
     collaborationStore,

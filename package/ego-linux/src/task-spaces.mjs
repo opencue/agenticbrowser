@@ -88,6 +88,13 @@ function closureNote(name, previous) {
       `that opened it stopped before navigating anywhere.`
     );
   }
+  if (previous.reason === "server-stopped") {
+    return (
+      `${label} was closed because the local server behind its pages stopped; ` +
+      `this is a new, empty one. Start the server again before opening: ` +
+      previous.urls.join(", ")
+    );
+  }
   return (
     `${label} was closed after ${previous.idleMinutes} minutes idle; this is ` +
     `a new, empty one. ` +
@@ -1599,6 +1606,49 @@ export function createTaskSpacesApi(
         for (const id of gone) createdSpaceIds.delete(id);
         await writeState(state);
         return { closed: doomed.length, skipped };
+      });
+    },
+
+    /**
+     * Close agent tabs whose local server stopped (see dead-servers.mjs).
+     *
+     * `dead` maps target ids to the url each was judged by. A tab that has moved
+     * on since, a space in the user's hands, and one an agent addressed within
+     * `quietMs` are left alone. The shared selection protects nothing here: it
+     * names the space used last, which is usually the one left behind.
+     */
+    async closeDeadServerTabs(dead, quietMs) {
+      return withStateLock(async (state) => {
+        const live = await livePageTargets();
+        const now = Date.now();
+        let closed = 0;
+        for (const space of [...state.spaces]) {
+          if (space.ownership !== "agent") continue;
+          if (now - (space.touchedAt || space.createdAt || 0) < quietMs) {
+            continue;
+          }
+          const open = (space.targetIds || []).filter((id) => live.has(id));
+          const doomed = open.filter(
+            (id) => dead.has(id) && live.get(id).url === dead.get(id),
+          );
+          if (doomed.length === 0) continue;
+          if (doomed.length < open.length) {
+            // The other pages still work, so the space stays; the next
+            // reconcile drops the closed ids.
+            await closeTargets(state, doomed);
+            closed += doomed.length;
+          } else if (await removeSpace(state, space)) {
+            closed += doomed.length;
+            rememberClosures(state, [space], () => ({
+              name: space.name,
+              urls: doomed.map((id) => dead.get(id)),
+              closedAt: now,
+              reason: "server-stopped",
+            }));
+          }
+        }
+        if (closed > 0) await writeState(state);
+        return { closed };
       });
     },
 
