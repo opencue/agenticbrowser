@@ -110,11 +110,15 @@ function quote(arg, windows) {
 const SCRIPT = "<your script>";
 
 function command(args, windows) {
-  const secretFlag = new RegExp(`^-.*${SECRET_NAME}`, "i");
+  const secretFlag = new RegExp(
+    `^--?(?!cleanup-session$)[^=]*${SECRET_NAME}`,
+    "i",
+  );
   const shown = args.map((arg, i) => {
     if (args[i - 1] === "-e") return SCRIPT;
-    if (secretFlag.test(args[i - 1] ?? "")) return "***";
-    return redact(arg);
+    if (secretFlag.test((args[i - 1] ?? "").split("=")[0])) return "***";
+    const [name, value] = arg.split(/=(.*)/s);
+    return value && secretFlag.test(name) ? `${name}=***` : redact(arg);
   });
   return ["ego-browser", ...shown.map((arg) => quote(arg, windows))].join(" ");
 }
@@ -219,6 +223,14 @@ export function wrongCallHint(
     }
     return say(
       "`-e` takes the script as one argument, in quotes.",
+      command(["nodejs", "-e", SCRIPT, ...flags], windows),
+    );
+  }
+
+  // Code passed without -e may hold secrets too, so it is never printed back.
+  if (!args.includes("-e") && args.some((arg) => /[;()]/.test(arg))) {
+    return say(
+      "A script argument needs `-e` before it.",
       command(["nodejs", "-e", SCRIPT, ...flags], windows),
     );
   }
