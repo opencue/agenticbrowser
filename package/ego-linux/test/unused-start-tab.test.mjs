@@ -1,5 +1,6 @@
 import { beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,12 +69,14 @@ function fakeBrowser() {
   };
 }
 
+const exitedPid = spawnSync(process.execPath, ["--version"]).pid;
+
 const stateNow = async () =>
   JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
 
-async function setOwnership(ownership) {
+async function patchSpace(fields) {
   const state = await stateNow();
-  state.spaces[0].ownership = ownership;
+  Object.assign(state.spaces[0], fields);
   await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
 }
 
@@ -99,7 +102,7 @@ describe("the blank tab a task space starts with", () => {
 
   it("closes in a space this run has just handed to the user", async () => {
     browser.goto(p2, "https://example.com/");
-    await setOwnership("user");
+    await patchSpace({ ownership: "user" });
     assert.deepEqual(await run.spaces.closeUnusedStartTabs(), { closed: 1 });
   });
 
@@ -126,13 +129,16 @@ describe("the blank tab a task space starts with", () => {
     assert.deepEqual(browser.openIds(), [p1, p2]);
   });
 
-  it("closes in a later run, but not once the user has the space", async () => {
+  it("closes in a later run, unless its creator still runs or the user has it", async () => {
     browser.goto(p2, "https://example.com/");
     const later = browser.start();
     await later.spaces.useTaskSpace(id);
-    await setOwnership("user");
+    // The run that opened the space is still going, and may yet use the tab.
     assert.deepEqual(await later.spaces.closeUnusedStartTabs(), { closed: 0 });
-    await setOwnership("agent");
+    await patchSpace({ startTabPid: exitedPid });
+    await patchSpace({ ownership: "user" });
+    assert.deepEqual(await later.spaces.closeUnusedStartTabs(), { closed: 0 });
+    await patchSpace({ ownership: "agent" });
     assert.deepEqual(await later.spaces.closeUnusedStartTabs(), { closed: 1 });
     assert.deepEqual(browser.openIds(), [p2]);
   });

@@ -8,6 +8,7 @@ import { replaceFile } from "./atomic-write.mjs";
 import { acquireDirectoryLock } from "./launch-lock.mjs";
 import { visibleOnDemand } from "./low-memory.mjs";
 import { STATE_DIR, TASK_SPACE_FILE } from "./paths.mjs";
+import { processIsAlive } from "./platform.mjs";
 import {
   ensurePrivateStateDir,
   securePrivateStateFile,
@@ -1897,7 +1898,10 @@ export function createTaskSpacesApi(
         if (space && result.targetId) {
           space.targetIds.push(result.targetId);
           space.activeTargetId = result.targetId;
-          if (startTab) space.startTargetId = result.targetId;
+          if (startTab) {
+            space.startTargetId = result.targetId;
+            space.startTabPid = process.pid;
+          }
           delete space.pendingFirstTab;
           if (!space.lastContentAt && url && !isBlankUrl(url)) {
             space.lastContentAt = Date.now();
@@ -2008,7 +2012,10 @@ export function createTaskSpacesApi(
           // Once another run has joined a new space, closing is up to that run.
           const mine = createdSpaceIds.has(space.id)
             ? !space.reusedByAnotherInvocation
-            : space.id === pinnedSpaceId && space.ownership === "agent";
+            : space.id === pinnedSpaceId &&
+              space.ownership === "agent" &&
+              // The run that opened it may still be about to use the tab.
+              !processIsAlive(space.startTabPid);
           const ids = space.targetIds || [];
           return (
             mine &&
@@ -2030,6 +2037,7 @@ export function createTaskSpacesApi(
           await closeTargets(state, [startId]);
           space.targetIds = space.targetIds.filter((id) => id !== startId);
           delete space.startTargetId;
+          delete space.startTabPid;
           if (space.activeTargetId === startId) {
             space.activeTargetId = space.targetIds.find(
               (id) => live.has(id) && !isBlankUrl(live.get(id).url),
