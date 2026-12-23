@@ -103,7 +103,8 @@ test("the launcher opens a matching daemon and shuts down a stale one first", as
   }
 });
 
-test("a slow browser keeps its Spaces daemon and a disconnect never relaunches it", async () => {
+/** Run a daemon whose browser is slow once and then disconnects. */
+async function runDisconnectingDaemon(args, onDisconnect = () => {}) {
   const sandbox = await mkdtemp(join(tmpdir(), "ego-spaces-disconnect-"));
   const bin = fileURLToPath(new URL("../bin/ego-browser.mjs", import.meta.url));
   const stateFile = join(sandbox, APP_DIR, "spaces-server.json");
@@ -145,13 +146,14 @@ test("a slow browser keeps its Spaces daemon and a disconnect never relaunches i
     };
   `;
   try {
-    const { stdout } = await promisify(execFile)(
+    const run = promisify(execFile)(
       process.execPath,
       [
         "--import",
         `data:text/javascript,${encodeURIComponent(preload)}`,
         bin,
         "--spaces-daemon",
+        ...args,
       ],
       {
         timeout: 15000,
@@ -162,12 +164,32 @@ test("a slow browser keeps its Spaces daemon and a disconnect never relaunches i
         },
       },
     );
+    run.child.stdout.once("data", () => onDisconnect(run.child));
+    const { stdout } = await run;
     assert.match(stdout, /browser disconnected/);
     await assert.rejects(access(stateFile), { code: "ENOENT" });
   } finally {
     await rm(sandbox, { recursive: true, force: true });
   }
-});
+}
+
+test("a slow browser keeps its Spaces daemon and a disconnect never relaunches it", () =>
+  runDisconnectingDaemon([]));
+
+test(
+  "a prewarmed daemon waits for the next browser until it is told to stop",
+  { skip: process.platform === "win32" && "SIGTERM kills outright there" },
+  async () => {
+    let waited = false;
+    await runDisconnectingDaemon(["--prewarm-spaces"], (child) => {
+      setTimeout(() => {
+        waited = child.exitCode === null;
+        child.kill("SIGTERM");
+      }, 4000);
+    });
+    assert.ok(waited, "still waiting after the browser went away");
+  },
+);
 
 test("the Spaces health handshake identifies its build and authenticates shutdown", async () => {
   let shutdowns = 0;

@@ -447,7 +447,8 @@ async function runSpacesDaemon({ prewarm = false } = {}) {
       }
     }, 2500);
   });
-  await Promise.race([shutdown, signal, browserOrPanel]);
+  const stop = Promise.race([shutdown, signal]).then(() => true);
+  const stopped = await Promise.race([stop, browserOrPanel]);
   clearInterval(timer);
 
   spaces.close();
@@ -464,7 +465,35 @@ async function runSpacesDaemon({ prewarm = false } = {}) {
     // clean up.
   }
 
+  // Prewarming asks for a daemon beside every browser, not just the first one.
+  // Without a panel to close, only losing the browser ends up here.
+  if (prewarm && !stopped) await prewarmWithNextBrowser(stop);
   return 0;
+}
+
+/**
+ * Wait, without ever starting a browser, until one runs again, then prewarm.
+ *
+ * A new process does it, so a build installed in the meantime is the one that
+ * runs. It leaves a daemon that is already serving alone.
+ */
+async function prewarmWithNextBrowser(stop) {
+  const { browserStatus } = await import("../src/chrome.mjs");
+  // The connection drops before the browser has exited. Give it time to, or the
+  // one that is closing passes for the next one.
+  let wait = 10000;
+  do {
+    const pause = new Promise((resolve) => setTimeout(resolve, wait));
+    if (await Promise.race([stop, pause])) return;
+    wait = 3000;
+  } while (!(await browserStatus()).running);
+  // Told to stop while that last check was still running.
+  if (await Promise.race([stop, false])) return;
+  spawn(
+    process.execPath,
+    [fileURLToPath(import.meta.url), "--prewarm-spaces"],
+    detachedSpawnOptions(),
+  ).unref();
 }
 
 /**
