@@ -94,6 +94,9 @@ Scripts run on the v2 TaskSpace/Page runtime plus the port's extensions
                             account open in your own browser, after one
                             confirming click there; --switch changes accounts
 
+  team                      for the one chief agent the user has appointed: see,
+                            pause and message the other agents' spaces
+
 Port commands:
   --doctor [--json]         inspect installation and runtime state without
                             starting or attaching to the browser
@@ -682,6 +685,23 @@ async function openPages(urls) {
   return 0;
 }
 
+/** The appointed chief's commands; they never start a browser. */
+async function commandTeam(args) {
+  const { runTeam } = await import("../src/boss.mjs");
+  const { browserStatus } = await import("../src/chrome.mjs");
+  const { code, out, err } = await runTeam(args, {
+    connect: async () => {
+      const status = await browserStatus();
+      return status.running
+        ? createEgoShim({ headless: status.headless === true })
+        : null;
+    },
+  });
+  if (out) process.stdout.write(out);
+  if (err) process.stderr.write(err);
+  return code;
+}
+
 async function connectSite(args) {
   const flags = args.slice(1);
   if (args[0] !== "haszno" || flags.some((flag) => flag !== "--switch")) {
@@ -771,6 +791,7 @@ async function main() {
     return 0;
   }
   if (argv[0] === "connect") return connectSite(argv.slice(1));
+  if (argv[0] === "team") return commandTeam(argv.slice(1));
   // Warn only: these commands ignore what they do not know and keep doing so.
   process.stderr.write(ignoredFlagHint(argv, { usage: USAGE }));
   const { browserStatus, stopBrowser } = await import("../src/chrome.mjs");
@@ -907,6 +928,11 @@ async function main() {
       }
     }
   }
+
+  // What the user's chief agent left for this session (see src/boss.mjs).
+  const { noteLine, takeNotes } = await import("../src/boss.mjs");
+  for (const note of await takeNotes(agentIdentity().session).catch(() => []))
+    process.stderr.write(noteLine(note));
 
   // EGO_LINUX_HEADLESS is for a machine whose owner does not want the agent
   // window in front of their work. The harness needs a page target to attach to,
