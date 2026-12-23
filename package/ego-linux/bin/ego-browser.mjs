@@ -949,6 +949,8 @@ async function main() {
     await shim.cleanupCreatedEmptySpaces().catch(() => {});
     // Windows the space's pages opened in earlier runs and nobody used.
     await shim.settlePopups().catch(() => {});
+    // The blank tab a new space starts with, if the script worked in another.
+    await shim.closeUnusedStartTabs().catch(() => {});
     shim.close();
   }
 }
