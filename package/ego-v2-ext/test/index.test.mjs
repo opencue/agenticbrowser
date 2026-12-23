@@ -31,8 +31,66 @@ describe("v2 extension installer", () => {
       /^if\(typeof taskSpace==="function"\)taskSpace=globalThis\.__egoV2Ext\.wrap\(taskSpace\);/,
     );
     const target = {};
-    assert.equal(withExtensions("x()", target), `${PRELUDE}x()`);
+    assert.equal(withExtensions("x()", { target }), `${PRELUDE}x()`);
     assert.equal(typeof target.__egoV2Ext.wrap, "function");
+  });
+
+  it("runs beforeStatus when the script settles, without moving its lines", async () => {
+    const AsyncFunction = (async () => {}).constructor;
+    const calls = [];
+    const run = (code) =>
+      new AsyncFunction(
+        "globalThis",
+        "log",
+        "listTaskSpaces",
+        "taskSpace",
+        "claimTaskSpace",
+        "takeOverTaskSpace",
+        `"use strict";\n${code}`,
+      )(target, (x) => calls.push(x));
+    const target = {};
+    const wrapScript = (code) => {
+      const text = withExtensions(code, {
+        target,
+        beforeStatus: async () => calls.push("cleanup"),
+      });
+      target.__egoV2Ext.installCompat = () => {};
+      return text;
+    };
+    await run(wrapScript('log("work"); // trailing comment'));
+    assert.deepEqual(calls.splice(0), ["work", "cleanup"]);
+    await run(wrapScript('log("early"); return; log("never")'));
+    assert.deepEqual(calls.splice(0), ["early", "cleanup"]);
+    await assert.rejects(
+      run(wrapScript('throw new Error("mine")')),
+      /^Error: mine$/,
+    );
+    assert.deepEqual(calls.splice(0), ["cleanup"]);
+    assert.ok(wrapScript("a()\nb()").startsWith(`${PRELUDE}try{a()\nb()\n`));
+    // Broken scripts, including ones a wrapper would make valid, stay as typed.
+    for (const broken of ["if (x) {", "a() } finally { b()"]) {
+      assert.equal(wrapScript(broken), PRELUDE + broken);
+    }
+  });
+
+  it("cleans up before finish() reports kept Pages, only for keep: all", async () => {
+    const calls = [];
+    class TaskSpace {
+      async finish({ keep }) {
+        calls.push(keep);
+        return "done";
+      }
+    }
+    const saved = globalThis.__egoV2Ext;
+    withExtensions("", { beforeStatus: async () => calls.push("cleanup") });
+    try {
+      const task = extendTask(new TaskSpace());
+      assert.equal(await task.finish({ keep: "all" }), "done");
+      await task.finish({ keep: ["p1"] });
+      assert.deepEqual(calls, ["cleanup", "all", ["p1"]]);
+    } finally {
+      globalThis.__egoV2Ext = saved;
+    }
   });
 
   it("extends TaskSpace and every Page it hands out, once per prototype", async () => {

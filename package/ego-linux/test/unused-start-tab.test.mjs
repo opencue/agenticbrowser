@@ -129,17 +129,31 @@ describe("the blank tab a task space starts with", () => {
     assert.deepEqual(browser.openIds(), [p1, p2]);
   });
 
-  it("closes in a later run, unless its creator still runs or the user has it", async () => {
+  it("closes in a later run, but not once the user has the space", async () => {
     browser.goto(p2, "https://example.com/");
     const later = browser.start();
     await later.spaces.useTaskSpace(id);
-    // The run that opened the space is still going, and may yet use the tab.
-    assert.deepEqual(await later.spaces.closeUnusedStartTabs(), { closed: 0 });
-    await patchSpace({ startTabPid: exitedPid });
     await patchSpace({ ownership: "user" });
     assert.deepEqual(await later.spaces.closeUnusedStartTabs(), { closed: 0 });
     await patchSpace({ ownership: "agent" });
     assert.deepEqual(await later.spaces.closeUnusedStartTabs(), { closed: 1 });
     assert.deepEqual(browser.openIds(), [p2]);
+  });
+
+  it("stays while any other run is working in the space", async () => {
+    browser.goto(p2, "https://example.com/");
+    const later = browser.start();
+    // The parent process stands in for another run that is still going.
+    await patchSpace({ runPids: [process.ppid, exitedPid] });
+    await later.spaces.useTaskSpace(id);
+    assert.deepEqual((await stateNow()).spaces[0].runPids, [
+      process.ppid,
+      process.pid,
+    ]);
+    for (const { spaces } of [run, later]) {
+      assert.deepEqual(await spaces.closeUnusedStartTabs(), { closed: 0 });
+    }
+    await patchSpace({ runPids: [exitedPid, process.pid] });
+    assert.deepEqual(await later.spaces.closeUnusedStartTabs(), { closed: 1 });
   });
 });
