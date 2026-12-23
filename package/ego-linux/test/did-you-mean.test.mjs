@@ -124,6 +124,8 @@ test("a script and the value of a secret flag are never printed back", () => {
   for (const args of [
     ["-e", "a", "hunter2"],
     ["statsu", "--password", "hunter2"],
+    ["nodjs", "-e", "fill(#pw,", "hunter2)"],
+    ["statsu", "-e", "a", "hunter2"],
     ["statsu", "--password=correct hunter2"],
     ["fill('#pw', 'hunter2')"],
     ["nodjs", "fill('#pw', 'hunter2')"],

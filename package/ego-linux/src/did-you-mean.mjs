@@ -114,9 +114,19 @@ function command(args, windows) {
   // The port's own flag; "session" in any other one can name a credential.
   const secret = (flag) =>
     flag !== "--cleanup-session" && secretName.test(flag);
-  const shown = args.map((arg, i) => {
-    if (args[i - 1] === "-e") return SCRIPT;
-    if (secret((args[i - 1] ?? "").split("=")[0])) return "***";
+  // Everything after -e can be a piece of a badly quoted script.
+  const script = args.indexOf("-e");
+  const typed =
+    script < 0
+      ? args
+      : [
+          ...args.slice(0, script + 1),
+          SCRIPT,
+          ...args.slice(script + 1).filter((arg) => arg === "--headless"),
+        ];
+  const shown = typed.map((arg, i) => {
+    if (arg === SCRIPT) return arg;
+    if (secret((typed[i - 1] ?? "").split("=")[0])) return "***";
     const [name, value] = arg.split(/=(.*)/s);
     return value && secret(name) ? `${name}=***` : redact(arg);
   });
@@ -246,10 +256,11 @@ export function wrongCallHint(
   if (match === "nodejs" || match === "--headless") {
     const extra = match === "--headless" ? ["--headless"] : flags;
     const problem = `Unknown ${kind} \`${shown}\`.`;
-    if (!others.length) {
+    const remaining = others.filter((arg) => arg !== "nodejs");
+    if (!remaining.length) {
       return show(problem, scriptForm([SCRIPT], windows, [...new Set(extra)]));
     }
-    return say(problem, command(["nodejs", ...extra, ...others], windows));
+    return say(problem, command(["nodejs", ...extra, ...remaining], windows));
   }
   if (match) {
     // `skill` takes nothing else, so extra words are dropped from the fix.
@@ -258,7 +269,13 @@ export function wrongCallHint(
       match === first
         ? `\`${shown}\` cannot be used this way.`
         : `Unknown ${kind} \`${shown}\`.`;
-    return say(problem, command([match, ...rest], windows));
+    return say(
+      problem,
+      command(
+        [match, ...rest, ...(match === "--sdk-path" ? flags : [])],
+        windows,
+      ),
+    );
   }
   const names = ["nodejs", ...commands.keys()];
   return `WARNING! Unknown ${kind} \`${shown}\`. Valid: ${[...new Set(names)].join(", ")}. See \`ego-browser --help\`.\n`;
