@@ -487,6 +487,8 @@ async function prewarmWithNextBrowser(stop) {
     if (await Promise.race([stop, pause])) return;
     wait = 3000;
   } while (!(await browserStatus()).running);
+  // Told to stop while that last check was still running.
+  if (await Promise.race([stop, false])) return;
   spawn(
     process.execPath,
     [fileURLToPath(import.meta.url), "--prewarm-spaces"],
