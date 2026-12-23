@@ -106,13 +106,15 @@ export function watchDeadServers(
     if (!graceMs || busy) return;
     busy = true;
     try {
-      const pages = targets.filter((target) => target.type === "page");
+      const pages = targets.filter(
+        ({ type, url }) => type === "page" && /^https?:/.test(url),
+      );
       // One probe per server, however many tabs it has.
       const probes = new Map();
       const down = new Map();
       const due = new Map();
       for (const { targetId, url } of pages) {
-        const origin = URL.canParse(url) ? new URL(url).origin : "";
+        const { origin } = new URL(url);
         if (!probes.has(origin)) probes.set(origin, isDown(url));
         if (!(await probes.get(origin))) continue;
         const before = downSince.get(targetId);
