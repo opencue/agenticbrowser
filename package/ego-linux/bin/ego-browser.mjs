@@ -111,7 +111,10 @@ Port commands:
                             name for whoever asks for it again. Set
                             EGO_LINUX_SPACE_ABANDONED_SEC or
                             EGO_LINUX_SPACE_IDLE_MIN to change a window, or
-                            0 to sweep only by hand
+                            0 to sweep only by hand. While the Spaces
+                            daemon runs, an agent's tab is also closed once its
+                            local server has been down for 60 seconds
+                            (EGO_LINUX_DEAD_SERVER_SEC, 0 = off)
   --stop                    stop the backing browser
   --import-chrome-profile   copy your real Chrome profile in, to inherit logins
   --install-desktop-entry   add it to your app launcher, with an icon
@@ -350,6 +353,7 @@ async function openPanelTab(url, shim, { recreate = false } = {}) {
  */
 async function runSpacesDaemon({ prewarm = false } = {}) {
   const { startSpacesServer } = await import("../src/spaces-server.mjs");
+  const { watchDeadServers } = await import("../src/dead-servers.mjs");
   // Spaces created from the panel are the user's, not the profile that happened
   // to launch this daemon (see agent-identity.mjs).
   process.env.EGO_LINUX_PANEL = "1";
@@ -399,6 +403,7 @@ async function runSpacesDaemon({ prewarm = false } = {}) {
     process.once("SIGTERM", resolve);
   });
 
+  const checkServers = watchDeadServers(shim.closeDeadServerTabs);
   let timer;
   const browserOrPanel = new Promise((resolve) => {
     // Give Chrome a moment to register the window before deciding it is absent.
@@ -422,6 +427,8 @@ async function runSpacesDaemon({ prewarm = false } = {}) {
         resolve();
         return;
       }
+
+      void checkServers(targets).catch(() => {});
 
       // ego.listTabs() is scoped to the agent's selected task space. Once an
       // agent selects one, that list intentionally hides this overview page and
