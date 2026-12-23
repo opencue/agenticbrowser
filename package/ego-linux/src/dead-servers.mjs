@@ -3,6 +3,8 @@ import { connect } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { processIsAlive } from "./platform.mjs";
+
 /**
  * Notice when the local server behind an open page has stopped.
  *
@@ -49,7 +51,7 @@ async function portlessProxy() {
         readFile(join(dir, name), "utf8"),
       ),
     );
-    process.kill(Number(pid), 0);
+    if (!processIsAlive(Number(pid))) return null;
     const parsed = JSON.parse(routes);
     return Array.isArray(parsed)
       ? { port: Number(port), routes: parsed }

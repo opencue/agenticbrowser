@@ -67,7 +67,12 @@ describe("local server probe", () => {
   });
 
   it("never judges pages that are not on this machine", async () => {
-    for (const url of ["https://example.com/", "about:blank", "", "file:///a"]) {
+    for (const url of [
+      "https://example.com/",
+      "about:blank",
+      "",
+      "file:///a",
+    ]) {
       assert.equal(await localServerIsDown(url), false, url);
     }
   });
@@ -185,7 +190,10 @@ describe("closing tabs of stopped servers", () => {
       closed: 2,
     });
 
-    assert.deepEqual([...tabs.keys()], ["mixed-live", "users", "busy", "moved"]);
+    assert.deepEqual(
+      [...tabs.keys()],
+      ["mixed-live", "users", "busy", "moved"],
+    );
     const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
     assert.deepEqual(
       state.spaces.map(({ id }) => id),
