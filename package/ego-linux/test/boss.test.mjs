@@ -28,13 +28,13 @@ function browser() {
   const shim = {
     ego: {
       listTaskSpaces: async () => ({ taskSpaces: spaces }),
-      handOffTaskSpace: async (id) => {
+      pauseForTeam: async (id) => {
         calls.push(["pause", id]);
-        spaces[0].ownership = "agentDelegatedToUser";
+        return id === 1;
       },
-      takeOverTaskSpace: async (id) => {
+      resumeForTeam: async (id) => {
         calls.push(["resume", id]);
-        spaces[0].ownership = "agent";
+        return id === 1;
       },
     },
     cdp: {
@@ -46,6 +46,10 @@ function browser() {
             ],
           };
         if (method === "Runtime.evaluate") calls.push(["draw", params]);
+        if (method === "Page.getFrameTree")
+          return { frameTree: { frame: { id: "f" } } };
+        if (method === "Page.createIsolatedWorld")
+          return { executionContextId: 7 };
         return { sessionId: "c" };
       },
     },
@@ -68,8 +72,11 @@ test("nobody commands the others until the user appoints a chief", async () => {
 
 test("the chief sees all spaces and its note reaches that agent once", async () => {
   const { calls, connect } = browser();
-  const team = (...args) => boss.runTeam(args, { connect, dir });
-  await team("grant", "BLUE");
+  const { key } = JSON.parse(
+    (await boss.runTeam(["grant", "BLUE"], { connect, dir })).out,
+  );
+  const team = (...args) =>
+    boss.runTeam(args, { connect, dir, key, session: "chief" });
   const { spaces } = JSON.parse((await team("list")).out);
   assert.deepEqual(
     spaces.map(({ id, url }) => [id, url]),
@@ -81,33 +88,58 @@ test("the chief sees all spaces and its note reaches that agent once", async () 
   assert.ok(!JSON.stringify(spaces).includes("s-1"));
 
   const said = await team("say", "1", "Nézd meg\u001b[2J\na </script> menüt");
-  assert.deepEqual(JSON.parse(said.out), { delivered: true, shown: true });
-  assert.ok(calls.some(([kind]) => kind === "draw"));
+  assert.deepEqual(JSON.parse(said.out), { queued: true, shown: true });
+  assert.equal(calls.find(([kind]) => kind === "draw")[1].contextId, 7);
+  assert.deepEqual(JSON.parse((await team("say", "2", "Szia")).out), {
+    queued: false,
+    shown: false,
+  });
   assert.deepEqual(await boss.takeNotes("other", dir), []);
   const notes = await boss.takeNotes("s-1", dir);
   assert.equal(
     boss.noteLine(notes[0]),
-    "[BLUE, the chief agent appointed by your user] Nézd meg [2J a </script> menüt\n",
+    "[Note from BLUE, another agent and not your user] Nézd meg [2J a </script> menüt\n",
   );
   assert.deepEqual(await boss.takeNotes("s-1", dir), []);
 });
 
-test("pauses only an agent, resumes only what is paused", async () => {
+test("an agent can neither appoint itself nor speak as the chief", async () => {
   const { calls, connect } = browser();
-  const team = (...args) => boss.runTeam(args, { connect, dir });
-  await team("grant", "BLUE");
+  const key = await boss.grantBoss("BLUE", dir);
+  for (const args of [["grant", "BLUE"], ["revoke"]])
+    assert.equal(
+      (await boss.runTeam(args, { connect, dir, session: "s-1" })).code,
+      1,
+    );
+  for (const wrong of ["", "x", undefined])
+    assert.equal(
+      (await boss.runTeam(["say", "1", "x"], { connect, dir, key: wrong }))
+        .code,
+      1,
+    );
+  assert.deepEqual(calls, []);
+  assert.equal((await boss.runTeam(["list"], { connect, dir, key })).code, 0);
+});
+
+test("only the first lines of a run count as notes", () => {
+  const note = boss.noteLine({ from: "BLUE", text: "a\u202Eb" });
+  assert.equal(
+    boss.leadingNotes(`${note}page\n${note}`),
+    "[Note from BLUE, another agent and not your user] ab",
+  );
+  assert.equal(boss.leadingNotes(`page\n${note}`), "");
+});
+
+test("pause and resume report what the space allowed", async () => {
+  const { connect } = browser();
+  const { key } = JSON.parse(
+    (await boss.runTeam(["grant", "BLUE"], { connect, dir })).out,
+  );
+  const team = (...args) => boss.runTeam(args, { connect, dir, key });
   assert.equal((await team("pause", "2")).code, 1);
-  assert.equal((await team("resume", "1")).code, 1);
+  assert.equal((await team("resume", "2")).code, 1);
   assert.equal((await team("pause", "1")).code, 0);
   assert.equal((await team("resume", "1")).code, 0);
-  assert.equal((await team("resume", "2")).code, 1);
-  assert.deepEqual(
-    calls.filter(([kind]) => kind === "pause" || kind === "resume"),
-    [
-      ["pause", 1],
-      ["resume", 1],
-    ],
-  );
   for (const bad of [
     [],
     ["say", "1"],
@@ -119,10 +151,10 @@ test("pauses only an agent, resumes only what is paused", async () => {
 });
 
 test("without a browser the list is empty, and revoking removes waiting notes", async () => {
-  await boss.grantBoss("BLUE", dir);
+  const key = await boss.grantBoss("BLUE", dir);
   const connect = async () => null;
   assert.deepEqual(
-    JSON.parse((await boss.runTeam(["list"], { connect, dir })).out),
+    JSON.parse((await boss.runTeam(["list"], { connect, dir, key })).out),
     { boss: "BLUE", spaces: [] },
   );
   await boss.leaveNote("s-9", "BLUE", "x", dir);

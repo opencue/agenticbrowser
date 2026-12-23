@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -12,9 +12,11 @@ import { writePrivateStateFile } from "./private-state.mjs";
  * A note reaches the other agent with its own next ego-browser run, on stderr,
  * and shows on its page with the chief's icon. Nothing is typed into a terminal.
  *
- * The appointment is the owner's switch, not a security boundary: every process
- * of this user can already drive the browser. It keeps an agent nobody
- * appointed from commanding the others by habit or by mistake.
+ * `grant` works only outside an agent session and prints a key; the commands
+ * need that key (EGO_BROWSER_CHIEF_KEY). This keeps agents from appointing
+ * themselves or speaking in the chief's name. It cannot stop a hostile process
+ * of the same user, which could drive the browser anyway. For the same reason a
+ * note never claims to come from the user.
  */
 const GRANT = "boss.json";
 const NOTES = "boss-notes";
@@ -33,21 +35,35 @@ export const plain = (text, limit = 2000) =>
   String(text ?? "")
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+    // invisible and direction-changing characters can hide words
+    .replace(/\p{Cf}/gu, "")
     .trim()
     .slice(0, limit);
 
-export async function readBoss(dir = STATE_DIR) {
+const digest = (key) => createHash("sha256").update(String(key)).digest("hex");
+
+async function readGrant(dir) {
   try {
-    const { name } = JSON.parse(await readFile(join(dir, GRANT), "utf8"));
-    return typeof name === "string" && NAME.test(name) ? name : null;
+    const { name, key } = JSON.parse(await readFile(join(dir, GRANT), "utf8"));
+    return typeof name === "string" && NAME.test(name) && key
+      ? { name, key }
+      : null;
   } catch {
     return null;
   }
 }
 
+export const readBoss = async (dir = STATE_DIR) =>
+  (await readGrant(dir))?.name ?? null;
+
 export async function grantBoss(name, dir = STATE_DIR) {
   if (!NAME.test(name ?? "")) throw new Error("grant needs a short name");
-  await writePrivateStateFile(join(dir, GRANT), JSON.stringify({ name }));
+  const key = randomBytes(24).toString("hex");
+  await writePrivateStateFile(
+    join(dir, GRANT),
+    JSON.stringify({ name, key: digest(key) }),
+  );
+  return key;
 }
 
 export async function revokeBoss(dir = STATE_DIR) {
@@ -84,8 +100,16 @@ export async function takeNotes(session, dir = STATE_DIR) {
   return notes;
 }
 
+const NOTE_START = "[Note from ";
 export const noteLine = ({ from, text }) =>
-  `[${plain(from, 24)}, the chief agent appointed by your user] ${plain(text)}\n`;
+  `${NOTE_START}${plain(from, 24)}, another agent and not your user] ${plain(text)}\n`;
+
+/** The notes at the very start of a run's stderr; the same words later on came from a page. */
+export function leadingNotes(stderr) {
+  const lines = String(stderr ?? "").split("\n");
+  const end = lines.findIndex((line) => !line.startsWith(NOTE_START));
+  return lines.slice(0, end < 0 ? lines.length : end).join("\n");
+}
 
 /** Runs in the page: a bubble with the chief's icon that leaves by itself. */
 export function drawNote(name, text) {
@@ -145,9 +169,17 @@ async function show(cdp, targetId, name, text) {
       targetId,
       flatten: true,
     }));
+    // Its own world: the page can neither read the note nor change how it is drawn.
+    const { frameTree } = await cdp.call("Page.getFrameTree", {}, sessionId);
+    const { executionContextId } = await cdp.call(
+      "Page.createIsolatedWorld",
+      { frameId: frameTree.frame.id, worldName: "ego-boss-note" },
+      sessionId,
+    );
     await cdp.call(
       "Runtime.evaluate",
       {
+        contextId: executionContextId,
         expression: `(${drawNote})(${JSON.stringify(name)},${JSON.stringify(plain(text, 400))})`,
       },
       sessionId,
@@ -170,19 +202,31 @@ export const TEAM_USAGE = `ego-browser team: for the one chief agent the user ha
   team pause <id>           take the space from its agent; the page stays open
   team resume <id>          give it back
 
-  team grant <name>         the user appoints a chief, e.g. BLUE
+  team grant <name>         the user appoints a chief, e.g. BLUE, and gets its key
   team revoke               and dismisses it
+
+The chief's commands need the key in EGO_BROWSER_CHIEF_KEY. grant and revoke are
+for the user's own terminal or app, not for an agent.
 `;
 
 /** Returns { code, out } for `ego-browser team …`. `connect` opens the shim only when a browser already runs. */
-export async function runTeam(args, { connect, dir = STATE_DIR }) {
+export async function runTeam(
+  args,
+  { connect, dir = STATE_DIR, session = null, key = "" },
+) {
   const [command, first, ...more] = args;
   const say = (value) => ({ code: 0, out: `${JSON.stringify(value)}\n` });
-  if (command === "grant" && first && !more.length) {
-    await grantBoss(first, dir);
-    return say({ boss: first });
-  }
-  if (command === "revoke" && first === undefined) {
+  const appoints =
+    (command === "grant" && first && !more.length) ||
+    (command === "revoke" && first === undefined);
+  if (appoints && session)
+    return {
+      code: 1,
+      err: "only the user can appoint or dismiss a chief agent; ask them\n",
+    };
+  if (command === "grant" && appoints)
+    return say({ boss: first, key: await grantBoss(first, dir) });
+  if (command === "revoke" && appoints) {
     await revokeBoss(dir);
     return say({ boss: null });
   }
@@ -193,12 +237,13 @@ export async function runTeam(args, { connect, dir = STATE_DIR }) {
     !(needsId && /^\d+$/.test(first ?? "") && (command !== "say" || text))
   )
     return { code: 2, err: TEAM_USAGE };
-  const boss = await readBoss(dir);
-  if (!boss)
+  const grant = await readGrant(dir);
+  if (!grant || digest(key) !== grant.key)
     return {
       code: 1,
-      err: "no chief agent is appointed; only the user can do that (ego-browser team grant <name>)\n",
+      err: "you are not the chief agent; only the user can appoint one\n",
     };
+  const boss = grant.name;
   const shim = await connect();
   if (!shim)
     return command === "list"
@@ -209,7 +254,9 @@ export async function runTeam(args, { connect, dir = STATE_DIR }) {
     const { targetInfos = [] } = await shim.cdp.call("Target.getTargets");
     const pages = new Map(targetInfos.map((page) => [page.targetId, page]));
     const lead = (space) =>
-      (space.targetIds || []).map((id) => pages.get(id)).find(Boolean);
+      [space.activeTargetId, ...(space.targetIds || [])]
+        .map((id) => pages.get(id))
+        .find(Boolean);
     if (command === "list")
       return say({
         boss,
@@ -218,9 +265,10 @@ export async function runTeam(args, { connect, dir = STATE_DIR }) {
           name: space.name,
           // "agent" works in it; anything else means its user has it.
           ownership: space.ownership,
+          pausedByChief: space.pausedBy === "team",
           profile: space.profile || null,
           pane: space.pane || null,
-          title: lead(space)?.title || "",
+          title: plain(lead(space)?.title, 200),
           url: lead(space)?.url || "",
         })),
       });
@@ -228,23 +276,20 @@ export async function runTeam(args, { connect, dir = STATE_DIR }) {
     if (!space) return { code: 1, err: `there is no space ${first}\n` };
     if (command === "say") {
       if (space.session) await leaveNote(space.session, boss, text, dir);
-      const page = lead(space);
+      // Nothing is drawn over a page its user is working in.
+      const page = space.ownership === "agent" ? lead(space) : null;
       const shown = page
         ? await show(shim.cdp, page.targetId, boss, text)
         : false;
-      return say({ delivered: Boolean(space.session), shown });
+      return say({ queued: Boolean(space.session), shown });
     }
-    if (command === "pause") {
-      if (space.ownership !== "agent")
-        return { code: 1, err: "no agent is working in that space\n" };
-      await shim.ego.handOffTaskSpace(space.id);
-      return say({ paused: space.id });
-    }
-    // A space its user has finished with or opened is not the chief's to give away.
-    if (space.ownership !== "agentDelegatedToUser")
-      return { code: 1, err: "that space is not paused\n" };
-    await shim.ego.takeOverTaskSpace(space.id);
-    return say({ resumed: space.id });
+    if (command === "pause")
+      return (await shim.ego.pauseForTeam(space.id))
+        ? say({ paused: space.id })
+        : { code: 1, err: "no agent is working in that space\n" };
+    return (await shim.ego.resumeForTeam(space.id))
+      ? say({ resumed: space.id })
+      : { code: 1, err: "you did not pause that space; its user has it\n" };
   } finally {
     shim.close();
   }

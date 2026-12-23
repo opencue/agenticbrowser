@@ -1698,6 +1698,7 @@ export function createTaskSpacesApi(
         const space = await requireSpace(state, id, "claimTaskSpace");
         const previousOwnership = space.ownership;
         space.ownership = "agent";
+        delete space.pausedBy;
         state.selectedId = space.id;
         pinToRun(space);
         await writeState(state);
@@ -1713,6 +1714,7 @@ export function createTaskSpacesApi(
         // raises the managed browser over the user's current application.
         const presentation = await presentSpace(space);
         space.ownership = "agentDelegatedToUser";
+        delete space.pausedBy;
         // Whatever is open now is what the user was asked to look at.
         delete space.popups;
         await writeState(state);
@@ -1721,6 +1723,34 @@ export function createTaskSpacesApi(
           process.stderr.write(handoffWarning(space, presentation.reason));
         }
         return { done: true, ...presentation };
+      });
+    },
+
+    /** The chief agent's pause (src/boss.mjs); no focus, no selection. */
+    async pauseForTeam(id) {
+      return withStateLock(async (state) => {
+        const space = await requireSpace(state, id, "pauseForTeam");
+        if (space.ownership !== "agent") return false;
+        space.ownership = "agentDelegatedToUser";
+        space.pausedBy = "team";
+        await writeState(state);
+        return true;
+      });
+    },
+
+    /** Gives back only what the chief paused, never what its user took or was asked to do. */
+    async resumeForTeam(id) {
+      return withStateLock(async (state) => {
+        const space = await requireSpace(state, id, "resumeForTeam");
+        if (
+          space.ownership !== "agentDelegatedToUser" ||
+          space.pausedBy !== "team"
+        )
+          return false;
+        space.ownership = "agent";
+        delete space.pausedBy;
+        await writeState(state);
+        return true;
       });
     },
 
@@ -1744,6 +1774,7 @@ export function createTaskSpacesApi(
           };
         }
         space.ownership = "agent";
+        delete space.pausedBy;
         state.selectedId = space.id;
         pinToRun(space);
         await writeState(state);
@@ -1760,6 +1791,7 @@ export function createTaskSpacesApi(
         // `keep: true` leaves a page for the user without taking application focus.
         const presentation = await presentSpace(space);
         space.ownership = "user";
+        delete space.pausedBy;
         delete space.popups;
         await writeState(state);
         return { done: true, ...presentation };

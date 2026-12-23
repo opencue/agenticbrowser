@@ -690,6 +690,8 @@ async function commandTeam(args) {
   const { runTeam } = await import("../src/boss.mjs");
   const { browserStatus } = await import("../src/chrome.mjs");
   const { code, out, err } = await runTeam(args, {
+    session: agentIdentity().session,
+    key: process.env.EGO_BROWSER_CHIEF_KEY,
     connect: async () => {
       const status = await browserStatus();
       return status.running
@@ -931,8 +933,10 @@ async function main() {
 
   // What the user's chief agent left for this session (see src/boss.mjs).
   const { noteLine, takeNotes } = await import("../src/boss.mjs");
-  for (const note of await takeNotes(agentIdentity().session).catch(() => []))
-    process.stderr.write(noteLine(note));
+  const notes = await Promise.resolve()
+    .then(() => takeNotes(agentIdentity().session))
+    .catch(() => []);
+  for (const note of notes) process.stderr.write(noteLine(note));
 
   // EGO_LINUX_HEADLESS is for a machine whose owner does not want the agent
   // window in front of their work. The harness needs a page target to attach to,

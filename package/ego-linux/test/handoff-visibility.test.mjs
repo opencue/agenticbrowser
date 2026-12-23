@@ -313,3 +313,38 @@ describe("handing a space to the user preserves application focus", () => {
     assert.doesNotMatch(warning, /EGO_LINUX_HEADLESS/);
   });
 });
+
+describe("the chief agent's pause", () => {
+  const stored = async () =>
+    JSON.parse(await readFile(TASK_SPACE_FILE, "utf8")).spaces[0];
+
+  it("is given back without touching focus", async () => {
+    await seed();
+    const cdp = fakeCdp();
+    const spaces = createTaskSpacesApi(cdp);
+    assert.equal(await spaces.pauseForTeam(1), true);
+    assert.equal(await ownership(), "agentDelegatedToUser");
+    assert.equal(await spaces.pauseForTeam(1), false);
+    assert.equal(await spaces.resumeForTeam(1), true);
+    assert.equal((await stored()).ownership, "agent");
+    assert.equal((await stored()).pausedBy, undefined);
+    assert.ok(!cdp.calls.some(({ method }) => /activate|Front/.test(method)));
+  });
+
+  it("never gives away what the user holds", async () => {
+    await seed();
+    const spaces = createTaskSpacesApi(fakeCdp());
+    // The agent asked its user for a login, or the user pressed Stop.
+    await spaces.handOffTaskSpace(1);
+    assert.equal(await spaces.resumeForTeam(1), false);
+    assert.equal(await ownership(), "agentDelegatedToUser");
+    // The same while the chief's pause was on.
+    await seed();
+    await spaces.pauseForTeam(1);
+    await spaces.handOffTaskSpace(1);
+    assert.equal(await spaces.resumeForTeam(1), false);
+    await spaces.completeTaskSpace(1);
+    assert.equal(await spaces.pauseForTeam(1), false);
+    assert.equal(await ownership(), "user");
+  });
+});
