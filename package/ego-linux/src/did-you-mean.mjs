@@ -6,6 +6,8 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { IS_WINDOWS } from "./platform.mjs";
+
 // A near miss must not talk a caller into one of these.
 const DESTRUCTIVE = new Set([
   "--stop",
@@ -97,20 +99,30 @@ export function redact(text) {
     );
 }
 
-function quote(arg, platform) {
+function quote(arg, windows) {
   if (/^[\w./:=@,+*-]+$/.test(arg)) return arg;
-  return platform === "win32"
+  return windows
     ? `"${arg.replaceAll('"', '\\"')}"`
     : `'${arg.replaceAll("'", `'\\''`)}'`;
 }
 
-const command = (args, platform) =>
-  ["ego-browser", ...args.map((arg) => quote(redact(arg), platform))].join(" ");
+// A script can hold any secret in any form, so its text is never printed back.
+const SCRIPT = "<your script>";
+
+function command(args, windows) {
+  const secretFlag = new RegExp(`^-.*${SECRET_NAME}`, "i");
+  const shown = args.map((arg, i) => {
+    if (args[i - 1] === "-e") return SCRIPT;
+    if (secretFlag.test(args[i - 1] ?? "")) return "***";
+    return redact(arg);
+  });
+  return ["ego-browser", ...shown.map((arg) => quote(arg, windows))].join(" ");
+}
 
 /** The way to pass `lines` of script: a heredoc, or -e where there is none. */
-function scriptForm(lines, platform, flags = []) {
+function scriptForm(lines, windows, flags = []) {
   const head = ["ego-browser nodejs", ...flags].join(" ");
-  return platform === "win32"
+  return windows
     ? `${head} -e "${lines.join("; ")}"`
     : `${head} <<'EOF'\n${lines.join("\n")}\nEOF`;
 }
@@ -120,13 +132,13 @@ const EXAMPLE = [
   "const page = task.page('p1')",
 ];
 
-export function emptyScriptHint({ platform = process.platform, flags = [] }) {
+export function emptyScriptHint({ windows = IS_WINDOWS, flags = [] }) {
   const lines = [
     ...EXAMPLE,
     "await page.goto('https://example.com')",
     "console.log(await page.snapshot())",
   ];
-  return `WARNING! No script to run. Pass it like this:\n${scriptForm(lines, platform, flags)}\n`;
+  return `WARNING! No script to run. Pass it like this:\n${scriptForm(lines, windows, flags)}\n`;
 }
 
 function isFile(path) {
@@ -139,7 +151,7 @@ function isFile(path) {
  */
 export function wrongCallHint(
   args,
-  { usage, headless = false, platform = process.platform, cwd = process.cwd() },
+  { usage, headless = false, windows = IS_WINDOWS, cwd = process.cwd() },
 ) {
   const commands = usageCommands(usage);
   const flags = headless ? ["--headless"] : [];
@@ -147,7 +159,9 @@ export function wrongCallHint(
   const show = (problem, form) => `WARNING! ${problem} Use:\n${form}\n`;
   const [first, ...others] = args;
 
-  const url = args.find((arg) => /^(https?|file):\/\/|^about:blank$/i.test(arg));
+  const url = args.find((arg) =>
+    /^(https?|file):\/\/|^about:blank$/i.test(arg),
+  );
   if (url && first !== "-e") {
     // %-encoded so it cannot end the JS string or expand in a Windows shell.
     const safe = redact(url).replace(
@@ -161,19 +175,26 @@ export function wrongCallHint(
     ];
     return show(
       "A URL is not an argument; open it from a script.",
-      scriptForm(lines, platform, flags),
+      scriptForm(lines, windows, flags),
     );
   }
 
   const file = args.find(
     (arg) => /\.[cm]?[jt]s$/i.test(arg) || isFile(resolve(cwd, arg)),
   );
-  if (file && first !== "-e") {
+  const [name, value] = first.split(/=(.*)/s);
+  const sdkPath = closest(name, ["--sdk-path"]);
+  if (sdkPath && value) {
+    return say(
+      "`--sdk-path` takes its file as a separate argument.",
+      command([sdkPath, value, ...flags, ...others], windows),
+    );
+  }
+  if (file && first !== "-e" && !sdkPath) {
     // PowerShell has no `<`; an import works in every Windows shell.
-    const fix =
-      platform === "win32"
-        ? `${["ego-browser nodejs", ...flags].join(" ")} -e "await import('${pathToFileURL(resolve(cwd, file)).href.replaceAll("'", "%27")}')"`
-        : `${command(["nodejs", ...flags], platform)} < ${quote(redact(file), platform)}`;
+    const fix = windows
+      ? `${["ego-browser nodejs", ...flags].join(" ")} -e "await import('${pathToFileURL(resolve(cwd, file)).href.replaceAll("'", "%27")}')"`
+      : `${command(["nodejs", ...flags], windows)} < ${quote(redact(file), windows)}`;
     return say("A script file is not an argument.", fix);
   }
 
@@ -189,12 +210,16 @@ export function wrongCallHint(
     if (fixed.every(Boolean)) {
       return say(
         `Unknown option \`${redact(extra[0])}\`.`,
-        command(["nodejs", "-e", others[0], ...fixed], platform),
+        command(["nodejs", "-e", others[0], ...fixed], windows),
       );
     }
+    const option = extra.find((arg) => /^--[a-z]/i.test(arg));
+    if (option) {
+      return `WARNING! Unknown option \`${redact(option.split("=")[0])}\`. Only \`--headless\` can be combined with \`-e\`.\n`;
+    }
     return say(
-      "`-e` takes the script as one argument.",
-      command(["nodejs", "-e", others.join(" "), ...flags], platform),
+      "`-e` takes the script as one argument, in quotes.",
+      command(["nodejs", "-e", SCRIPT, ...flags], windows),
     );
   }
 
@@ -210,12 +235,9 @@ export function wrongCallHint(
     const extra = match === "--headless" ? ["--headless"] : flags;
     const problem = `Unknown ${kind} \`${shown}\`.`;
     if (!others.length) {
-      return show(
-        problem,
-        scriptForm(["<your script>"], platform, [...new Set(extra)]),
-      );
+      return show(problem, scriptForm([SCRIPT], windows, [...new Set(extra)]));
     }
-    return say(problem, command(["nodejs", ...extra, ...others], platform));
+    return say(problem, command(["nodejs", ...extra, ...others], windows));
   }
   if (match) {
     // `skill` takes nothing else, so extra words are dropped from the fix.
@@ -224,26 +246,27 @@ export function wrongCallHint(
       match === first
         ? `\`${shown}\` cannot be used this way.`
         : `Unknown ${kind} \`${shown}\`.`;
-    return say(problem, command([match, ...rest], platform));
+    return say(problem, command([match, ...rest], windows));
   }
   const names = ["nodejs", ...commands.keys()];
   return `WARNING! Unknown ${kind} \`${shown}\`. Valid: ${[...new Set(names)].join(", ")}. See \`ego-browser --help\`.\n`;
 }
 
 /** A flag `--doctor` and friends would silently ignore. Empty when all are known. */
-export function ignoredFlagHint(
-  argv,
-  { usage, platform = process.platform },
-) {
+export function ignoredFlagHint(argv, { usage, windows = IS_WINDOWS }) {
   const [name, ...args] = argv;
   const flags = usageCommands(usage).get(name) ?? [];
   if (!flags.length) return "";
-  const known = [...flags, "--headless", ...(name === "--doctor" ? ["-j"] : [])];
+  const known = [
+    ...flags,
+    "--headless",
+    ...(name === "--doctor" ? ["-j"] : []),
+  ];
   const unknown = args.find((arg) => !known.includes(arg));
   if (unknown === undefined) return "";
   const match = closest(unknown, flags);
   const problem = `WARNING! \`${redact(unknown.split("=")[0])}\` is not an option of \`${name}\` and is ignored.`;
   if (!match) return `${problem} Valid: ${flags.join(", ")}.\n`;
   const fixed = args.map((arg) => (arg === unknown ? match : arg));
-  return `${problem} Use \`${command([name, ...fixed], platform)}\` instead.\n`;
+  return `${problem} Use \`${command([name, ...fixed], windows)}\` instead.\n`;
 }

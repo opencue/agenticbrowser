@@ -33,7 +33,7 @@ const USAGE = `ego-browser
   --cleanup-session [--tabs-only]
   --stop                    stop
 `;
-const posix = { usage: USAGE, platform: "linux" };
+const posix = { usage: USAGE, windows: false };
 
 let sandbox;
 before(async () => {
@@ -70,7 +70,6 @@ function run(args, input = "") {
 
 test("a mistyped subcommand or flag gets the corrected call", async () => {
   for (const [args, fix] of [
-    [["nodjs", "-e", "1"], "ego-browser nodejs -e 1"],
     [["--hlep"], "ego-browser --help"],
     [["statsu"], "ego-browser --status"],
   ]) {
@@ -117,13 +116,41 @@ test("credentials are not echoed", () => {
   }
 });
 
+test("a script and the value of a secret flag are never printed back", () => {
+  assert.equal(
+    wrongCallHint(["nodjs", "-e", "fill('#pw', 'hunter2')"], posix),
+    "WARNING! Unknown command `nodjs`. Use `ego-browser nodejs -e '<your script>'` instead.\n",
+  );
+  for (const args of [
+    ["-e", "a", "hunter2"],
+    ["statsu", "--password", "hunter2"],
+  ]) {
+    assert.doesNotMatch(wrongCallHint(args, posix), /hunter2/);
+  }
+});
+
+test("an option next to -e or --sdk-path is not taken for a script", () => {
+  assert.match(
+    wrongCallHint(["-e", "1", "--json"], posix),
+    /Unknown option `--json`\. Only `--headless`/,
+  );
+  assert.match(
+    wrongCallHint(["--sdk-pat", "./build.mjs"], posix),
+    /Use `ego-browser --sdk-path \.\/build\.mjs`/,
+  );
+  assert.match(
+    wrongCallHint(["--sdk-path=/x/b.js"], posix),
+    /Use `ego-browser --sdk-path \/x\/b\.js`/,
+  );
+});
+
 test("script paths are quoted for the shell", () => {
   assert.equal(
     wrongCallHint(["my task.mjs"], posix),
     "WARNING! A script file is not an argument. Use `ego-browser nodejs < 'my task.mjs'` instead.\n",
   );
   assert.match(
-    wrongCallHint(["task.mjs"], { usage: USAGE, platform: "win32" }),
+    wrongCallHint(["task.mjs"], { usage: USAGE, windows: true }),
     /-e "await import\('file:/,
   );
 });
