@@ -343,6 +343,11 @@ describe("the chief agent's pause", () => {
     await spaces.pauseForTeam(1);
     await spaces.handOffTaskSpace(1);
     assert.equal(await spaces.resumeForTeam(1), false);
+    // The agent asks its user for a login although the chief has paused it.
+    await seed();
+    await spaces.pauseForTeam(1);
+    await spaces.presentTaskSpace(1);
+    assert.equal(await spaces.resumeForTeam(1), false);
     await spaces.completeTaskSpace(1);
     assert.equal(await spaces.pauseForTeam(1), false);
     assert.equal(await ownership(), "user");

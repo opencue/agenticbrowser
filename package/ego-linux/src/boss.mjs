@@ -14,9 +14,9 @@ import { writePrivateStateFile } from "./private-state.mjs";
  *
  * `grant` works only outside an agent session and prints a key; the commands
  * need that key (EGO_BROWSER_CHIEF_KEY). This keeps agents from appointing
- * themselves or speaking in the chief's name. It cannot stop a hostile process
- * of the same user, which could drive the browser anyway. For the same reason a
- * note never claims to come from the user.
+ * themselves by mistake; one that hides its session variables still can, as any
+ * process of this user can drive the browser. So a note never claims to come
+ * from the user and grants nothing.
  */
 const GRANT = "boss.json";
 const NOTES = "boss-notes";
@@ -262,7 +262,7 @@ export async function runTeam(
         boss,
         spaces: taskSpaces.map((space) => ({
           id: space.id,
-          name: space.name,
+          name: plain(space.name, 80),
           // "agent" works in it; anything else means its user has it.
           ownership: space.ownership,
           pausedByChief: space.pausedBy === "team",
