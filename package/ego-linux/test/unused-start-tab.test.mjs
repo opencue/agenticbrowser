@@ -156,4 +156,21 @@ describe("the blank tab a task space starts with", () => {
     await patchSpace({ runPids: [exitedPid, process.pid] });
     assert.deepEqual(await later.spaces.closeUnusedStartTabs(), { closed: 1 });
   });
+
+  it("is closed by whichever run leaves last", async () => {
+    browser.goto(p2, "https://example.com/");
+    await patchSpace({ runPids: [process.ppid, process.pid] });
+    const leave = () => run.spaces.closeUnusedStartTabs({ leaving: true });
+    assert.deepEqual(await leave(), { closed: 0 });
+    assert.deepEqual((await stateNow()).spaces[0].runPids, [process.ppid]);
+    await patchSpace({ runPids: [process.pid] });
+    assert.deepEqual(await leave(), { closed: 1 });
+  });
+
+  it("stays when a run that joined later handed the space over", async () => {
+    browser.goto(p2, "https://example.com/");
+    await browser.start().spaces.useTaskSpace(id);
+    await patchSpace({ ownership: "user" });
+    assert.deepEqual(await run.spaces.closeUnusedStartTabs(), { closed: 0 });
+  });
 });

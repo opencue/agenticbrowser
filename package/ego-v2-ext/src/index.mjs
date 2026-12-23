@@ -177,8 +177,8 @@ function compiles(code) {
  * Make the wrappers reachable from PRELUDE and return the source to run.
  *
  * v2 prints its status line as soon as the script settles. `beforeStatus` runs
- * just ahead of that, from a `finally` around the script. A script that does
- * not compile is passed on as it is, so v2 reports its syntax error unchanged.
+ * just ahead of that, from a `finally` around the script. A script that cannot
+ * be wrapped is passed on as it is; the CLI cleans up after the status line.
  */
 export function withExtensions(
   code,
@@ -191,6 +191,9 @@ export function withExtensions(
     installCompat,
     beforeStatus,
   };
-  if (!beforeStatus || !compiles(code)) return PRELUDE + code;
-  return `${PRELUDE}try{${code}\n}finally{await globalThis.${GLOBAL_KEY}.beforeStatus();}`;
+  const plain = PRELUDE + code;
+  const wrapped = `${PRELUDE}try{${code}\n}finally{await globalThis.${GLOBAL_KEY}.beforeStatus();}`;
+  // Both: a stray brace can make only the wrapped text valid, and a function
+  // declared twice is valid only outside a block.
+  return beforeStatus && compiles(plain) && compiles(wrapped) ? wrapped : plain;
 }

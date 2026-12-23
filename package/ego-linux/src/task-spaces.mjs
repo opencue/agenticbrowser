@@ -2016,13 +2016,25 @@ export function createTaskSpacesApi(
      * A space this run opened is covered even if the run just handed it over;
      * otherwise only the agent's own space is, for runs that were cut short.
      */
-    async closeUnusedStartTabs() {
+    async closeUnusedStartTabs({ leaving = false } = {}) {
       return withStateLock(async (state) => {
+        // This run is done, so one ending at the same moment must not wait for
+        // its process to exit. Whichever leaves last closes the tab.
+        if (leaving) {
+          for (const space of state.spaces) {
+            if (!space.runPids?.includes(process.pid)) continue;
+            space.runPids = space.runPids.filter((pid) => pid !== process.pid);
+          }
+          await writeState(state);
+        }
         const live = await livePageTargets();
         const candidates = state.spaces.filter((space) => {
           const mine =
-            createdSpaceIds.has(space.id) ||
-            (space.id === pinnedSpaceId && space.ownership === "agent");
+            space.ownership === "agent"
+              ? createdSpaceIds.has(space.id) || space.id === pinnedSpaceId
+              : // Handed over by this run, not by one that joined later.
+                createdSpaceIds.has(space.id) &&
+                !space.reusedByAnotherInvocation;
           // Another run working here may be about to use the tab. The last one
           // to end closes it.
           const shared = (space.runPids || []).some(

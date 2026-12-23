@@ -954,7 +954,7 @@ async function main() {
     await shim.settlePopups().catch(() => {});
     // The blank tab a new space starts with, if the script worked in another.
     // Usually gone already (beforeStatus above); this covers --sdk-path runs.
-    await shim.closeUnusedStartTabs().catch(() => {});
+    await shim.closeUnusedStartTabs({ leaving: true }).catch(() => {});
     shim.close();
   }
 }

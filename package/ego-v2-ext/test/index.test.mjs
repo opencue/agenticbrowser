@@ -67,9 +67,10 @@ describe("v2 extension installer", () => {
     );
     assert.deepEqual(calls.splice(0), ["cleanup"]);
     assert.ok(wrapScript("a()\nb()").startsWith(`${PRELUDE}try{a()\nb()\n`));
-    // Broken scripts, including ones a wrapper would make valid, stay as typed.
-    for (const broken of ["if (x) {", "a() } finally { b()"]) {
-      assert.equal(wrapScript(broken), PRELUDE + broken);
+    // Scripts that are broken, or that only a wrapper would break or repair.
+    const twice = "function f() {}\nfunction f() {}";
+    for (const script of ["if (x) {", "a() } finally { b()", twice]) {
+      assert.equal(wrapScript(script), PRELUDE + script);
     }
   });
 
