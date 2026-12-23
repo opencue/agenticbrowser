@@ -110,15 +110,15 @@ function quote(arg, windows) {
 const SCRIPT = "<your script>";
 
 function command(args, windows) {
-  const secretFlag = new RegExp(
-    `^--?(?!cleanup-session$)[^=]*${SECRET_NAME}`,
-    "i",
-  );
+  const secretName = new RegExp(`^-.*${SECRET_NAME}`, "i");
+  // The port's own flag; "session" in any other one can name a credential.
+  const secret = (flag) =>
+    flag !== "--cleanup-session" && secretName.test(flag);
   const shown = args.map((arg, i) => {
     if (args[i - 1] === "-e") return SCRIPT;
-    if (secretFlag.test((args[i - 1] ?? "").split("=")[0])) return "***";
+    if (secret((args[i - 1] ?? "").split("=")[0])) return "***";
     const [name, value] = arg.split(/=(.*)/s);
-    return value && secretFlag.test(name) ? `${name}=***` : redact(arg);
+    return value && secret(name) ? `${name}=***` : redact(arg);
   });
   return ["ego-browser", ...shown.map((arg) => quote(arg, windows))].join(" ");
 }
