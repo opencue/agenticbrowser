@@ -143,7 +143,12 @@ jobs:
 
   # The macOS branch of src/platform.mjs against a real ps, flock and Chrome.
   test-macos:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Apple Silicon and Intel; named images, as macos-latest waited for a machine for a quarter of an hour.
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
