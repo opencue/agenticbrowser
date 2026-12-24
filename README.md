@@ -197,10 +197,13 @@ sh skills/ego-browser/scripts/install.sh
 This is not Citro's native Ego Lite app, and it can sit next to it: the profile
 and state live in `~/Library/Application Support/agenticbrowser`.
 
-When the agent uses the same browser app as you, and yours is closed, macOS may
-open a link from Mail or Slack in the agent's window. Keep your own browser
-open, or give the agent another one, for example with
-`EGO_LINUX_CHROME="/Applications/Chromium.app/Contents/MacOS/Chromium"`. Not on macOS
+Give the agent a different browser app than your own, for example with
+`EGO_LINUX_CHROME="/Applications/Chromium.app/Contents/MacOS/Chromium"`. If both
+use the same app, macOS may treat them as one: a link from Mail or Slack, or a
+click on the Dock icon, can land in the agent's window, above all while your own
+browser is closed. Agents can read whatever you open or sign in to there.
+
+Not on macOS
 yet: the launcher icon, and finding dev servers by their owner's environment.
 
 ### Install on Windows
