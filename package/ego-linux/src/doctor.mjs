@@ -41,6 +41,7 @@ function displayInfo(env, runtime) {
   if (runtime.headless || enabled(env.EGO_LINUX_HEADLESS)) {
     return { type: "headless", value: null, x11Fallback: null };
   }
+  if (IS_MAC) return { type: "macos", value: null, x11Fallback: null };
   if (env.WAYLAND_DISPLAY) {
     return {
       type: "wayland",
@@ -51,7 +52,6 @@ function displayInfo(env, runtime) {
   if (env.DISPLAY) {
     return { type: "x11", value: env.DISPLAY, x11Fallback: null };
   }
-  if (IS_MAC) return { type: "macos", value: null, x11Fallback: null };
   return { type: "unknown", value: null, x11Fallback: null };
 }
 

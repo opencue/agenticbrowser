@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 
+import { notificationCommand } from "./platform.mjs";
 import { createSessionResolver } from "./session.mjs";
 
 const HOST_ID = "ego-user-action-overlay";
@@ -274,7 +275,7 @@ export function createUserActionApi(
 /** Best-effort desktop signal for a pending manual browser action. */
 export function notifyUserAction(
   { instruction, reason } = {},
-  { spawnProcess = spawn } = {},
+  { spawnProcess = spawn, platform } = {},
 ) {
   // EGO_LINUX_NOTIFY=0 silences desktop notifications (test suites set it so a
   // run never pops "Ego Lite needs your input" on the developer's desktop).
@@ -288,21 +289,17 @@ export function notifyUserAction(
   const detail = compactText(instruction, MAX_INSTRUCTION_LENGTH);
   const why = compactText(reason, 80);
   const body = detail || "The agent needs a manual browser action.";
-  const child = spawnProcess(
-    "notify-send",
-    [
-      "--app-name=Ego Lite",
-      "--urgency=critical",
-      "Ego Lite needs your input",
-      why ? `${body}\n(${why})` : body,
-    ],
-    {
-      detached: true,
-      shell: false,
-      stdio: "ignore",
-      windowsHide: true,
-    },
+  const [command, args] = notificationCommand(
+    "Ego Lite needs your input",
+    why ? `${body}\n(${why})` : body,
+    { platform },
   );
+  const child = spawnProcess(command, args, {
+    detached: true,
+    shell: false,
+    stdio: "ignore",
+    windowsHide: true,
+  });
   child.on?.("error", () => {});
   child.unref?.();
   return { done: true };

@@ -64,7 +64,7 @@ fi
 	die "no Chrome/Chromium/Brave/Edge found (looked for: $CHROME_CANDIDATES). Install one, or set EGO_LINUX_CHROME to an absolute path."
 log "Using browser: $found_chrome"
 
-if [ -n "${DISPLAY:-}" ] && ! command -v xdotool >/dev/null 2>&1; then
+if [ "$os" = "Linux" ] && [ -n "${DISPLAY:-}" ] && ! command -v xdotool >/dev/null 2>&1; then
 	log "warning: xdotool is not installed. Background browsing still works, but explicit human-action focus may report raise-failed."
 	log "         Install xdotool to let an explicitly requested bringToFront focus the managed browser without opening a second window."
 fi

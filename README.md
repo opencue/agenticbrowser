@@ -195,7 +195,12 @@ sh skills/ego-browser/scripts/install.sh
 ```
 
 This is not Citro's native Ego Lite app, and it can sit next to it: the profile
-and state live in `~/Library/Application Support/agenticbrowser`. Not on macOS
+and state live in `~/Library/Application Support/agenticbrowser`.
+
+When the agent uses the same browser app as you, and yours is closed, macOS may
+open a link from Mail or Slack in the agent's window. Keep your own browser
+open, or give the agent another one, for example with
+`EGO_LINUX_CHROME="/Applications/Chromium.app/Contents/MacOS/Chromium"`. Not on macOS
 yet: the launcher icon, and finding dev servers by their owner's environment.
 
 ### Install on Windows

@@ -54,12 +54,17 @@ export function browserDisplayFlags({
   return [];
 }
 
-function runCapturedCommand(command, args, { timeoutMs = 2000 } = {}) {
+/** ps escapes non-ASCII paths under a C locale, which would hide a profile. */
+const psEnv = () => ({ ...process.env, LC_ALL: "en_US.UTF-8" });
+
+function runCapturedCommand(command, args, { timeoutMs = 2000, env } = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      env,
     });
+    child.stdout.setEncoding("utf8");
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -115,7 +120,11 @@ async function askAppKit(expression, run) {
 }
 
 /** Bring one application to the front by pid; macOS focuses apps, not windows. */
-async function activateMacApp(pid, run) {
+async function activateMacApp(
+  pid,
+  run,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   // 3 = all windows, ignoring other apps.
   const answer = await askAppKit(
@@ -123,7 +132,15 @@ async function activateMacApp(pid, run) {
       `app.isNil() ? false : app.activateWithOptions(3)`,
     run,
   );
-  return answer === "true";
+  if (answer !== "true") return false;
+  // Since macOS 14 the system may accept the request and still keep the current
+  // app in front, so only the frontmost app proves the switch.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const active = await getActiveWindow({ platform: "darwin" }, { run });
+    if (active?.pid === pid) return true;
+    await sleep(50);
+  }
+  return false;
 }
 
 /** The active X11/XWayland window and its PID, if advertised by the client. */
@@ -272,7 +289,7 @@ export async function activateWindowByClass(
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   } = {},
 ) {
-  if (platform === "darwin") return activateMacApp(pid, run);
+  if (platform === "darwin") return activateMacApp(pid, run, sleep);
   if (platform !== "linux" || !env.DISPLAY) return false;
   if (!wmClass || !Number.isInteger(pid) || pid <= 0) return false;
 
@@ -793,11 +810,11 @@ export function createPlatform({
     if (isMac) {
       // ps joins argv with spaces and quotes nothing, so the line stays whole:
       // chrome.mjs already reads flags out of such a single-string title.
-      const listing = await runCapturedCommand("ps", [
-        "-axww",
-        "-o",
-        "pid=,command=",
-      ]);
+      const listing = await runCapturedCommand(
+        "ps",
+        ["-axww", "-o", "pid=,command="],
+        { env: psEnv() },
+      );
       return listing.stdout
         .split("\n")
         .map((line) => /^\s*(\d+)\s+(.*)$/.exec(line.trimEnd()))
@@ -896,13 +913,11 @@ export function createPlatform({
       return row?.CommandLine ? splitCommandLine(row.CommandLine) : null;
     }
     if (isMac) {
-      const answer = await runCapturedCommand("ps", [
-        "-ww",
-        "-o",
-        "command=",
-        "-p",
-        String(Number(pid)),
-      ]);
+      const answer = await runCapturedCommand(
+        "ps",
+        ["-ww", "-o", "command=", "-p", String(Number(pid))],
+        { env: psEnv() },
+      );
       const command = answer.ok ? answer.stdout.trim() : "";
       return command ? [command] : null;
     }
@@ -1139,17 +1154,64 @@ export const readSingletonOwner = native.readSingletonOwner;
 export const clearSingletonArtifacts = native.clearSingletonArtifacts;
 
 /**
+ * macOS hands a link to any running instance of the default browser's bundle,
+ * and the agent browser is one. Starting the bundle anew reaches the person's
+ * own profile instead: Chromium passes the link on when that one already runs.
+ */
+async function macOpenArgs(url, ask) {
+  const app = await askAppKit(
+    '$.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("https://haszno.com/")).path.js',
+    ask,
+  );
+  return /\/(Google Chrome|Chromium|Brave Browser|Microsoft Edge)\.app\/?$/.test(
+    app || "",
+  )
+    ? ["-n", "-a", app, "--args", url]
+    : [url];
+}
+
+/** The command that shows one desktop notification. */
+export function notificationCommand(
+  title,
+  body,
+  { platform = process.platform } = {},
+) {
+  if (platform === "darwin") {
+    // The text travels as arguments, never as script source.
+    return [
+      "osascript",
+      [
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        title,
+        body,
+      ],
+    ];
+  }
+  return [
+    "notify-send",
+    ["--app-name=Ego Lite", "--urgency=critical", title, body],
+  ];
+}
+
+/**
  * Open a link in the person's own default browser. Not being able to is no
  * error: the caller prints the link as well.
  */
 export async function openInDefaultBrowser(
   url,
-  { platform = process.platform, run = spawn } = {},
+  { platform = process.platform, run = spawn, ask = runCapturedCommand } = {},
 ) {
   const [command, args] =
     platform === "win32"
       ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
-      : [platform === "darwin" ? "open" : "xdg-open", [url]];
+      : platform === "darwin"
+        ? ["open", await macOpenArgs(url, ask)]
+        : ["xdg-open", [url]];
   await new Promise((resolve) => {
     const child = run(command, args, detachedSpawnOptions());
     child.once("error", resolve);

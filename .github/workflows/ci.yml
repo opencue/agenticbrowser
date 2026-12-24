@@ -158,6 +158,31 @@ jobs:
         run: |
           sh skills/ego-browser/scripts/install.sh
           "$HOME/.local/bin/ego-browser" --doctor
+      # The unit tests fake osascript; this asks the real one.
+      - name: AppKit answers without a permission prompt
+        working-directory: package/ego-linux
+        run: |
+          node --input-type=module -e '
+            import { getActiveWindow, openInDefaultBrowser } from "./src/platform.mjs";
+            const front = await getActiveWindow();
+            console.log("frontmost", front);
+            if (!front?.pid) process.exit(1);
+            let call;
+            const run = (command, args) => {
+              call = [command, ...args];
+              return { once: (name, done) => name === "spawn" && done(), unref() {} };
+            };
+            let app;
+            const { execFile } = await import("node:child_process");
+            const ask = (command, args) => new Promise((resolve) =>
+              execFile(command, args, (error, stdout, stderr) => {
+                app = stdout.trim() || stderr;
+                resolve({ ok: !error, stdout });
+              }));
+            await openInDefaultBrowser("https://haszno.com/", { run, ask });
+            console.log("default browser", app, call);
+            if (!app.includes(".app")) process.exit(1);
+          '
       - name: Test the port
         working-directory: package/ego-linux
         run: npm ci --ignore-scripts && npm test

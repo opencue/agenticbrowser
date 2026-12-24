@@ -1,6 +1,7 @@
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,8 @@ import {
   activateWindowById,
   browserExecutableVersion,
   captureDesktopFocus,
+  notificationCommand,
+  openInDefaultBrowser,
   createPlatform,
   getActiveWindow,
   restoreDesktopFocus,
@@ -709,25 +712,78 @@ describe("platform: macOS", () => {
     );
   });
 
-  it("reads and returns focus by application pid", async () => {
-    const asked = [];
-    const run = async (command, args) => {
-      asked.push([command, args.at(-1)]);
-      return {
-        ok: true,
-        stdout: args.at(-1).includes("frontmost") ? "4242\n" : "true\n",
-      };
+  /** A Mac whose frontmost app only changes when `obeys` is true. */
+  const desktop = ({ obeys }) => {
+    let front = 1;
+    return async (command, args) => {
+      assert.equal(command, "osascript");
+      const script = args.at(-1);
+      if (script.includes("frontmost"))
+        return { ok: true, stdout: `${front}\n` };
+      if (obeys) front = Number(/Identifier\((\d+)\)/.exec(script)[1]);
+      return { ok: true, stdout: "true\n" };
     };
-    const at = { platform: "darwin", env: {} };
+  };
+  const at = { platform: "darwin", env: {} };
+
+  it("reads and returns focus by application pid", async () => {
+    const run = desktop({ obeys: true });
     const focus = await captureDesktopFocus(at, { run });
-    assert.deepEqual(focus, { kind: "mac-app", windowId: "4242", pid: 4242 });
-    assert.equal(await restoreDesktopFocus(focus, at, { run }), true);
+    assert.deepEqual(focus, { kind: "mac-app", windowId: "1", pid: 1 });
     assert.equal(
       await activateWindowByClass({ pid: 77, ...at }, { run }),
       true,
     );
-    assert.ok(asked.every(([command]) => command === "osascript"));
-    assert.match(asked[1][1], /ProcessIdentifier\(4242\)/);
-    assert.match(asked[2][1], /ProcessIdentifier\(77\)/);
+    assert.equal(await restoreDesktopFocus(focus, at, { run }), true);
+  });
+
+  it("does not claim a raise that macOS accepted but did not do", async () => {
+    const run = desktop({ obeys: false });
+    assert.equal(
+      await activateWindowByClass(
+        { pid: 77, ...at },
+        { run, sleep: async () => {} },
+      ),
+      false,
+    );
+  });
+
+  it("opens links in the person's own Chromium profile, not the agent's", async () => {
+    const opened = async (app) => {
+      let call;
+      const run = (command, args) => {
+        call = [command, ...args];
+        const child = new EventEmitter();
+        child.unref = () => {};
+        queueMicrotask(() => child.emit("spawn"));
+        return child;
+      };
+      const ask = async () => ({ ok: true, stdout: `${app}\n` });
+      await openInDefaultBrowser("https://haszno.com/", {
+        platform: "darwin",
+        run,
+        ask,
+      });
+      return call;
+    };
+    const chrome = "/Applications/Google Chrome.app";
+    assert.deepEqual(await opened(chrome), [
+      "open",
+      "-n",
+      "-a",
+      chrome,
+      "--args",
+      "https://haszno.com/",
+    ]);
+    assert.deepEqual(await opened("/Applications/Safari.app"), [
+      "open",
+      "https://haszno.com/",
+    ]);
+  });
+
+  it("passes notification text as arguments, never as script", () => {
+    const [command, args] = notificationCommand("T", 'x" & evil', at);
+    assert.equal(command, "osascript");
+    assert.deepEqual(args.slice(-2), ["T", 'x" & evil']);
   });
 });
