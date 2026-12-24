@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { PRELUDE, extendTask, withExtensions, wrap } from "../src/index.mjs";
+import {
+  PRELUDE,
+  extendPage,
+  extendTask,
+  withExtensions,
+  wrap,
+} from "../src/index.mjs";
 
 function makeRuntime() {
   class Page {
@@ -68,10 +74,43 @@ describe("v2 extension installer", () => {
     assert.deepEqual(calls.splice(0), ["cleanup"]);
     assert.ok(wrapScript("a()\nb()").startsWith(`${PRELUDE}try{a()\nb()\n`));
     // Scripts that are broken, or that only a wrapper would break or repair.
-    const twice = "function f() {}\nfunction f() {}";
-    for (const script of ["if (x) {", "a() } finally { b()", twice]) {
+    for (const script of ["if (x) {", "a() } finally { b()"]) {
       assert.equal(wrapScript(script), PRELUDE + script);
     }
+    const twice = "function f() {}\nfunction f() { log('second') }\n";
+    // The runtime passes its helpers in as parameters of the script.
+    await run(wrapScript("const taskSpace = 1; log('own')"));
+    assert.deepEqual(calls.splice(0), ["own", "cleanup"]);
+    await run(wrapScript(`${twice}const taskSpace = 1; f(); return`));
+    assert.deepEqual(calls.splice(0), ["second", "cleanup"]);
+  });
+
+  it("gives scripts require, and leaves an existing one alone", () => {
+    const target = {};
+    withExtensions("", { target });
+    assert.equal(typeof target.require("node:fs").readFileSync, "function");
+    const own = () => {};
+    const taken = { require: own };
+    withExtensions("", { target: taken });
+    assert.equal(taken.require, own);
+  });
+
+  it("sets the viewport through the page's own CDP session", async () => {
+    const calls = [];
+    class Page {
+      async cdp(...args) {
+        calls.push(args);
+      }
+    }
+    const page = extendPage(new Page());
+    await page.setViewportSize({ width: 375, height: 812 });
+    assert.deepEqual(calls, [
+      [
+        "Emulation.setDeviceMetricsOverride",
+        { width: 375, height: 812, deviceScaleFactor: 0, mobile: false },
+      ],
+    ]);
+    await assert.rejects(page.setViewportSize(375, 812), /width, height/);
   });
 
   it("cleans up before finish() reports kept Pages, only for keep: all", async () => {

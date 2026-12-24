@@ -69,6 +69,7 @@ function createCompatInstance({
   takeOverTaskSpace,
   listTaskSpaces,
   prepareFailedTaskSpaceCleanup,
+  presentTaskSpace,
   siteSkills,
   siteSkillsForUrl,
   runSiteTool,
@@ -294,7 +295,15 @@ function createCompatInstance({
         activePage = page;
         return page;
       },
+      async newPage() {
+        const task = await getOrCreateCurrentTask();
+        activePage = await task.newPage();
+        return activePage;
+      },
       currentTab() {
+        return activePage;
+      },
+      async ensureRealTab() {
         return activePage;
       },
       async switchTab(ref) {
@@ -465,6 +474,19 @@ function createCompatInstance({
         return { done: true };
       },
 
+      /** Show the space without giving it away; `visible` says if it worked. */
+      async bringToFront(nameOrId) {
+        if (nameOrId === undefined && !currentTask) {
+          throw new Error("No active task space to bring to front");
+        }
+        const space = refersToCurrent(nameOrId)
+          ? currentTask
+          : await findSpace(nameOrId);
+        const shown = await presentTaskSpace(space.spaceId ?? space.id);
+        if (shown?.error) throw new Error(shown.error);
+        return shown;
+      },
+
       async takeOver(nameOrId) {
         const ref = nameOrId ?? currentTask?.spaceId;
         if (ref === undefined) {
@@ -520,6 +542,7 @@ export function installCompat(params) {
     codexThreadId: process.env.CODEX_THREAD_ID,
     prepareFailedTaskSpaceCleanup:
       target.ego?.prepareFailedTaskSpaceCleanup?.bind(target.ego),
+    presentTaskSpace: target.ego?.presentTaskSpace?.bind(target.ego),
   });
 
   // Only define globals if not already present (never shadow v2 names)

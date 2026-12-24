@@ -730,6 +730,30 @@ describe("v1 compatibility layer", () => {
       assert.equal(page.label, "p1");
     });
 
+    it("newPage opens a tab and works in it", async () => {
+      const { globals } = createCompat();
+      await globals.taskSpaces.useOrCreate("new-page");
+      const first = await globals.browser.ensureRealTab();
+      const page = await globals.browser.newPage();
+      assert.notStrictEqual(page, first);
+      assert.strictEqual(globals.browser.currentTab(), page);
+    });
+
+    it("bringToFront shows a space and passes on whether it is visible", async () => {
+      const shown = [];
+      const { globals } = createCompat({
+        presentTaskSpace: async (id) => {
+          shown.push(id);
+          return { done: true, visible: false, reason: "headless" };
+        },
+      });
+      await assert.rejects(globals.taskSpaces.bringToFront(), /No active/);
+      const task = await globals.taskSpaces.useOrCreate("front");
+      const result = await globals.taskSpaces.bringToFront("front");
+      assert.deepEqual(shown, [task.spaceId]);
+      assert.equal(result.visible, false);
+    });
+
     it("listTabs returns tabs from current task", async () => {
       const { globals } = createCompat();
       await globals.taskSpaces.useOrCreate("tabs-test");

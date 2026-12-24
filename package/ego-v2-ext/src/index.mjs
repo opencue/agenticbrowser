@@ -16,6 +16,9 @@
  * gets the page features on its prototype. Every later TaskSpace and Page —
  * popups included — shares those prototypes.
  */
+import { createRequire } from "node:module";
+import { join } from "node:path";
+
 import { installPageLocators } from "./locator.mjs";
 import { installFastLoop } from "./fast.mjs";
 import { installPageDebug } from "./debug.mjs";
@@ -25,6 +28,7 @@ import { installNetworkWaits } from "./network.mjs";
 import { installRecording } from "./recording.mjs";
 import { installCompat } from "./compat.mjs";
 import { installDefaultTimeout } from "./timeout.mjs";
+import { installViewport } from "./viewport.mjs";
 
 const GLOBAL_KEY = "__egoV2Ext";
 
@@ -96,6 +100,7 @@ export function extendPage(page) {
   installPageDebug(proto, defineMethod);
   installNetworkWaits(proto, defineMethod);
   installRecording(proto, defineMethod);
+  installViewport(proto, defineMethod);
   // last: it wraps methods the installs above may have added (waitForRequest/Response)
   installDefaultTimeout(proto, defineMethod);
   return page;
@@ -191,9 +196,19 @@ export function withExtensions(
     installCompat,
     beforeStatus,
   };
+  // Agents write heredocs as CommonJS, where require is simply there.
+  target.require ??= createRequire(join(process.cwd(), "script.js"));
   const plain = PRELUDE + code;
-  const wrapped = `${PRELUDE}try{${code}\n}finally{await globalThis.${GLOBAL_KEY}.beforeStatus();}`;
-  // Both: a stray brace can make only the wrapped text valid, and a function
-  // declared twice is valid only outside a block.
-  return beforeStatus && compiles(plain) && compiles(wrapped) ? wrapped : plain;
+  if (!beforeStatus) return plain;
+  const cleanup = `finally{await globalThis.${GLOBAL_KEY}.beforeStatus();}`;
+  // Compile it alone too: a stray brace can make only the wrapped text valid.
+  if (!compiles(code)) return plain;
+  // In a scope of its own a script may reuse a helper's name (`const wait`).
+  // A function declared twice is valid only in a function, not in a block.
+  return (
+    [
+      `${PRELUDE}try{${code}\n}${cleanup}`,
+      `${PRELUDE}try{await(async()=>{${code}\n})();}${cleanup}`,
+    ].find(compiles) ?? plain
+  );
 }
