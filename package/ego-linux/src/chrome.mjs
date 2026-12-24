@@ -336,7 +336,8 @@ async function profileBrowser(running) {
       port,
       wsUrl,
       pid,
-      binary: String(argv[0] || "").split(/\s/, 1)[0],
+      // A joined title ends the path at the first flag; Mac app paths hold spaces.
+      binary: String(argv[0] || "").split(/\s+--/, 1)[0],
       headless: processHasArg(argv, "--headless=new"),
       profileDir: PROFILE_DIR,
       launched: false,

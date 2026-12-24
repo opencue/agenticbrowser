@@ -200,6 +200,7 @@ it("uses notify-send without a shell as the presentation fallback", () => {
   const result = notifyUserAction(
     { instruction: "Approve the login", reason: "raise-failed" },
     {
+      platform: "linux",
       spawnProcess(command, args, options) {
         calls.push({ command, args, options });
         return child;

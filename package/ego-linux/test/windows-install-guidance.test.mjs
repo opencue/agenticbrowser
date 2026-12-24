@@ -50,7 +50,7 @@ describe("native Windows installation guidance", () => {
   it("advertises Windows support from the repository entry point", async () => {
     const readme = await read("README.md");
 
-    assert.match(readme, /Linux and Windows/);
+    assert.match(readme, /Linux, Windows and macOS/);
     assert.match(readme, /Install on Windows/);
     assert.doesNotMatch(
       readme,

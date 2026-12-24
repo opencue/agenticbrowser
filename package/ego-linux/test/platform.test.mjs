@@ -1,6 +1,7 @@
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,8 @@ import {
   activateWindowById,
   browserExecutableVersion,
   captureDesktopFocus,
+  notificationCommand,
+  openInDefaultBrowser,
   createPlatform,
   getActiveWindow,
   restoreDesktopFocus,
@@ -67,6 +70,7 @@ const WINDOWS_ENV = {
 const windows = (env = {}) =>
   createPlatform({ platform: "win32", env: { ...WINDOWS_ENV, ...env } });
 const linux = (env = {}) => createPlatform({ platform: "linux", env });
+const mac = (env = {}) => createPlatform({ platform: "darwin", env });
 /** This machine, for the cases that talk to real processes and real files. */
 const here = () => createPlatform();
 
@@ -682,5 +686,104 @@ describe("platform: process ancestry", () => {
     const platform = here();
     assert.ok(platform.processAncestry(1).length <= 1);
     assert.ok(platform.processAncestry(2).length <= 2);
+  });
+});
+
+describe("platform: macOS", () => {
+  it("keeps its profile apart from Citro's native app", () => {
+    assert.equal(mac().APP_DIR, "agenticbrowser");
+    assert.match(mac().dataRoot(), /Library\/Application Support$/);
+    assert.match(mac().stateRoot(), /Library\/Application Support$/);
+    assert.equal(mac({ XDG_STATE_HOME: "/sb/state" }).stateRoot(), "/sb/state");
+  });
+
+  it("looks for browsers and logins where macOS keeps them", () => {
+    const candidates = mac({
+      EGO_LINUX_CHROME: "/x/chrome",
+    }).browserBinaryCandidates();
+    assert.equal(candidates[0], "/x/chrome");
+    assert.equal(
+      candidates[1],
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    );
+    assert.match(
+      mac().stockBrowserProfileDirs()[0],
+      /Library\/Application Support\/Google\/Chrome$/,
+    );
+  });
+
+  /** A Mac whose frontmost app only changes when `obeys` is true. */
+  const desktop = ({ obeys }) => {
+    let front = 1;
+    return async (command, args) => {
+      assert.equal(command, "osascript");
+      const script = args.at(-1);
+      if (script.includes("frontmost"))
+        return { ok: true, stdout: `${front}\n` };
+      if (obeys) front = Number(/Identifier\((\d+)\)/.exec(script)[1]);
+      return { ok: true, stdout: "true\n" };
+    };
+  };
+  const at = { platform: "darwin", env: {} };
+
+  it("reads and returns focus by application pid", async () => {
+    const run = desktop({ obeys: true });
+    const focus = await captureDesktopFocus(at, { run });
+    assert.deepEqual(focus, { kind: "mac-app", windowId: "1", pid: 1 });
+    assert.equal(
+      await activateWindowByClass({ pid: 77, ...at }, { run }),
+      true,
+    );
+    assert.equal(await restoreDesktopFocus(focus, at, { run }), true);
+  });
+
+  it("does not claim a raise that macOS accepted but did not do", async () => {
+    const run = desktop({ obeys: false });
+    assert.equal(
+      await activateWindowByClass(
+        { pid: 77, ...at },
+        { run, sleep: async () => {} },
+      ),
+      false,
+    );
+  });
+
+  it("opens links in the person's own Chromium profile, not the agent's", async () => {
+    const opened = async (app) => {
+      let call;
+      const run = (command, args) => {
+        call = [command, ...args];
+        const child = new EventEmitter();
+        child.unref = () => {};
+        queueMicrotask(() => child.emit("spawn"));
+        return child;
+      };
+      const ask = async () => ({ ok: true, stdout: `${app}\n` });
+      await openInDefaultBrowser("https://haszno.com/", {
+        platform: "darwin",
+        run,
+        ask,
+      });
+      return call;
+    };
+    const chrome = "/Applications/Google Chrome.app";
+    assert.deepEqual(await opened(chrome), [
+      "open",
+      "-n",
+      "-a",
+      chrome,
+      "--args",
+      "https://haszno.com/",
+    ]);
+    assert.deepEqual(await opened("/Applications/Safari.app"), [
+      "open",
+      "https://haszno.com/",
+    ]);
+  });
+
+  it("passes notification text as arguments, never as script", () => {
+    const [command, args] = notificationCommand("T", 'x" & evil', at);
+    assert.equal(command, "osascript");
+    assert.deepEqual(args.slice(-2), ["T", 'x" & evil']);
   });
 });

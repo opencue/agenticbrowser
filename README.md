@@ -2,7 +2,7 @@
 
 <img src="docs/assets/banner.png" alt="agenticbrowser" width="100%" />
 
-**A browser you share with your AI agents, on Linux and Windows**
+**A browser you share with your AI agents, on Linux, Windows and macOS**
 
 <p>
   <a href="https://github.com/opencue/agenticbrowser/releases/latest"><img src="https://img.shields.io/badge/Download-Linux-000000?style=for-the-badge&logo=linux&logoColor=white" alt="Download for Linux" /></a>
@@ -24,7 +24,7 @@ look → `click` → look round trip per step, runs finish faster on fewer token
 It is a Linux-first port of [ego lite](https://github.com/citrolabs/ego-lite):
 the same `ego-browser` skill and harness, driving the stock Chrome, Chromium,
 Brave or Edge you already have over the Chrome DevTools Protocol. No custom
-browser build, and native Windows 10/11 is supported too (beta).
+browser build. Native Windows 10/11 and macOS are supported too (beta).
 
 > **Renamed from `opencue/ego-lite-linux`.** GitHub redirects the old URLs; update
 > your remote when convenient:
@@ -109,7 +109,7 @@ its profile and the task-space state all run locally; nothing is hosted.
 | **Parallel, owned task spaces**           | Each task gets its own tabs and an owner, so agents don't collide, and you can hand a space over or take it back halfway through.                                                                |
 | **Any agent, CLI or MCP**                 | A heredoc CLI for agents with a shell, and one MCP server for browser automation and web search.                                                                                                  |
 | **Upstream v2 runtime, extended**        | Upstream's `taskSpace` / `task.page` API, plus the port's locators, fast observe/act loop, debug dumps and user-action requests. |
-| **Linux and Windows**                     | Linux first (X11 and Wayland), plus native Windows 10/11 without WSL.                                                                                                                              |
+| **Linux, Windows and macOS**              | Linux first (X11 and Wayland), plus native Windows 10/11 without WSL, and macOS.                                                                                                                              |
 
 ## agenticbrowser vs existing products
 
@@ -182,6 +182,29 @@ ln -s "$PWD/bin/ego-browser-mcp.mjs" ~/.local/bin/ego-browser-mcp
 and `CI=true` is that script's own escape hatch.
 
 </details>
+
+### Install on macOS (beta)
+
+The same steps as on Linux, on Apple Silicon and Intel. It needs Git, Node 22 or
+newer, and Chrome, Chromium, Brave or Edge in an Applications folder:
+
+```bash
+git clone https://github.com/opencue/agenticbrowser.git
+cd agenticbrowser
+sh skills/ego-browser/scripts/install.sh
+```
+
+This is not Citro's native Ego Lite app, and it can sit next to it: the profile
+and state live in `~/Library/Application Support/agenticbrowser`.
+
+Give the agent a different browser app than your own, for example with
+`EGO_LINUX_CHROME="/Applications/Chromium.app/Contents/MacOS/Chromium"`. If both
+use the same app, macOS may treat them as one: a link from Mail or Slack, or a
+click on the Dock icon, can land in the agent's window, above all while your own
+browser is closed. Agents can read whatever you open or sign in to there.
+
+Not on macOS
+yet: the launcher icon, and finding dev servers by their owner's environment.
 
 ### Install on Windows
 
