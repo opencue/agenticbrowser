@@ -800,7 +800,7 @@ export function createPlatform({
       ]);
       return listing.stdout
         .split("\n")
-        .map((line) => /^\s*(\d+)\s+(.*)$/.exec(line))
+        .map((line) => /^\s*(\d+)\s+(.*)$/.exec(line.trimEnd()))
         .filter((match) => match?.[2].includes(contains))
         .map((match) => ({ pid: Number(match[1]), argv: [match[2]] }));
     }
