@@ -747,6 +747,18 @@ export async function connectCdp(
         try {
           return await sendOnce();
         } catch (error) {
+          // An isolated space's tabs live only in windows of its own, so its
+          // first tab has no window to reuse. It gets one, still unfocused;
+          // shared-profile tabs keep failing rather than mapping a window.
+          if (
+            needsOpenWindow &&
+            params.browserContextId &&
+            params.newWindow === false &&
+            /no browser is open/i.test(String(error?.message))
+          ) {
+            params = { ...params, newWindow: true };
+            continue;
+          }
           if (error?.code !== "EGO_CDP_TIMEOUT" || attempt >= policy.retries) {
             throw error;
           }

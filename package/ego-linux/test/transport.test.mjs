@@ -141,6 +141,46 @@ test("visible-on-demand agents cannot open or restore a browser window", async (
   );
 });
 
+test("an isolated space's first tab gets its own background window", async () => {
+  await withFakeSocket(
+    async (cdp, socket) => {
+      socket.onSend = ({ id, params }) =>
+        queueMicrotask(() =>
+          params.newWindow
+            ? socket.respond(id, { targetId: "tab" })
+            : socket.dispatch("message", {
+                data: JSON.stringify({
+                  id,
+                  error: {
+                    code: -32000,
+                    message: "Failed to open new tab - no browser is open",
+                  },
+                }),
+              }),
+        );
+      const request = { url: "about:blank", background: true, focus: false };
+      const isolated = { ...request, browserContextId: "space" };
+      assert.deepEqual(await cdp.call("Target.createTarget", isolated), {
+        targetId: "tab",
+      });
+      assert.deepEqual(
+        socket.sent.map(({ params }) => params),
+        [
+          { ...isolated, newWindow: false },
+          { ...isolated, newWindow: true },
+        ],
+      );
+      // The shared profile still never maps a window by itself.
+      await assert.rejects(
+        cdp.call("Target.createTarget", request),
+        /no browser is open/,
+      );
+      assert.equal(socket.sent.length, 3);
+    },
+    { visibleOnDemand: true },
+  );
+});
+
 test("only successful document navigation records content in the original tab", async () => {
   await withFakeSocket(async (cdp, socket) => {
     const navigations = [];
