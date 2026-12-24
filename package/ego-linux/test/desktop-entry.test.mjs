@@ -10,7 +10,7 @@ import {
   installDesktopEntry,
   launchTargets,
 } from "../src/desktop.mjs";
-import { IS_WINDOWS } from "../src/platform.mjs";
+import { IS_MAC, IS_WINDOWS } from "../src/platform.mjs";
 
 // Paths resolve per platform (a drive letter on Windows), so build the
 // expected file URLs the same way rather than hard-coding POSIX ones.
@@ -68,7 +68,7 @@ test("launch targets refuse script and browser-internal schemes", () => {
 });
 
 // installDesktopEntry writes real files; test only the Linux (XDG) path.
-if (!IS_WINDOWS) {
+if (!IS_WINDOWS && !IS_MAC) {
   test("installDesktopEntry writes an executable .desktop file and SVG icon", async () => {
     const sandbox = await mkdtemp(join(tmpdir(), "ego-desktop-install-test-"));
     const origXdg = process.env.XDG_DATA_HOME;

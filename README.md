@@ -203,8 +203,7 @@ use the same app, macOS may treat them as one: a link from Mail or Slack, or a
 click on the Dock icon, can land in the agent's window, above all while your own
 browser is closed. Agents can read whatever you open or sign in to there.
 
-Not on macOS
-yet: the launcher icon, and finding dev servers by their owner's environment.
+Not on macOS yet: the launcher icon.
 
 ### Install on Windows
 

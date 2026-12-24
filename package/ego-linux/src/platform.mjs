@@ -54,15 +54,11 @@ export function browserDisplayFlags({
   return [];
 }
 
-/** ps escapes non-ASCII paths under a C locale, which would hide a profile. */
-const psEnv = () => ({ ...process.env, LC_ALL: "en_US.UTF-8" });
-
-function runCapturedCommand(command, args, { timeoutMs = 2000, env } = {}) {
+function runCapturedCommand(command, args, { timeoutMs = 2000 } = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
-      env,
     });
     child.stdout.setEncoding("utf8");
     let stdout = "";
@@ -101,6 +97,52 @@ function runCapturedCommand(command, args, { timeoutMs = 2000, env } = {}) {
 function validWindowId(value) {
   const windowId = String(value ?? "").trim();
   return /^(?:0x[\da-f]+|\d+)$/i.test(windowId) ? windowId : null;
+}
+
+/**
+ * What /proc/<pid>/cmdline and environ are on Linux: sysctl(KERN_PROCARGS2),
+ * reached through the perl every Mac ships. `ps` is no substitute. It joins the
+ * arguments with spaces, so a shell or an agent whose text merely mentions our
+ * switches would read as a managed browser, and could be terminated as one.
+ *
+ * Prints "<pid> <hex>" for every process whose block holds the needle; the
+ * kernel refuses other people's processes. 202 is __sysctl, {1, 49} the name.
+ */
+const MAC_PROCESS_ARGS = `
+  my ($needle, @pids) = @ARGV;
+  @pids = split " ", qx(/bin/ps -axo pid=) unless @pids;
+  my $buf = "\\0" x 1048576;
+  for my $pid (@pids) {
+    next if $pid == $$;
+    my $mib = pack("i3", 1, 49, $pid);
+    my $size = pack("Q", 1048576);
+    next if syscall(202, $mib, 3, $buf, $size, 0, 0) != 0;
+    my $block = substr($buf, 0, unpack("Q", $size));
+    print "$pid ", unpack("H*", $block), "\\n" if index($block, $needle) >= 0;
+  }`;
+
+/** int argc, the executable path, NUL padding, argc arguments, environment. */
+export function parseMacProcessArgs(block) {
+  if (block.length < 5) return null;
+  const argc = block.readInt32LE(0);
+  let at = block.indexOf(0, 4);
+  while (at >= 0 && at < block.length && block[at] === 0) at += 1;
+  if (at < 0) return null;
+  const parts = block.toString("utf8", at).split("\0");
+  return { argv: parts.slice(0, argc), environment: parts.slice(argc) };
+}
+
+async function macProcesses(needle, pids = []) {
+  const answer = await runCapturedCommand(
+    "/usr/bin/perl",
+    ["-e", MAC_PROCESS_ARGS, "--", needle, ...pids.map(String)],
+    { timeoutMs: 5000 },
+  );
+  return answer.stdout.split("\n").flatMap((line) => {
+    const [pid, hex] = line.split(" ");
+    const parsed = hex && parseMacProcessArgs(Buffer.from(hex, "hex"));
+    return parsed ? [{ pid: Number(pid), ...parsed }] : [];
+  });
 }
 
 /**
@@ -808,18 +850,9 @@ export function createPlatform({
     }
 
     if (isMac) {
-      // ps joins argv with spaces and quotes nothing, so the line stays whole:
-      // chrome.mjs already reads flags out of such a single-string title.
-      const listing = await runCapturedCommand(
-        "ps",
-        ["-axww", "-o", "pid=,command="],
-        { env: psEnv() },
-      );
-      return listing.stdout
-        .split("\n")
-        .map((line) => /^\s*(\d+)\s+(.*)$/.exec(line.trimEnd()))
-        .filter((match) => match?.[2].includes(contains))
-        .map((match) => ({ pid: Number(match[1]), argv: [match[2]] }));
+      return (await macProcesses(contains))
+        .filter(({ argv }) => argv.some((arg) => arg.includes(contains)))
+        .map(({ pid, argv }) => ({ pid, argv }));
     }
 
     let entries;
@@ -850,9 +883,8 @@ export function createPlatform({
    *
    * On Linux `/proc/<pid>/environ` is the ownership proof: matching argv or a
    * listening port would let one agent stop another person's server. Windows
-   * does not expose another process's environment through Win32_Process, and
-   * macOS has no procfs, so both safely report no matches rather than weakening
-   * that proof.
+   * does not expose another process's environment through Win32_Process, so it
+   * safely reports no matches rather than weakening that proof.
    */
   async function listProcessesByEnvironment({ names, value }) {
     const wantedNames = Array.isArray(names)
@@ -865,6 +897,12 @@ export function createPlatform({
       !value
     ) {
       return [];
+    }
+    if (isMac) {
+      const wanted = new Set(wantedNames.map((name) => `${name}=${value}`));
+      return (await macProcesses(value))
+        .filter(({ environment }) => environment.some((e) => wanted.has(e)))
+        .map(({ pid, argv }) => ({ pid, argv }));
     }
 
     let entries;
@@ -913,13 +951,8 @@ export function createPlatform({
       return row?.CommandLine ? splitCommandLine(row.CommandLine) : null;
     }
     if (isMac) {
-      const answer = await runCapturedCommand(
-        "ps",
-        ["-ww", "-o", "command=", "-p", String(Number(pid))],
-        { env: psEnv() },
-      );
-      const command = answer.ok ? answer.stdout.trim() : "";
-      return command ? [command] : null;
+      const [found] = await macProcesses("", [Number(pid)]);
+      return found?.argv ?? null;
     }
     try {
       return (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0");
