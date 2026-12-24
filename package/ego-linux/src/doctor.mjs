@@ -7,6 +7,7 @@ import { PROFILE_DIR, STATE_DIR, TASK_SPACE_FILE } from "./paths.mjs";
 import {
   browserExecutableVersion,
   dataRoot,
+  IS_MAC,
   IS_WINDOWS,
   resolveBrowserBinary,
 } from "./platform.mjs";
@@ -50,6 +51,7 @@ function displayInfo(env, runtime) {
   if (env.DISPLAY) {
     return { type: "x11", value: env.DISPLAY, x11Fallback: null };
   }
+  if (IS_MAC) return { type: "macos", value: null, x11Fallback: null };
   return { type: "unknown", value: null, x11Fallback: null };
 }
 
@@ -83,7 +85,7 @@ export async function collectDoctor({
   // On Linux, verify that the Node.js binary pinned in the installed desktop
   // entry still exists and is executable. A node version switch via nvm/fnm/asdf
   // silently points process.execPath somewhere else and breaks clicking the icon.
-  if (!IS_WINDOWS) {
+  if (!IS_WINDOWS && !IS_MAC) {
     const desktopEntryPath = join(
       dataRoot(),
       "applications",
@@ -122,7 +124,10 @@ export async function collectDoctor({
   return {
     ok: issues.length === 0,
     timestamp: new Date().toISOString(),
-    platform: { name: IS_WINDOWS ? "win32" : "linux", arch: process.arch },
+    platform: {
+      name: IS_WINDOWS ? "win32" : IS_MAC ? "darwin" : "linux",
+      arch: process.arch,
+    },
     node: { version: process.version, supported: nodeMajor >= 22 },
     browser: { binary, version },
     runtime,

@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { WM_CLASS } from "./chrome.mjs";
 import {
+  IS_MAC,
   IS_WINDOWS,
   dataRoot,
   runPowerShell,
@@ -154,5 +155,10 @@ async function installStartMenuShortcut() {
 }
 
 export async function installDesktopEntry() {
+  if (IS_MAC) {
+    throw new Error(
+      "no launcher icon on macOS yet; open the shared browser with: ego-browser --spaces",
+    );
+  }
   return IS_WINDOWS ? installStartMenuShortcut() : installXdgEntry();
 }

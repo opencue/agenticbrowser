@@ -67,6 +67,7 @@ const WINDOWS_ENV = {
 const windows = (env = {}) =>
   createPlatform({ platform: "win32", env: { ...WINDOWS_ENV, ...env } });
 const linux = (env = {}) => createPlatform({ platform: "linux", env });
+const mac = (env = {}) => createPlatform({ platform: "darwin", env });
 /** This machine, for the cases that talk to real processes and real files. */
 const here = () => createPlatform();
 
@@ -682,5 +683,51 @@ describe("platform: process ancestry", () => {
     const platform = here();
     assert.ok(platform.processAncestry(1).length <= 1);
     assert.ok(platform.processAncestry(2).length <= 2);
+  });
+});
+
+describe("platform: macOS", () => {
+  it("keeps its profile apart from Citro's native app", () => {
+    assert.equal(mac().APP_DIR, "agenticbrowser");
+    assert.match(mac().dataRoot(), /Library\/Application Support$/);
+    assert.match(mac().stateRoot(), /Library\/Application Support$/);
+    assert.equal(mac({ XDG_STATE_HOME: "/sb/state" }).stateRoot(), "/sb/state");
+  });
+
+  it("looks for browsers and logins where macOS keeps them", () => {
+    const candidates = mac({
+      EGO_LINUX_CHROME: "/x/chrome",
+    }).browserBinaryCandidates();
+    assert.equal(candidates[0], "/x/chrome");
+    assert.equal(
+      candidates[1],
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    );
+    assert.match(
+      mac().stockBrowserProfileDirs()[0],
+      /Library\/Application Support\/Google\/Chrome$/,
+    );
+  });
+
+  it("reads and returns focus by application pid", async () => {
+    const asked = [];
+    const run = async (command, args) => {
+      asked.push([command, args.at(-1)]);
+      return {
+        ok: true,
+        stdout: args.at(-1).includes("frontmost") ? "4242\n" : "true\n",
+      };
+    };
+    const at = { platform: "darwin", env: {} };
+    const focus = await captureDesktopFocus(at, { run });
+    assert.deepEqual(focus, { kind: "mac-app", windowId: "4242", pid: 4242 });
+    assert.equal(await restoreDesktopFocus(focus, at, { run }), true);
+    assert.equal(
+      await activateWindowByClass({ pid: 77, ...at }, { run }),
+      true,
+    );
+    assert.ok(asked.every(([command]) => command === "osascript"));
+    assert.match(asked[1][1], /ProcessIdentifier\(4242\)/);
+    assert.match(asked[2][1], /ProcessIdentifier\(77\)/);
   });
 });

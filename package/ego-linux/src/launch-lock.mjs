@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { mkdir, open } from "node:fs/promises";
 import { createServer } from "node:net";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 
-import { IS_WINDOWS } from "./platform.mjs";
+import { IS_MAC, IS_WINDOWS } from "./platform.mjs";
 
 const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
 
@@ -51,6 +53,37 @@ function tryAcquire(endpoint) {
   });
 }
 
+// open(2) flags Node does not name: take an exclusive flock together with the
+// open, and fail at once instead of waiting when somebody else holds it.
+const O_EXLOCK = 0x20;
+
+/**
+ * macOS has neither abstract sockets nor named pipes, but its kernel drops a
+ * flock with the process that held it, which is the same guarantee. The empty
+ * file stays behind on purpose: deleting it would let two contenders lock two
+ * different files of the same name.
+ */
+async function tryAcquireFile(lockDir) {
+  const path = `${resolve(lockDir)}.flock`;
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  try {
+    const handle = await open(
+      path,
+      constants.O_RDWR | constants.O_CREAT | constants.O_NONBLOCK | O_EXLOCK,
+      0o600,
+    );
+    let released = false;
+    return async () => {
+      if (released) return;
+      released = true;
+      await handle.close();
+    };
+  } catch (error) {
+    if (error?.code === "EAGAIN" || error?.code === "EWOULDBLOCK") return null;
+    throw error;
+  }
+}
+
 /**
  * Serialize processes with a kernel-owned lock that is released on process exit.
  *
@@ -63,10 +96,12 @@ export async function acquireDirectoryLock(
   { timeoutMs = 30000, pollMs = 50 } = {},
 ) {
   const deadline = Date.now() + timeoutMs;
-  const endpoint = lockEndpoint(lockDir);
+  const attempt = IS_MAC
+    ? () => tryAcquireFile(lockDir)
+    : tryAcquire.bind(null, lockEndpoint(lockDir));
 
   while (Date.now() < deadline) {
-    const release = await tryAcquire(endpoint);
+    const release = await attempt();
     if (release) return release;
     await wait(pollMs);
   }

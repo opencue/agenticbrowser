@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { access, readFile, readdir, readlink, rm } from "node:fs/promises";
 import { constants, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import path, { join } from "node:path";
+import path, { basename, join } from "node:path";
 
 /**
  * The one place that knows what operating system this is running on.
@@ -98,11 +98,51 @@ function validWindowId(value) {
   return /^(?:0x[\da-f]+|\d+)$/i.test(windowId) ? windowId : null;
 }
 
+/**
+ * One question for AppKit, asked through the JavaScript bridge every Mac ships.
+ *
+ * NSWorkspace and NSRunningApplication need no Accessibility or Automation
+ * permission, unlike scripting System Events, so no prompt ever appears.
+ */
+async function askAppKit(expression, run) {
+  const answer = await run("osascript", [
+    "-l",
+    "JavaScript",
+    "-e",
+    `ObjC.import("AppKit"); ${expression}`,
+  ]);
+  return answer.ok ? answer.stdout.trim() : null;
+}
+
+/** Bring one application to the front by pid; macOS focuses apps, not windows. */
+async function activateMacApp(pid, run) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  // 3 = all windows, ignoring other apps.
+  const answer = await askAppKit(
+    `const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}); ` +
+      `app.isNil() ? false : app.activateWithOptions(3)`,
+    run,
+  );
+  return answer === "true";
+}
+
 /** The active X11/XWayland window and its PID, if advertised by the client. */
 export async function getActiveWindow(
   { env = process.env, platform = process.platform } = {},
   { run = runCapturedCommand } = {},
 ) {
+  if (platform === "darwin") {
+    const pid = Number(
+      await askAppKit(
+        "$.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier",
+        run,
+      ),
+    );
+    // The app is what gets focus back, so its pid also stands in for a window.
+    return Number.isInteger(pid) && pid > 0
+      ? { windowId: String(pid), pid }
+      : null;
+  }
   if (platform !== "linux" || !env.DISPLAY) return null;
   const active = await run("xdotool", ["getactivewindow"]);
   const windowId = active.ok ? validWindowId(active.stdout) : null;
@@ -126,7 +166,12 @@ export async function captureDesktopFocus(
   { run = runCapturedCommand } = {},
 ) {
   const active = await getActiveWindow({ env, platform }, { run });
-  if (active) return { kind: "x11-window", ...active };
+  if (active) {
+    return {
+      kind: platform === "darwin" ? "mac-app" : "x11-window",
+      ...active,
+    };
+  }
   if (
     platform === "linux" &&
     (env.XDG_SESSION_TYPE === "wayland" || env.WAYLAND_DISPLAY)
@@ -173,6 +218,9 @@ export async function restoreDesktopFocus(
   { env = process.env, platform = process.platform, thief } = {},
   { run = runCapturedCommand } = {},
 ) {
+  if (focus?.kind === "mac-app") {
+    return platform === "darwin" && activateMacApp(focus.pid, run);
+  }
   if (focus?.kind === "x11-window") {
     return activateWindowById(
       { windowId: focus.windowId, env, platform },
@@ -224,6 +272,7 @@ export async function activateWindowByClass(
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   } = {},
 ) {
+  if (platform === "darwin") return activateMacApp(pid, run);
   if (platform !== "linux" || !env.DISPLAY) return false;
   if (!wmClass || !Number.isInteger(pid) || pid <= 0) return false;
 
@@ -309,7 +358,7 @@ export function processIsAlive(pid) {
   }
 }
 
-/** MemAvailable in MiB, or null where /proc/meminfo does not exist (Windows). */
+/** MemAvailable in MiB, or null without /proc/meminfo (Windows, macOS). */
 export async function availableMemoryMb() {
   try {
     const meminfo = await readFile("/proc/meminfo", "utf8");
@@ -487,6 +536,7 @@ export function createPlatform({
   env = process.env,
 } = {}) {
   const isWindows = platform === "win32";
+  const isMac = platform === "darwin";
 
   /**
    * Path rules for the platform being *described*, not the one running.
@@ -509,8 +559,17 @@ export function createPlatform({
    * Linux keeps `ego-lite-linux` because that is where every existing install
    * already has its profile and its logins; renaming it would silently orphan
    * them. Windows has no such history, so it gets the name that is true there.
+   * macOS gets this port's own name: Citro's native Ego Lite app exists there,
+   * and the two must never share a profile.
    */
-  const APP_DIR = isWindows ? "ego-lite" : "ego-lite-linux";
+  const APP_DIR = isWindows
+    ? "ego-lite"
+    : isMac
+      ? "agenticbrowser"
+      : "ego-lite-linux";
+
+  const applicationSupport = () =>
+    conventions.join(HOME, "Library", "Application Support");
 
   /** `%LOCALAPPDATA%`, with the documented default when the variable is unset. */
   const localAppData = () =>
@@ -526,6 +585,7 @@ export function createPlatform({
    */
   function dataRoot() {
     if (env.XDG_DATA_HOME) return env.XDG_DATA_HOME;
+    if (isMac) return applicationSupport();
     return isWindows
       ? localAppData()
       : conventions.join(HOME, ".local", "share");
@@ -533,6 +593,7 @@ export function createPlatform({
 
   function stateRoot() {
     if (env.XDG_STATE_HOME) return env.XDG_STATE_HOME;
+    if (isMac) return applicationSupport();
     // Windows has no data/state split; both conventionally live under
     // %LOCALAPPDATA%, so the profile and the state files share one directory.
     return isWindows
@@ -568,6 +629,15 @@ export function createPlatform({
         conventions.join(local, "Chromium", "User Data"),
         conventions.join(local, "Microsoft", "Edge", "User Data"),
         conventions.join(local, "BraveSoftware", "Brave-Browser", "User Data"),
+      ];
+    }
+    if (isMac) {
+      const support = applicationSupport();
+      return [
+        conventions.join(support, "Google", "Chrome"),
+        conventions.join(support, "Chromium"),
+        conventions.join(support, "Microsoft Edge"),
+        conventions.join(support, "BraveSoftware", "Brave-Browser"),
       ];
     }
     return [
@@ -615,6 +685,24 @@ export function createPlatform({
         conventions.join(app(programFiles, "Microsoft", "Edge"), "msedge.exe"),
         "chrome",
         "msedge",
+      ].filter(Boolean);
+    }
+    if (isMac) {
+      // Apps live in one of two folders and are never on the PATH.
+      const names = [
+        "Google Chrome",
+        "Chromium",
+        "Brave Browser",
+        "Microsoft Edge",
+      ];
+      return [
+        configured,
+        ...names.flatMap((name) =>
+          ["/Applications", conventions.join(HOME, "Applications")].map(
+            (root) =>
+              conventions.join(root, `${name}.app`, "Contents", "MacOS", name),
+          ),
+        ),
       ].filter(Boolean);
     }
     return [
@@ -702,6 +790,21 @@ export function createPlatform({
         .filter((entry) => Number.isInteger(entry.pid) && entry.pid > 0);
     }
 
+    if (isMac) {
+      // ps joins argv with spaces and quotes nothing, so the line stays whole:
+      // chrome.mjs already reads flags out of such a single-string title.
+      const listing = await runCapturedCommand("ps", [
+        "-axww",
+        "-o",
+        "pid=,command=",
+      ]);
+      return listing.stdout
+        .split("\n")
+        .map((line) => /^\s*(\d+)\s+(.*)$/.exec(line))
+        .filter((match) => match?.[2].includes(contains))
+        .map((match) => ({ pid: Number(match[1]), argv: [match[2]] }));
+    }
+
     let entries;
     try {
       entries = await readdir("/proc");
@@ -730,8 +833,9 @@ export function createPlatform({
    *
    * On Linux `/proc/<pid>/environ` is the ownership proof: matching argv or a
    * listening port would let one agent stop another person's server. Windows
-   * does not expose another process's environment through Win32_Process, so it
-   * safely reports no matches rather than weakening that proof.
+   * does not expose another process's environment through Win32_Process, and
+   * macOS has no procfs, so both safely report no matches rather than weakening
+   * that proof.
    */
   async function listProcessesByEnvironment({ names, value }) {
     const wantedNames = Array.isArray(names)
@@ -791,6 +895,17 @@ export function createPlatform({
       );
       return row?.CommandLine ? splitCommandLine(row.CommandLine) : null;
     }
+    if (isMac) {
+      const answer = await runCapturedCommand("ps", [
+        "-ww",
+        "-o",
+        "command=",
+        "-p",
+        String(Number(pid)),
+      ]);
+      const command = answer.ok ? answer.stdout.trim() : "";
+      return command ? [command] : null;
+    }
     try {
       return (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0");
     } catch {
@@ -806,11 +921,13 @@ export function createPlatform({
    * front of every drawn frame. On Windows that means one blocking PowerShell
    * call, so the answer is cached: a process's own ancestry does not change.
    */
+  let cachedMacAncestry = null;
   let cachedWindowsAncestry = null;
   let cachedLinuxAncestry = null;
 
   function processAncestry(limit = 12) {
     if (isWindows) return windowsAncestry(limit);
+    if (isMac) return macAncestry(limit);
 
     // A process's ancestry is constant for its lifetime; cache the full walk
     // and slice to the requested limit, mirroring the Windows branch.
@@ -836,6 +953,35 @@ export function createPlatform({
       cachedLinuxAncestry = names;
     }
     return cachedLinuxAncestry.slice(0, limit);
+  }
+
+  function macAncestry(limit) {
+    if (!cachedMacAncestry) {
+      const listing = spawnSync("ps", ["-axo", "pid=,ppid=,comm="], {
+        encoding: "utf8",
+        timeout: 5000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const byPid = new Map(
+        String(listing.stdout || "")
+          .split("\n")
+          .map((line) => /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line))
+          .filter(Boolean)
+          .map(([, pid, parent, command]) => [
+            Number(pid),
+            { parent: Number(parent), name: basename(command.trim()) },
+          ]),
+      );
+      const names = [];
+      let pid = process.pid;
+      while (names.length < 12 && byPid.has(pid)) {
+        const entry = byPid.get(pid);
+        names.push(entry.name);
+        pid = entry.parent;
+      }
+      cachedMacAncestry = names;
+    }
+    return cachedMacAncestry.slice(0, limit);
   }
 
   function windowsAncestry(limit) {
@@ -949,6 +1095,7 @@ export function createPlatform({
 
   return {
     IS_WINDOWS: isWindows,
+    IS_MAC: isMac,
     APP_DIR,
     dataRoot,
     stateRoot,
@@ -975,6 +1122,7 @@ export function createPlatform({
 const native = createPlatform();
 
 export const IS_WINDOWS = native.IS_WINDOWS;
+export const IS_MAC = native.IS_MAC;
 export const APP_DIR = native.APP_DIR;
 export const dataRoot = native.dataRoot;
 export const stateRoot = native.stateRoot;

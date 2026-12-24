@@ -141,6 +141,27 @@ jobs:
         working-directory: package/ego-linux
         run: npm ci --ignore-scripts && npm test
 
+  # The macOS branch of src/platform.mjs against a real ps, flock and Chrome.
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package/ego-browser-v2/package-lock.json
+            package/ego-linux/package-lock.json
+      - name: Install the CLI from this checkout
+        run: |
+          sh skills/ego-browser/scripts/install.sh
+          "$HOME/.local/bin/ego-browser" --doctor
+      - name: Test the port
+        working-directory: package/ego-linux
+        run: npm ci --ignore-scripts && npm test
+
   # Produce the one file a Windows user has to download.
   #
   # Everything the installer contains is decided by installer/stage.mjs and
@@ -278,7 +299,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [test, test-linux, test-linux-host, test-windows, build-windows-installer, package-hosts]
+    needs: [test, test-linux, test-linux-host, test-windows, test-macos, build-windows-installer, package-hosts]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install ego-browser (Linux port).
+# Install ego-browser (this port, on Linux and macOS).
 #
 # Replaces upstream's macOS installer: there is no .dmg to mount here. This
 # builds the unmodified upstream v2 runtime in package/ego-browser-v2, then links the
@@ -19,8 +19,11 @@ die() {
 	exit 1
 }
 
-[ "$(uname -s)" = "Linux" ] ||
-	die "this script is the Linux port's installer; on macOS use upstream's ego lite app at https://lite.ego.app/"
+os=$(uname -s)
+case "$os" in
+Linux | Darwin) ;;
+*) die "this script installs on Linux and macOS; on Windows use install-windows.ps1" ;;
+esac
 
 # The script lives at <repo>/skills/ego-browser/scripts/install.sh.
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -45,6 +48,10 @@ node_major=$(node -p 'process.versions.node.split(".")[0]')
 found_chrome=""
 if [ -n "${EGO_LINUX_CHROME:-}" ] && [ -x "$EGO_LINUX_CHROME" ]; then
 	found_chrome="$EGO_LINUX_CHROME"
+elif [ "$os" = "Darwin" ]; then
+	# Mac browsers are app bundles, never on PATH; the port knows where they live.
+	CHROME_CANDIDATES="the Applications folders"
+	found_chrome=$(cd "$port_dir" && node -e 'import("./src/platform.mjs").then((p) => p.resolveBrowserBinary()).then(console.log, () => process.exit(1))') || found_chrome=""
 else
 	for candidate in $CHROME_CANDIDATES; do
 		if command -v "$candidate" >/dev/null 2>&1; then
@@ -54,7 +61,7 @@ else
 	done
 fi
 [ -n "$found_chrome" ] ||
-	die "no Chrome/Chromium/Brave/Edge found on PATH (looked for: $CHROME_CANDIDATES). Install one, or set EGO_LINUX_CHROME to an absolute path."
+	die "no Chrome/Chromium/Brave/Edge found (looked for: $CHROME_CANDIDATES). Install one, or set EGO_LINUX_CHROME to an absolute path."
 log "Using browser: $found_chrome"
 
 if [ -n "${DISPLAY:-}" ] && ! command -v xdotool >/dev/null 2>&1; then
@@ -97,5 +104,6 @@ log "Running installation diagnostics ..."
 log ""
 log "ego-browser and ego-browser-mcp are installed. Optional onboarding commands (not run automatically):"
 log "  ego-browser --import-chrome-profile    inherit your real logins"
-log "  ego-browser --install-desktop-entry    add an app launcher icon"
+[ "$os" = "Darwin" ] || log "  ego-browser --install-desktop-entry    add an app launcher icon"
+log "  ego-browser connect haszno             sign in to haszno.com with your own account"
 log "MCP hosts can launch: ego-browser-mcp"

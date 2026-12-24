@@ -3,9 +3,10 @@
 Read this file only when ego lite isn't installed yet, or when the user asks to install ego lite. For day-to-day browser work, go back to `SKILL.md`.
 
 The ego-browser skill depends on a working `ego-browser` command on `PATH`. On
-**macOS**, that command comes from the Citro **ego lite** app (DMG + onboarding).
-On **Linux / WSL and native Windows**, this fork's supported runtime is
-`package/ego-linux`. The installer preserves the platform's profile and links
+**Linux / WSL, macOS and native Windows**, this fork's supported runtime is
+`package/ego-linux`; on macOS and Linux install it from a checkout with
+`sh skills/ego-browser/scripts/install.sh`. Citro's native **ego lite** app for
+macOS is a separate product with its own profile. The installer preserves the platform's profile and links
 both normal browser work and the Spaces dashboard to that one runtime.
 The experimental `package/ego-linux-host` and `package/ego-windows-host`
 packages have different profiles and task-space stores; never substitute either
