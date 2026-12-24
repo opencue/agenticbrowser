@@ -1384,14 +1384,16 @@ export function createTaskSpacesApi(
       if (location.origin !== ${JSON.stringify(seed.origin)}) return;
       try {
         if (sessionStorage.getItem(${JSON.stringify(marker)})) return;
+        sessionStorage.setItem(${JSON.stringify(marker)}, "1");
         // The space already has its own state here: a newer token stays.
         if (localStorage.length > 0) return;
         for (const [key, value] of ${JSON.stringify(seed.entries)}) {
           localStorage.setItem(key, value);
         }
-        sessionStorage.setItem(${JSON.stringify(marker)}, "1");
       } catch {}
     })()`;
+    // Without it Chromium accepts the script but never runs it.
+    await cdp.call("Page.enable", {}, sessionId, { timeoutMs: 3000 });
     await cdp.call(
       "Page.addScriptToEvaluateOnNewDocument",
       { source },
@@ -1417,7 +1419,6 @@ export function createTaskSpacesApi(
         flatten: true,
       }));
       cdp.claimSession?.(sessionId);
-      await cdp.call("Page.enable", {}, sessionId, { timeoutMs: 3000 });
       await installStorageSeed(seed, sessionId);
       await cdp.call("Page.navigate", { url }, sessionId, { timeoutMs: 10000 });
       cdp.selectTarget?.(targetId);
