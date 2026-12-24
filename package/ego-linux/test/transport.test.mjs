@@ -163,6 +163,7 @@ test("an isolated space without a window is not told to run --open", async () =>
           browserContextId: "space",
         }),
         (error) =>
+          /new task space name/.test(error.message) &&
           /EGO_LINUX_HEADLESS=1/.test(error.message) &&
           // createTab falls back to shared storage on this wording.
           !/browser context/i.test(error.message),
