@@ -473,9 +473,9 @@ function createCompatInstance({
       },
 
       /**
-       * Make the space's tab the front one in its window. The window itself
-       * keeps its place, so the user's focus stays where it is; `visible` is
-       * false when there is no window at all.
+       * Select the space's tab for this run. Agents never raise a tab or window
+       * over the user's work, so nothing moves on screen; `visible: false` says
+       * that the user has no window to see it in.
        */
       async bringToFront(nameOrId) {
         if (nameOrId === undefined && !currentTask) {
