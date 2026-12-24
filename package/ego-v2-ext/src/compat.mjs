@@ -79,7 +79,8 @@ function createCompatInstance({
   // Concurrent Codex sessions share a browser. Keep implicit tabs local to
   // the conversation without exposing its identifier in window titles.
   const defaultName = codexThreadId
-    ? "codex-" + createHash("sha256").update(codexThreadId).digest("hex").slice(0, 16)
+    ? "codex-" +
+      createHash("sha256").update(codexThreadId).digest("hex").slice(0, 16)
     : "default";
   let currentTask = null;
   let currentTaskSpaceName = null;
@@ -398,7 +399,11 @@ function createCompatInstance({
                       }
                     })
                     .catch(() => release(task));
-                  const keys = new Set([id, task.name, nameOrId ?? defaultName]);
+                  const keys = new Set([
+                    id,
+                    task.name,
+                    nameOrId ?? defaultName,
+                  ]);
                   for (const key of keys) closingFailedSpaces.set(key, cleanup);
                   try {
                     await cleanup;
