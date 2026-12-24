@@ -138,7 +138,9 @@ async function macProcesses(needle, pids = []) {
     ["-e", MAC_PROCESS_ARGS, "--", needle, ...pids.map(String)],
     { timeoutMs: 5000 },
   );
-  return answer.stdout.split("\n").flatMap((line) => {
+  // Whole lines only: a timeout can cut the last one short.
+  const lines = answer.stdout.split("\n").slice(0, -1);
+  return lines.flatMap((line) => {
     const [pid, hex] = line.split(" ");
     const parsed = hex && parseMacProcessArgs(Buffer.from(hex, "hex"));
     return parsed ? [{ pid: Number(pid), ...parsed }] : [];
