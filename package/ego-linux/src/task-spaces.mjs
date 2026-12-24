@@ -1384,6 +1384,8 @@ export function createTaskSpacesApi(
       if (location.origin !== ${JSON.stringify(seed.origin)}) return;
       try {
         if (sessionStorage.getItem(${JSON.stringify(marker)})) return;
+        // The space already has its own state here: a newer token stays.
+        if (localStorage.length > 0) return;
         for (const [key, value] of ${JSON.stringify(seed.entries)}) {
           localStorage.setItem(key, value);
         }

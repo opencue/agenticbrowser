@@ -884,7 +884,8 @@ async function main() {
         "--cleanup-session",
         "--tabs-only",
       );
-      if (own) {
+      // Empty output is a crashed child; parsing it reports the failure.
+      if (own !== null) {
         const background = JSON.parse(own);
         spaces.closed += background.spacesClosed;
         spaces.skipped += background.spacesSkipped;

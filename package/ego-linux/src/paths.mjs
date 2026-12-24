@@ -12,7 +12,7 @@ import {
 export const DATA_DIR = join(dataRoot(), APP_DIR);
 
 /** Runtime state shared across heredoc invocations (each run is its own process). */
-const SHARED_STATE_DIR = join(stateRoot(), APP_DIR);
+export const SHARED_STATE_DIR = join(stateRoot(), APP_DIR);
 export const BACKGROUND_STATE_DIR = join(SHARED_STATE_DIR, "background");
 export const STATE_DIR = isBackgroundInstance()
   ? BACKGROUND_STATE_DIR

@@ -2,7 +2,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { STATE_DIR } from "./paths.mjs";
+// The chief writes to the shared state; runs in the background browser read it.
+import { SHARED_STATE_DIR as STATE_DIR } from "./paths.mjs";
 import { writePrivateStateFile } from "./private-state.mjs";
 
 /**

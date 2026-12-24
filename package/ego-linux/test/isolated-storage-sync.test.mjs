@@ -78,6 +78,7 @@ test(`isolated-sync exposes the localStorage seed to the site's first script (${
   const observedCalls = [];
   const createdTargets = [];
   let staleSource;
+  let run;
   const originalCall = shim.cdp.call.bind(shim.cdp);
   shim.cdp.call = async (...args) => {
     observedCalls.push(args[0]);
@@ -157,14 +158,16 @@ test(`isolated-sync exposes the localStorage seed to the site's first script (${
       ]);
     }
 
-    // The v2 runtime opens a blank tab and navigates it with raw CDP.
-    const late = await shim.ego.createTaskSpace("navigated destination");
-    const blank = await shim.ego.createTab("about:blank");
-    const { sessionId } = await shim.cdp.call("Target.attachToTarget", {
+    // The v2 runtime opens a blank tab and navigates it with raw CDP. Like every
+    // script run, this one starts with the storage mode already set.
+    run = await createEgoShim({ headless: !headed });
+    const late = await run.ego.createTaskSpace("navigated destination");
+    const blank = await run.ego.createTab("about:blank");
+    const { sessionId } = await run.cdp.call("Target.attachToTarget", {
       targetId: blank.targetId,
       flatten: true,
     });
-    shim.ego.sendCDPMessage(
+    run.ego.sendCDPMessage(
       JSON.stringify({
         id: 1,
         sessionId,
@@ -173,16 +176,33 @@ test(`isolated-sync exposes the localStorage seed to the site's first script (${
       }),
     );
     const initial = await evaluate(
-      shim.cdp,
+      run.cdp,
       blank.targetId,
       `document.title === "storage seed" ? (window.initialAuth ?? "none") : undefined`,
     );
     assert.equal(initial, "copied-login");
-    await shim.ego.closeTaskSpace(late.id);
+
+    // A token the site renewed in this space survives the next tab.
+    await evaluate(
+      run.cdp,
+      blank.targetId,
+      `localStorage.setItem("auth-token", "renewed"); "ready"`,
+    );
+    const next = await run.ego.createTab(fixture.url);
+    assert.equal(
+      await evaluate(
+        run.cdp,
+        next.targetId,
+        `document.title === "storage seed" ? (window.initialAuth ?? "none") : undefined`,
+      ),
+      "renewed",
+    );
+    await run.ego.closeTaskSpace(late.id);
     await shim.ego.closeTaskSpace(isolated.id);
   } finally {
     if (previous === undefined) delete process.env.EGO_LINUX_TASK_SPACE_STORAGE;
     else process.env.EGO_LINUX_TASK_SPACE_STORAGE = previous;
+    run?.close();
     shim.close();
     fixture.server.close();
     await stopBrowser().catch(() => {});

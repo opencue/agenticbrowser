@@ -7,7 +7,14 @@
  * to a browser that is just being stopped.
  */
 import { spawn } from "node:child_process";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 
 import { BACKGROUND_FLAG } from "./instance.mjs";
@@ -24,6 +31,8 @@ export const WATCH_COMMAND = "--watch";
 const USE_LOCK = join(STATE_DIR, "use.lock");
 const RUNS_DIR = join(STATE_DIR, "runs");
 const WATCHER_FILE = join(STATE_DIR, "watcher.pid");
+// Its time tells the watcher about runs too short for any of its looks.
+const LAST_USED_FILE = join(STATE_DIR, "last-used");
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -50,6 +59,7 @@ export async function registerRun(cli) {
   await locked(async () => {
     await mkdir(RUNS_DIR, { recursive: true, mode: 0o700 });
     await writeFile(mark, "");
+    await writeFile(LAST_USED_FILE, "");
     if (await watcherIsAlive()) return;
     const child = spawn(
       process.execPath,
@@ -60,7 +70,10 @@ export async function registerRun(cli) {
     child.unref();
     await writeFile(WATCHER_FILE, String(child.pid));
   });
-  return () => rm(mark, { force: true });
+  return async () => {
+    await writeFile(LAST_USED_FILE, "");
+    await rm(mark, { force: true });
+  };
 }
 
 /** Runs still going; marks of processes that died are cleared on the way. */
@@ -114,6 +127,8 @@ export async function watchBackgroundBrowser({
         return false;
       }
       if (await isRunning()) {
+        const { mtimeMs = 0 } = await stat(LAST_USED_FILE).catch(() => ({}));
+        lastUsed = Math.max(lastUsed, mtimeMs);
         const spaces = await openSpaces();
         if (Date.now() - lastUsed < limitMs(spaces)) return false;
         await closeSpaces().catch(() => {});

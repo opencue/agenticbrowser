@@ -93,6 +93,27 @@ test("the watcher waits for a live run, then closes the spaces and stops", async
   await assert.rejects(access(mark), { code: "ENOENT" });
 });
 
+test("a run too short for the watcher to see still counts as use", async () => {
+  await writeFile(TASK_SPACE_FILE, JSON.stringify({ spaces: [] }));
+  let stoppedAt = 0;
+  const watching = watchBackgroundBrowser({
+    isRunning: async () => true,
+    closeSpaces: async () => {},
+    stop: async () => (stoppedAt = Date.now()),
+    pollMs: 300,
+    limitMs: () => 1000,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  // What a run leaves behind when it is over before the next look.
+  await writeFile(join(STATE_DIR, "last-used"), "");
+  const used = Date.now();
+  await watching;
+  assert.ok(
+    stoppedAt - used >= 990,
+    `stopped ${stoppedAt - used} ms after use`,
+  );
+});
+
 test("runs share one watcher, and a dead one is replaced", async () => {
   const cli = join(SANDBOX, "standin.mjs");
   await writeFile(cli, "setTimeout(() => {}, 60000);\n");
