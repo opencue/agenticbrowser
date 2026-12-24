@@ -69,6 +69,7 @@ function createCompatInstance({
   takeOverTaskSpace,
   listTaskSpaces,
   prepareFailedTaskSpaceCleanup,
+  presentTaskSpace,
   siteSkills,
   siteSkillsForUrl,
   runSiteTool,
@@ -78,7 +79,8 @@ function createCompatInstance({
   // Concurrent Codex sessions share a browser. Keep implicit tabs local to
   // the conversation without exposing its identifier in window titles.
   const defaultName = codexThreadId
-    ? "codex-" + createHash("sha256").update(codexThreadId).digest("hex").slice(0, 16)
+    ? "codex-" +
+      createHash("sha256").update(codexThreadId).digest("hex").slice(0, 16)
     : "default";
   let currentTask = null;
   let currentTaskSpaceName = null;
@@ -294,6 +296,12 @@ function createCompatInstance({
         activePage = page;
         return page;
       },
+      async newPage(url) {
+        const task = await getOrCreateCurrentTask();
+        activePage = await task.newPage();
+        if (url !== undefined) await activePage.goto(url);
+        return activePage;
+      },
       currentTab() {
         return activePage;
       },
@@ -391,7 +399,11 @@ function createCompatInstance({
                       }
                     })
                     .catch(() => release(task));
-                  const keys = new Set([id, task.name, nameOrId ?? defaultName]);
+                  const keys = new Set([
+                    id,
+                    task.name,
+                    nameOrId ?? defaultName,
+                  ]);
                   for (const key of keys) closingFailedSpaces.set(key, cleanup);
                   try {
                     await cleanup;
@@ -465,6 +477,25 @@ function createCompatInstance({
         return { done: true };
       },
 
+      /**
+       * Select the space's tab for this run. Agents never raise a tab or window
+       * over the user's work, so nothing moves on screen; `visible: false` says
+       * that the user has no window to see it in.
+       */
+      async bringToFront(nameOrId) {
+        if (nameOrId === undefined && !currentTask) {
+          throw new Error("No active task space to bring to front");
+        }
+        const space = refersToCurrent(nameOrId)
+          ? currentTask
+          : await findSpace(nameOrId);
+        const shown = await presentTaskSpace(space.spaceId ?? space.id, {
+          keepPause: true,
+        });
+        if (shown?.error) throw new Error(shown.error);
+        return shown;
+      },
+
       async takeOver(nameOrId) {
         const ref = nameOrId ?? currentTask?.spaceId;
         if (ref === undefined) {
@@ -520,6 +551,7 @@ export function installCompat(params) {
     codexThreadId: process.env.CODEX_THREAD_ID,
     prepareFailedTaskSpaceCleanup:
       target.ego?.prepareFailedTaskSpaceCleanup?.bind(target.ego),
+    presentTaskSpace: target.ego?.presentTaskSpace?.bind(target.ego),
   });
 
   // Only define globals if not already present (never shadow v2 names)

@@ -1808,11 +1808,12 @@ export function createTaskSpacesApi(
       });
     },
 
-    async presentTaskSpace(id, { allowFocus = false } = {}) {
+    async presentTaskSpace(id, { allowFocus = false, keepPause = false } = {}) {
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "presentTaskSpace");
         // Its user is asked to act in it or opened it: from here on it is theirs.
-        delete space.pausedBy;
+        // An agent only showing it (keepPause) does not end the chief's pause.
+        if (!keepPause) delete space.pausedBy;
         const presentation = await presentSpace(space, { allowFocus });
         await writeState(state);
         return { done: true, ...presentation };
