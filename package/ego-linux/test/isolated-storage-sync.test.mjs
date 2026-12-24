@@ -156,6 +156,29 @@ test(`isolated-sync exposes the localStorage seed to the site's first script (${
         },
       ]);
     }
+
+    // The v2 runtime opens a blank tab and navigates it with raw CDP.
+    const late = await shim.ego.createTaskSpace("navigated destination");
+    const blank = await shim.ego.createTab("about:blank");
+    const { sessionId } = await shim.cdp.call("Target.attachToTarget", {
+      targetId: blank.targetId,
+      flatten: true,
+    });
+    shim.ego.sendCDPMessage(
+      JSON.stringify({
+        id: 1,
+        sessionId,
+        method: "Page.navigate",
+        params: { url: fixture.url },
+      }),
+    );
+    const initial = await evaluate(
+      shim.cdp,
+      blank.targetId,
+      `document.title === "storage seed" ? (window.initialAuth ?? "none") : undefined`,
+    );
+    assert.equal(initial, "copied-login");
+    await shim.ego.closeTaskSpace(late.id);
     await shim.ego.closeTaskSpace(isolated.id);
   } finally {
     if (previous === undefined) delete process.env.EGO_LINUX_TASK_SPACE_STORAGE;

@@ -8,6 +8,9 @@
  * the app's native bindings. Everything above that line is the upstream harness,
  * unmodified.
  */
+// First: it decides which profile and state directory everything below uses.
+import "../src/select-instance.mjs";
+
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -25,6 +28,7 @@ import {
   ignoredFlagHint,
   wrongCallHint,
 } from "../src/did-you-mean.mjs";
+import { BACKGROUND_FLAG, isBackgroundInstance } from "../src/instance.mjs";
 import { acquireLaunchLock } from "../src/launch-lock.mjs";
 import {
   availableMemoryMb,
@@ -32,6 +36,7 @@ import {
   readHeadlessPreference,
 } from "../src/low-memory.mjs";
 import {
+  BACKGROUND_STATE_DIR,
   CHROME_CONFIG_CANDIDATES,
   PROFILE_DIR,
   SPACES_STATE_FILE,
@@ -752,6 +757,42 @@ async function connectSite(args) {
   return 0;
 }
 
+/** Run one of our own commands against the background browser, if it exists. */
+async function inBackgroundInstance(...args) {
+  if (
+    isBackgroundInstance() ||
+    !existsSync(join(BACKGROUND_STATE_DIR, "browser.json"))
+  ) {
+    return null;
+  }
+  const child = spawn(
+    process.execPath,
+    [fileURLToPath(import.meta.url), BACKGROUND_FLAG, ...args],
+    { stdio: ["ignore", "pipe", "inherit"], windowsHide: true },
+  );
+  const failed = new Promise((_resolve, reject) => child.once("error", reject));
+  return Promise.race([text(child.stdout), failed]);
+}
+
+/** Stop the background browser once no script run needs it any more. */
+async function watchBackground() {
+  const { watchBackgroundBrowser } = await import("../src/background.mjs");
+  const { browserStatus, stopBrowser } = await import("../src/chrome.mjs");
+  await watchBackgroundBrowser({
+    isRunning: async () => (await browserStatus()).running,
+    stop: stopBrowser,
+    async closeSpaces() {
+      const shim = await createEgoShim({ headless: true });
+      try {
+        await shim.closeAllIdle();
+      } finally {
+        shim.close();
+      }
+    },
+  });
+  return 0;
+}
+
 async function main() {
   const argv = process.argv.slice(2);
 
@@ -761,6 +802,7 @@ async function main() {
   if (argv[0] === "--spaces-daemon") {
     return runSpacesDaemon({ prewarm: argv[1] === "--prewarm-spaces" });
   }
+  if (isBackgroundInstance() && argv[0] === "--watch") return watchBackground();
   let launchUrls = null;
   if (argv[0] === "--launch") {
     launchUrls = [];
@@ -837,6 +879,20 @@ async function main() {
     } catch (error) {
       spaceError = String(error?.message || error);
     }
+    try {
+      const own = await inBackgroundInstance(
+        "--cleanup-session",
+        "--tabs-only",
+      );
+      if (own) {
+        const background = JSON.parse(own);
+        spaces.closed += background.spacesClosed;
+        spaces.skipped += background.spacesSkipped;
+        spaceError ??= background.spaceError ?? null;
+      }
+    } catch (error) {
+      spaceError ??= String(error?.message || error);
+    }
     const servers = argv.includes("--tabs-only")
       ? { matched: 0, signaled: 0, stopped: 0, pids: [], remaining: [] }
       : await stopSessionDevServers(session);
@@ -863,6 +919,7 @@ async function main() {
     });
   }
   if (argv[0] === "--stop") {
+    await inBackgroundInstance("--stop");
     const stopped = await withSpacesLaunchLock(async () => {
       const spaces = await liveSpacesServer();
       if (spaces?.prewarm) await stopSpacesDaemon(spaces);
@@ -943,7 +1000,8 @@ async function main() {
   // so a visible browser always shows a window — headless is the only way to be
   // driven without one. --headless still works per run, and --open still trades
   // a headless browser for a visible one on demand.
-  const headlessPreference = readHeadlessPreference();
+  const background = isBackgroundInstance();
+  const headlessPreference = background ? undefined : readHeadlessPreference();
   // Short on memory, a visible window is the first thing to give up: the browser
   // starts headless and trimmed instead of being killed mid-task. An explicit
   // EGO_LINUX_HEADLESS (either way) is the owner's answer and is left alone.
@@ -953,8 +1011,11 @@ async function main() {
     isLowMemory(await availableMemoryMb()) &&
     !(await browserStatus()).running;
   const headless =
-    argv.includes("--headless") || headlessPreference === true || lowMemory;
-  if (lowMemory) {
+    background ||
+    argv.includes("--headless") ||
+    headlessPreference === true ||
+    lowMemory;
+  if (lowMemory && !background) {
     process.stderr.write(
       "ego-browser: low on memory, starting the browser headless; " +
         "run `ego-browser --open` for a visible one\n",
@@ -977,6 +1038,12 @@ async function main() {
 
   // Site skills and learnings live in the repo's skill directory.
   process.env.EGO_BROWSER_AGENT_WORKSPACE ||= SKILL_WORKSPACE.pathname;
+
+  let unregisterRun = async () => {};
+  if (background) {
+    const { registerRun } = await import("../src/background.mjs");
+    unregisterRun = await registerRun(fileURLToPath(import.meta.url));
+  }
 
   const shim = await createEgoShim({
     headless,
@@ -1026,6 +1093,7 @@ async function main() {
     // Usually gone already (beforeStatus above); this covers --sdk-path runs.
     await shim.closeUnusedStartTabs({ leaving: true }).catch(() => {});
     shim.close();
+    await unregisterRun().catch(() => {});
   }
 }
 

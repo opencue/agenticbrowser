@@ -192,10 +192,21 @@ will not raise it. Reopening Ego reuses an existing browser tab even when the
 selected Task Space has none. A single placeholder is created only if there is
 no tab to show. Minimize the window rather
 than closing it to let agents keep testing while you work elsewhere. If the
-last window was closed, or the task requests a separate browser context
-without a window, creating a regular agent tab fails instead of opening a
+last window was closed, creating a regular agent tab fails instead of opening a
 window automatically. Removing the file restores the default tab behavior for
 new agent connections.
+
+A script run with `EGO_LINUX_TASK_SPACE_STORAGE=isolated` (or `isolated-sync`)
+needs a window of its own, so in this mode it runs in a second, headless browser
+with its own profile and state (`background-profile` in the data directory,
+`background` in the state directory). Logins are copied from the shared browser
+when the space is created, if that browser is running. Keep the variable set in
+every round of such a task; its space ids start at 900001. The Spaces panel does
+not list these spaces, and nothing can be handed to the user there: use a shared
+space for a login or a captcha. The browser stops 60 seconds after its last
+space is finished, or once its spaces sit unused for `EGO_LINUX_SPACE_IDLE_MIN`.
+`--stop` and `--cleanup-session` cover it too. Setting `EGO_LINUX_HEADLESS`,
+`EGO_LINUX_PROFILE` or `EGO_LINUX_CDP_URL` turns this off.
 
 ### The Spaces panel
 

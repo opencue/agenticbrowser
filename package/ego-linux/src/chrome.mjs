@@ -6,7 +6,12 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { replaceFile } from "./atomic-write.mjs";
-import { BROWSER_STATE_FILE, PROFILE_DIR } from "./paths.mjs";
+import {
+  BROWSER_STATE_FILE,
+  PROFILE_DIR,
+  SHARED_BROWSER_STATE_FILE,
+  SHARED_PROFILE_DIR,
+} from "./paths.mjs";
 import { acquireDirectoryLock } from "./launch-lock.mjs";
 import { LOW_MEMORY_FLAGS } from "./low-memory.mjs";
 
@@ -186,9 +191,9 @@ async function probe(port) {
   }
 }
 
-async function readBrowserState() {
+async function readBrowserState(file = BROWSER_STATE_FILE) {
   try {
-    return JSON.parse(await readFile(BROWSER_STATE_FILE, "utf8"));
+    return JSON.parse(await readFile(file, "utf8"));
   } catch {
     return null;
   }
@@ -873,6 +878,14 @@ export async function stopBrowser() {
     await clearSingletonArtifacts(PROFILE_DIR);
   }
   return stopped;
+}
+
+/** The endpoint of the shared browser if it is running; never starts it. */
+export async function sharedBrowserEndpoint() {
+  const state = await readBrowserState(SHARED_BROWSER_STATE_FILE);
+  if (!state?.pid) return null;
+  const port = await managedDebugPort(state.pid, SHARED_PROFILE_DIR);
+  return port ? probe(port) : null;
 }
 
 export async function browserStatus() {
