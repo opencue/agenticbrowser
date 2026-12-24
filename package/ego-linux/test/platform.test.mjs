@@ -13,6 +13,7 @@ import {
   captureDesktopFocus,
   notificationCommand,
   openInDefaultBrowser,
+  parseMacProcessArgs,
   createPlatform,
   getActiveWindow,
   restoreDesktopFocus,
@@ -779,6 +780,19 @@ describe("platform: macOS", () => {
       "open",
       "https://haszno.com/",
     ]);
+  });
+
+  it("splits a kernel argument block into exact arguments and environment", () => {
+    const argc = Buffer.alloc(4);
+    argc.writeInt32LE(3);
+    const block = Buffer.concat([
+      argc,
+      Buffer.from("/x/chrome\0\0\0\0chrome\0--a=b --c\0é\0HOME=/h\0\0"),
+    ]);
+    const { argv, environment } = parseMacProcessArgs(block);
+    assert.deepEqual(argv, ["chrome", "--a=b --c", "é"]);
+    assert.equal(environment[0], "HOME=/h");
+    assert.equal(parseMacProcessArgs(Buffer.alloc(0)), null);
   });
 
   it("passes notification text as arguments, never as script", () => {
