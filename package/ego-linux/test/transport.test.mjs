@@ -141,6 +141,43 @@ test("visible-on-demand agents cannot open or restore a browser window", async (
   );
 });
 
+test("an isolated space without a window is not told to run --open", async () => {
+  await withFakeSocket(
+    async (cdp, socket) => {
+      socket.onSend = ({ id }) =>
+        queueMicrotask(() =>
+          socket.dispatch("message", {
+            data: JSON.stringify({
+              id,
+              error: {
+                code: -32000,
+                message: "Failed to open new tab - no browser is open",
+              },
+            }),
+          }),
+        );
+      const request = { url: "about:blank", background: true, focus: false };
+      await assert.rejects(
+        cdp.call("Target.createTarget", {
+          ...request,
+          browserContextId: "space",
+        }),
+        (error) =>
+          /new task space name/.test(error.message) &&
+          /EGO_LINUX_HEADLESS=1/.test(error.message) &&
+          // createTab falls back to shared storage on this wording.
+          !/browser context/i.test(error.message),
+      );
+      await assert.rejects(
+        cdp.call("Target.createTarget", request),
+        /for the shared profile, run ego-browser --open/,
+      );
+      assert.equal(socket.sent.length, 2);
+    },
+    { visibleOnDemand: true },
+  );
+});
+
 test("only successful document navigation records content in the original tab", async () => {
   await withFakeSocket(async (cdp, socket) => {
     const navigations = [];
