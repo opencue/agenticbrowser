@@ -747,17 +747,17 @@ export async function connectCdp(
         try {
           return await sendOnce();
         } catch (error) {
-          // An isolated space's tabs live only in windows of its own, so its
-          // first tab has no window to reuse. It gets one, still unfocused;
-          // shared-profile tabs keep failing rather than mapping a window.
+          // The shared-profile advice cannot help here: an isolated space's
+          // tabs need a window of their own, which --open never creates.
           if (
             needsOpenWindow &&
             params.browserContextId &&
-            params.newWindow === false &&
             /no browser is open/i.test(String(error?.message))
           ) {
-            params = { ...params, newWindow: true };
-            continue;
+            error.message =
+              "Failed to open new tab - an isolated space needs a window of its own, and visible-on-demand does not open one. " +
+              "ego-browser --open does not help. Drop EGO_LINUX_TASK_SPACE_STORAGE, or run a separate headless browser: " +
+              "EGO_LINUX_HEADLESS=1 with its own EGO_LINUX_PROFILE and XDG_STATE_HOME.";
           }
           if (error?.code !== "EGO_CDP_TIMEOUT" || attempt >= policy.retries) {
             throw error;
