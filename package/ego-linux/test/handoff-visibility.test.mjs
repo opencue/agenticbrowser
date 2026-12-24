@@ -348,6 +348,11 @@ describe("the chief agent's pause", () => {
     await spaces.pauseForTeam(1);
     await spaces.presentTaskSpace(1);
     assert.equal(await spaces.resumeForTeam(1), false);
+    // An agent that only shows its tab does not end the chief's pause.
+    await seed();
+    await spaces.pauseForTeam(1);
+    await spaces.presentTaskSpace(1, { keepPause: true });
+    assert.equal(await spaces.resumeForTeam(1), true);
     await spaces.completeTaskSpace(1);
     assert.equal(await spaces.pauseForTeam(1), false);
     assert.equal(await ownership(), "user");

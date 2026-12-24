@@ -295,15 +295,13 @@ function createCompatInstance({
         activePage = page;
         return page;
       },
-      async newPage() {
+      async newPage(url) {
         const task = await getOrCreateCurrentTask();
         activePage = await task.newPage();
+        if (url !== undefined) await activePage.goto(url);
         return activePage;
       },
       currentTab() {
-        return activePage;
-      },
-      async ensureRealTab() {
         return activePage;
       },
       async switchTab(ref) {
@@ -474,7 +472,11 @@ function createCompatInstance({
         return { done: true };
       },
 
-      /** Show the space without giving it away; `visible` says if it worked. */
+      /**
+       * Make the space's tab the front one in its window. The window itself
+       * keeps its place, so the user's focus stays where it is; `visible` is
+       * false when there is no window at all.
+       */
       async bringToFront(nameOrId) {
         if (nameOrId === undefined && !currentTask) {
           throw new Error("No active task space to bring to front");
@@ -482,7 +484,9 @@ function createCompatInstance({
         const space = refersToCurrent(nameOrId)
           ? currentTask
           : await findSpace(nameOrId);
-        const shown = await presentTaskSpace(space.spaceId ?? space.id);
+        const shown = await presentTaskSpace(space.spaceId ?? space.id, {
+          keepPause: true,
+        });
         if (shown?.error) throw new Error(shown.error);
         return shown;
       },

@@ -733,24 +733,26 @@ describe("v1 compatibility layer", () => {
     it("newPage opens a tab and works in it", async () => {
       const { globals } = createCompat();
       await globals.taskSpaces.useOrCreate("new-page");
-      const first = await globals.browser.ensureRealTab();
+      const first = globals.browser.currentTab();
       const page = await globals.browser.newPage();
       assert.notStrictEqual(page, first);
       assert.strictEqual(globals.browser.currentTab(), page);
+      const opened = await globals.browser.newPage("https://new.example.com");
+      assert.equal(await opened.url(), "https://new.example.com");
     });
 
     it("bringToFront shows a space and passes on whether it is visible", async () => {
       const shown = [];
       const { globals } = createCompat({
-        presentTaskSpace: async (id) => {
-          shown.push(id);
+        presentTaskSpace: async (...args) => {
+          shown.push(args);
           return { done: true, visible: false, reason: "headless" };
         },
       });
       await assert.rejects(globals.taskSpaces.bringToFront(), /No active/);
       const task = await globals.taskSpaces.useOrCreate("front");
       const result = await globals.taskSpaces.bringToFront("front");
-      assert.deepEqual(shown, [task.spaceId]);
+      assert.deepEqual(shown, [[task.spaceId, { keepPause: true }]]);
       assert.equal(result.visible, false);
     });
 

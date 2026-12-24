@@ -259,6 +259,7 @@ export async function createEgoShim({
     presentTaskSpace: (id, options) =>
       taskSpaces.presentTaskSpace(id, {
         allowFocus: !manualWindows && options?.focus === true,
+        keepPause: options?.keepPause === true,
       }),
     async showUserAction(action) {
       let enriched = action;
