@@ -113,6 +113,8 @@ class CdpCallTimeoutError extends Error {
 
 /** Longest a harness close waits for the visible-on-demand window check. */
 const CLOSE_WINDOW_CHECK_MS = 1500;
+/** Longest a harness navigation waits for its localStorage seed. */
+const NAVIGATION_SEED_MS = 5000;
 /** How long a sent close counts as in flight for the next close's check. */
 const RECENT_CLOSE_MS = 2000;
 
@@ -175,6 +177,7 @@ export async function connectCdp(
   let downloadContextResolver = null;
   let pageControlGuard = null;
   let beforeCloseTarget = null;
+  let beforeNavigate = null;
   // Harness sends wait here only while a close is held on its window check,
   // so the browser still sees them in the harness's order.
   const harnessQueue = [];
@@ -388,7 +391,8 @@ export async function connectCdp(
       const request = harnessQueue.shift();
       const closing =
         visibleOnDemand && beforeCloseTarget && closeTargetId(request);
-      if (!closing) {
+      const navigation = !closing && beforeNavigate && navigationOf(request);
+      if (!closing && !navigation) {
         socket.send(aimDownloadsAtCurrentSpace(request));
         continue;
       }
@@ -405,10 +409,15 @@ export async function connectCdp(
       let timer;
       Promise.race([
         Promise.resolve().then(() =>
-          beforeCloseTarget([closing, ...recentCloses]),
+          navigation
+            ? beforeNavigate(navigation)
+            : beforeCloseTarget([closing, ...recentCloses]),
         ),
         new Promise((resolve) => {
-          timer = setTimeout(resolve, CLOSE_WINDOW_CHECK_MS);
+          timer = setTimeout(
+            resolve,
+            navigation ? NAVIGATION_SEED_MS : CLOSE_WINDOW_CHECK_MS,
+          );
         }),
       ])
         .catch(() => {})
@@ -426,14 +435,28 @@ export async function connectCdp(
             return;
           }
           socket.send(aimDownloadsAtCurrentSpace(request));
-          recentCloses.add(closing);
-          const forget = setTimeout(
-            () => recentCloses.delete(closing),
-            RECENT_CLOSE_MS,
-          );
-          forget.unref?.();
+          if (closing) {
+            recentCloses.add(closing);
+            const forget = setTimeout(
+              () => recentCloses.delete(closing),
+              RECENT_CLOSE_MS,
+            );
+            forget.unref?.();
+          }
           pumpHarness();
         });
+    }
+  }
+
+  function navigationOf(payload) {
+    if (!payload.includes("Page.navigate")) return null;
+    try {
+      const { method, params, sessionId } = JSON.parse(payload);
+      return method === "Page.navigate" && params?.url
+        ? { url: params.url, sessionId }
+        : null;
+    } catch {
+      return null;
     }
   }
 
@@ -575,6 +598,11 @@ export async function connectCdp(
     /** Run before a harness Target.closeTarget is sent (visible-on-demand only). */
     setBeforeCloseTarget(hook) {
       beforeCloseTarget = typeof hook === "function" ? hook : null;
+    },
+
+    /** Run before a harness Page.navigate is sent; bounded like a close. */
+    setBeforeNavigate(hook) {
+      beforeNavigate = typeof hook === "function" ? hook : null;
     },
 
     /** Keep harness-authored tab switches logical until the user asks to see one. */

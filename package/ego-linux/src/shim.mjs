@@ -1,4 +1,4 @@
-import { ensureBrowser, WM_CLASS } from "./chrome.mjs";
+import { ensureBrowser, sharedBrowserEndpoint, WM_CLASS } from "./chrome.mjs";
 import {
   activateWindowByClass,
   captureDesktopFocus,
@@ -6,6 +6,7 @@ import {
 } from "./platform.mjs";
 import { connectCdp } from "./transport.mjs";
 import { createDesktopFocusGuard } from "./focus-guard.mjs";
+import { isBackgroundInstance } from "./instance.mjs";
 import { visibleOnDemand } from "./low-memory.mjs";
 import { createTabsApi } from "./tabs.mjs";
 import { createSnapshotApi } from "./snapshot.mjs";
@@ -89,7 +90,27 @@ export async function createEgoShim({
   // real foreground activation is reserved for presentSpace().
   cdp.setBackgroundAgentTabs(!shouldAutoFocusAgentTab());
 
+  // The background browser has no logins of its own; they come from the shared
+  // one, over a connection that opens no window there.
+  let sharedBrowser;
+  async function connectSharedBrowser() {
+    const url = await sharedBrowserEndpoint();
+    const shared =
+      url &&
+      (await connectCdp(url, { visibleOnDemand: true }).catch(() => null));
+    if (!shared) {
+      process.stderr.write(
+        "ego-browser: the shared browser is not running, so this isolated " +
+          "space starts without its logins\n",
+      );
+    }
+    return shared || null;
+  }
+
   const taskSpaces = createTaskSpacesApi(cdp, {
+    ...(isBackgroundInstance() && {
+      loginSource: () => (sharedBrowser ??= connectSharedBrowser()),
+    }),
     shouldAutoFocus: shouldAutoFocusAgentTab,
     activateWindow: () => activateWindowByClass({ wmClass: WM_CLASS, pid }),
     guardBackground: desktopFocus.run,
@@ -104,6 +125,11 @@ export async function createEgoShim({
   cdp.setBeforeCloseTarget?.((targetIds) =>
     taskSpaces.keepWindowBeforeClose(targetIds),
   );
+  if (taskSpaces.syncIsolatedLocalStorage()) {
+    cdp.setBeforeNavigate((request) =>
+      taskSpaces.seedStorageBeforeNavigate(request),
+    );
+  }
   // Downloads are armed per browser context, and a space owns one — so the
   // harness's context-less setDownloadBehavior has to be aimed at the space the
   // agent is actually in. See aimDownloadsAtCurrentSpace in transport.mjs.
@@ -312,7 +338,11 @@ export async function createEgoShim({
     collaborationStore,
     presentTaskSpaceForPanel: (id) =>
       taskSpaces.presentTaskSpace(id, { allowFocus: true }),
-    close: () => cdp.close(),
+    closeAllIdle: taskSpaces.closeAllIdle,
+    close: () => {
+      void sharedBrowser?.then((shared) => shared?.close());
+      return cdp.close();
+    },
     port,
     wsUrl,
   };

@@ -6,6 +6,7 @@ import { agentIdentity } from "./agent-identity.mjs";
 import { currentPane } from "./tmux-pane.mjs";
 import { replaceFile } from "./atomic-write.mjs";
 import { acquireDirectoryLock } from "./launch-lock.mjs";
+import { isBackgroundInstance, wantsIsolatedStorage } from "./instance.mjs";
 import { visibleOnDemand } from "./low-memory.mjs";
 import { STATE_DIR, TASK_SPACE_FILE } from "./paths.mjs";
 import { processIsAlive } from "./platform.mjs";
@@ -42,8 +43,6 @@ const USER_CONTROL_ERROR = "The task is under user control";
 const USER_CONTROL_CODE = "EGO_TASK_SPACE_USER_IN_CONTROL";
 const STATE_UNAVAILABLE_CODE = "EGO_TASK_SPACE_STATE_UNAVAILABLE";
 const TASK_SPACE_LOCK = join(STATE_DIR, "task-spaces.lock");
-const ISOLATED_STORAGE_RE =
-  /^(1|true|yes|on|isolated|isolated-sync|isolated-login|context|browser-context|cookie-copy)$/i;
 const SYNCED_STORAGE_RE = /^(isolated-sync|isolated-login)$/i;
 const MAX_LOCAL_STORAGE_ENTRIES = 1000;
 const MAX_LOCAL_STORAGE_BYTES = 256 * 1024;
@@ -118,6 +117,8 @@ export function createTaskSpacesApi(
     shouldAutoFocus = async () => true,
     activateWindow = async () => true,
     guardBackground = async (_reason, operation) => operation(),
+    // The browser whose logins seed isolated spaces, or null if there is none.
+    loginSource = async () => cdp,
   } = {},
 ) {
   /**
@@ -163,7 +164,10 @@ export function createTaskSpacesApi(
   }
 
   function emptyState() {
-    return { spaces: [], selectedId: null, nextId: 1, closedSpaces: [] };
+    // Ids of the two browsers never meet: a later round that lost the isolated
+    // setting must not land in another agent's shared space of the same number.
+    const nextId = isBackgroundInstance() ? 900001 : 1;
+    return { spaces: [], selectedId: null, nextId, closedSpaces: [] };
   }
 
   function stateUnavailable(error) {
@@ -197,10 +201,11 @@ export function createTaskSpacesApi(
     return { ...emptyState(), ...parsed };
   }
 
+  /** "<session> <origin>" pairs this process already seeded. */
+  const seededNavigations = new Set();
+
   function useIsolatedStorage() {
-    return ISOLATED_STORAGE_RE.test(
-      String(process.env.EGO_LINUX_TASK_SPACE_STORAGE || ""),
-    );
+    return wantsIsolatedStorage();
   }
 
   function syncIsolatedLocalStorage() {
@@ -710,7 +715,11 @@ export function createTaskSpacesApi(
       return now - space.touchedAt >= IDLE_AFTER_MS;
     });
     if (doomed.length === 0) return stamped;
+    await closeIdle(state, doomed, now);
+    return true;
+  }
 
+  async function closeIdle(state, doomed, now) {
     for (const space of doomed) {
       await closeTargets(state, space.targetIds);
       if (space.browserContextId) await disposeContext(space.browserContextId);
@@ -726,12 +735,11 @@ export function createTaskSpacesApi(
       urls: (space.urls || []).filter((url) => url && url !== "about:blank"),
       closedAt: now,
       reason: "idle",
-      idleMinutes: Math.round((now - space.touchedAt) / 60000),
+      idleMinutes: Math.round((now - (space.touchedAt ?? now)) / 60000),
     }));
 
     const gone = new Set(doomed.map((space) => space.id));
     state.spaces = state.spaces.filter((space) => !gone.has(space.id));
-    return true;
   }
 
   /** Live tabs opened by an agent-owned space's pages that no space tracks yet. */
@@ -1104,6 +1112,14 @@ export function createTaskSpacesApi(
   }
 
   function handoffWarning(space, reason) {
+    if (reason === "headless" && isBackgroundInstance()) {
+      return (
+        `ego-browser: handed off task space ${space.id}, but it runs in the background ` +
+        `browser, which has no window — the user cannot see the page or act on it. Do ` +
+        `not ask them to click, log in, or solve a captcha here. Repeat the step in a ` +
+        `new task space without EGO_LINUX_TASK_SPACE_STORAGE.\n`
+      );
+    }
     if (reason === "headless") {
       return (
         `ego-browser: handed off task space ${space.id}, but this browser has no window ` +
@@ -1194,7 +1210,10 @@ export function createTaskSpacesApi(
     }
     if (!browserContextId) return null;
     try {
-      const { cookies } = await cdp.call("Storage.getCookies", {});
+      const source = await loginSource();
+      const { cookies } = source
+        ? await source.call("Storage.getCookies", {})
+        : {};
       if (cookies?.length) {
         await cdp.call("Storage.setCookies", { browserContextId, cookies });
       }
@@ -1217,13 +1236,15 @@ export function createTaskSpacesApi(
   async function defaultLocalStorage(url) {
     const origin = storageOrigin(url);
     if (!origin) return null;
-    const { targetInfos = [] } = await cdp.call(
+    const source = await loginSource();
+    if (!source) return null;
+    const { targetInfos = [] } = await source.call(
       "Target.getTargets",
       {},
       undefined,
       { timeoutMs: 3000 },
     );
-    const { browserContextIds = [] } = await cdp.call(
+    const { browserContextIds = [] } = await source.call(
       "Target.getBrowserContexts",
       {},
       undefined,
@@ -1239,16 +1260,17 @@ export function createTaskSpacesApi(
       (candidate) => storageOrigin(candidate.url) === origin,
     );
     if (target) {
-      const seed = await readLocalStorage(target.targetId, origin);
+      const seed = await readLocalStorage(source, target.targetId, origin);
       if (seed) return seed;
       // The target may still be listed after closing or changing origin.
     }
 
     const urlParams = { url: `${origin}/` };
-    const autoFocus = await shouldAutoFocus();
+    // The person may be working in a browser that is not ours.
+    const autoFocus = source === cdp && (await shouldAutoFocus());
     const background = { background: true, focus: false };
     const create = (params) =>
-      cdp
+      source
         .call("Target.createTarget", { ...urlParams, ...params })
         .catch(() => null);
     // Nothing needs to display the reader, even if the profile has no windows.
@@ -1265,25 +1287,28 @@ export function createTaskSpacesApi(
       }
     }
     if (!created?.targetId) return null;
-    return readLocalStorage(created.targetId, origin, { temporary: true });
+    return readLocalStorage(source, created.targetId, origin, {
+      temporary: true,
+    });
   }
 
   async function readLocalStorage(
+    source,
     targetId,
     origin,
     { temporary = false } = {},
   ) {
     let sessionId;
     try {
-      ({ sessionId } = await cdp.call("Target.attachToTarget", {
+      ({ sessionId } = await source.call("Target.attachToTarget", {
         targetId,
         flatten: true,
       }));
-      cdp.claimSession?.(sessionId);
+      source.claimSession?.(sessionId);
       if (temporary) {
         const deadline = Date.now() + 3000;
         while (Date.now() < deadline) {
-          const current = await cdp
+          const current = await source
             .call(
               "Runtime.evaluate",
               { expression: "location.origin", returnByValue: true },
@@ -1295,7 +1320,7 @@ export function createTaskSpacesApi(
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
       }
-      const { entries = [] } = await cdp.call(
+      const { entries = [] } = await source.call(
         "DOMStorage.getDOMStorageItems",
         {
           storageId: { securityOrigin: origin, isLocalStorage: true },
@@ -1324,13 +1349,13 @@ export function createTaskSpacesApi(
       return null;
     } finally {
       if (sessionId) {
-        await cdp
+        await source
           .call("Target.detachFromTarget", { sessionId })
           .catch(() => {});
-        cdp.releaseSession?.(sessionId);
+        source.releaseSession?.(sessionId);
       }
       if (temporary) {
-        await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
+        await source.call("Target.closeTarget", { targetId }).catch(() => {});
       }
     }
   }
@@ -1352,6 +1377,31 @@ export function createTaskSpacesApi(
     );
   }
 
+  /** Copy the seed in before the first script of the session's next page. */
+  async function installStorageSeed(seed, sessionId) {
+    const marker = `__egoStorageSeeded:${seed.origin}`;
+    const source = `(() => {
+      if (location.origin !== ${JSON.stringify(seed.origin)}) return;
+      try {
+        if (sessionStorage.getItem(${JSON.stringify(marker)})) return;
+        sessionStorage.setItem(${JSON.stringify(marker)}, "1");
+        // The space already has its own state here: a newer token stays.
+        if (localStorage.length > 0) return;
+        for (const [key, value] of ${JSON.stringify(seed.entries)}) {
+          localStorage.setItem(key, value);
+        }
+      } catch {}
+    })()`;
+    // Without it Chromium accepts the script but never runs it.
+    await cdp.call("Page.enable", {}, sessionId, { timeoutMs: 3000 });
+    await cdp.call(
+      "Page.addScriptToEvaluateOnNewDocument",
+      { source },
+      sessionId,
+      { timeoutMs: 3000 },
+    );
+  }
+
   /**
    * Create an isolated target whose first document receives a point-in-time
    * localStorage copy before the site's own scripts execute.
@@ -1369,24 +1419,7 @@ export function createTaskSpacesApi(
         flatten: true,
       }));
       cdp.claimSession?.(sessionId);
-      await cdp.call("Page.enable", {}, sessionId, { timeoutMs: 3000 });
-      const marker = `__egoStorageSeeded:${seed.origin}`;
-      const source = `(() => {
-        if (location.origin !== ${JSON.stringify(seed.origin)}) return;
-        try {
-          if (sessionStorage.getItem(${JSON.stringify(marker)})) return;
-          for (const [key, value] of ${JSON.stringify(seed.entries)}) {
-            localStorage.setItem(key, value);
-          }
-          sessionStorage.setItem(${JSON.stringify(marker)}, "1");
-        } catch {}
-      })()`;
-      await cdp.call(
-        "Page.addScriptToEvaluateOnNewDocument",
-        { source },
-        sessionId,
-        { timeoutMs: 3000 },
-      );
+      await installStorageSeed(seed, sessionId);
       await cdp.call("Page.navigate", { url }, sessionId, { timeoutMs: 10000 });
       cdp.selectTarget?.(targetId);
       return { targetId };
@@ -1408,6 +1441,27 @@ export function createTaskSpacesApi(
 
   return {
     selectedContextId,
+
+    /**
+     * Seed localStorage ahead of a harness-authored Page.navigate. The v2
+     * runtime opens every tab blank and navigates it afterwards, so the seed
+     * that createTabInSelectedSpace installs for a URL never applies to it.
+     */
+    async seedStorageBeforeNavigate({ url, sessionId }) {
+      const origin = storageOrigin(url);
+      const key = `${sessionId} ${origin}`;
+      if (!origin || !sessionId || seededNavigations.has(key)) return;
+      const state = await readState();
+      const space = state.spaces.find(
+        (candidate) => candidate.id === effectiveSelectedId(state),
+      );
+      if (!space?.browserContextId || space.storageSeed !== "localStorage") {
+        return;
+      }
+      seededNavigations.add(key);
+      const seed = await defaultLocalStorage(url);
+      if (seed?.entries?.length) await installStorageSeed(seed, sessionId);
+    },
 
     /** Keep the window alive ahead of a harness-authored Target.closeTarget. */
     async keepWindowBeforeClose(targetIds) {
@@ -2122,6 +2176,15 @@ export function createTaskSpacesApi(
       });
     },
 
+    /** Close every space as idle, before their unused browser is stopped. */
+    async closeAllIdle() {
+      return withStateLock(async (state) => {
+        await closeIdle(state, [...state.spaces], Date.now());
+        await writeState(state);
+      });
+    },
+
+    syncIsolatedLocalStorage,
     pageControlErrorSync,
     assertAgentControl,
   };

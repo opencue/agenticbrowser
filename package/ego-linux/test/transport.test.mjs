@@ -451,6 +451,27 @@ test("a stuck window check cannot stall a harness close forever", async (t) => {
   );
 });
 
+test("a harness navigation waits for its preparation, even a failing one", async () => {
+  await withFakeSocket(async (cdp, socket) => {
+    const seen = [];
+    cdp.setBeforeNavigate(async (request) => {
+      seen.push(request);
+      throw new Error("no seed");
+    });
+    const send = (message) => cdp.sendRaw(JSON.stringify(message));
+    const url = "https://example.com/";
+    send({ id: 1, sessionId: "s", method: "Page.navigate", params: { url } });
+    send({ id: 2, method: "Target.getTargets", params: {} });
+    assert.deepEqual(socket.sent, [], "nothing overtakes the navigation");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(seen, [{ url, sessionId: "s" }]);
+    assert.deepEqual(
+      socket.sent.map(({ id }) => id),
+      [1, 2],
+    );
+  });
+});
+
 test("outside visible-on-demand a harness close goes out at once", async () => {
   await withFakeSocket(async (cdp, socket) => {
     cdp.setBeforeCloseTarget(() => new Promise(() => {}));

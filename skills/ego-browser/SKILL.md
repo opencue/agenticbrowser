@@ -15,7 +15,9 @@ metadata:
 > live agent profile by default, so cookies and non-cookie browser storage carry
 > between spaces; use `EGO_LINUX_TASK_SPACE_STORAGE=isolated` only when storage
 > privacy matters more than live logins (`isolated-sync` adds a point-in-time
-> localStorage login seed). `EGO_LINUX_HEADLESS` runs the browser with no window
+> localStorage login seed). Where windows open only on demand, an isolated run
+> uses a separate browser without a window: keep the variable set in every round,
+> and use a shared space when the user has to act. `EGO_LINUX_HEADLESS` runs the browser with no window
 > at all, so nothing you hand to the user can be done there: before
 > `task.handOff()`, make sure a window is visible (`ego-browser --open`).
 

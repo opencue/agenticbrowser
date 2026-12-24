@@ -1,5 +1,6 @@
 import { join } from "node:path";
 
+import { isBackgroundInstance } from "./instance.mjs";
 import {
   APP_DIR,
   dataRoot,
@@ -11,10 +12,19 @@ import {
 export const DATA_DIR = join(dataRoot(), APP_DIR);
 
 /** Runtime state shared across heredoc invocations (each run is its own process). */
-export const STATE_DIR = join(stateRoot(), APP_DIR);
+export const SHARED_STATE_DIR = join(stateRoot(), APP_DIR);
+export const BACKGROUND_STATE_DIR = join(SHARED_STATE_DIR, "background");
+export const STATE_DIR = isBackgroundInstance()
+  ? BACKGROUND_STATE_DIR
+  : SHARED_STATE_DIR;
 
-export const PROFILE_DIR =
-  process.env.EGO_LINUX_PROFILE || join(DATA_DIR, "profile");
+/** The browser the person sees; the background one seeds its logins from it. */
+export const SHARED_PROFILE_DIR = join(DATA_DIR, "profile");
+export const SHARED_BROWSER_STATE_FILE = join(SHARED_STATE_DIR, "browser.json");
+
+export const PROFILE_DIR = isBackgroundInstance()
+  ? join(DATA_DIR, "background-profile")
+  : process.env.EGO_LINUX_PROFILE || SHARED_PROFILE_DIR;
 export const BROWSER_STATE_FILE = join(STATE_DIR, "browser.json");
 export const SPACES_STATE_FILE = join(STATE_DIR, "spaces-server.json");
 export const TASK_SPACE_FILE = join(STATE_DIR, "task-spaces.json");
