@@ -54,7 +54,10 @@ test("a space remembers everyone who used it, the last one last", async () => {
 });
 
 test("a run that selected nothing is a user of the space it opens a tab in", async () => {
-  await runOf("emma", "%6").createTabInSelectedSpace(tabs, "https://a.example/");
+  await runOf("emma", "%6").createTabInSelectedSpace(
+    tabs,
+    "https://a.example/",
+  );
   const [space] = (await stateOf()).spaces;
   assert.deepEqual(usersOf(space).at(-1), ["emma", "%6", socket]);
 });
