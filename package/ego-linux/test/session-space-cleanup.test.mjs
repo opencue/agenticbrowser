@@ -122,6 +122,31 @@ describe("session cleanup: task-space ownership", () => {
     assert.equal(attempts, 2);
   });
 
+  it("waits for a tab that a slow machine closes late", async () => {
+    await seed();
+    let closedAt = Infinity;
+    const api = createTaskSpacesApi({
+      async call(method) {
+        if (method === "Target.closeTarget") closedAt = Date.now() + 1200;
+        if (method === "Target.getTargetInfo" && Date.now() >= closedAt) {
+          throw new Error("No target with given id found");
+        }
+        if (method === "Target.getTargets") {
+          return {
+            targetInfos: [{ targetId: "late", type: "page", url: "about:blank" }],
+          };
+        }
+        return {};
+      },
+    });
+    const cleanup = api.prepareFailedTaskSpaceCleanup();
+    const created = await api.createTaskSpace("slow close");
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    state.spaces.find(({ id }) => id === created.id).targetIds = ["late"];
+    await writeFile(TASK_SPACE_FILE, JSON.stringify(state));
+    assert.equal(await cleanup(created.id), true);
+  });
+
   it("only closes a failed space allocated after this run began in this browser invocation", async () => {
     await seed();
     const calls = [];
