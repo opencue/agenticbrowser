@@ -1,0 +1,28 @@
+name: Retry Mac jobs
+
+# Not on workflow_run: runs started with GITHUB_TOKEN do not trigger workflows, so only the first retry would happen.
+on:
+  schedule:
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: retry-mac-jobs
+
+jobs:
+  retry:
+    if: github.repository == 'opencue/agenticbrowser'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: bash .github/scripts/retry-mac-jobs.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
