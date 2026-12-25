@@ -133,7 +133,9 @@ describe("session cleanup: task-space ownership", () => {
         }
         if (method === "Target.getTargets") {
           return {
-            targetInfos: [{ targetId: "late", type: "page", url: "about:blank" }],
+            targetInfos: [
+              { targetId: "late", type: "page", url: "about:blank" },
+            ],
           };
         }
         return {};
