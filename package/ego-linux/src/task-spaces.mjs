@@ -161,6 +161,26 @@ export function createTaskSpacesApi(
       (pid) => pid !== process.pid && processIsAlive(pid),
     );
     space.runPids = [...others, process.pid];
+    noteUser(space);
+  }
+
+  /**
+   * Everyone who has worked in this space, and when last: `session` and `pane`
+   * name only its opener, so a space another agent carried on with would look
+   * abandoned once that opener is gone. A space from before this list has none,
+   * and gets none: a list that starts halfway would hide the earlier users.
+   */
+  function noteUser(space) {
+    if (!space.users) return;
+    const { session } = agentIdentity();
+    const pane = currentPane();
+    const others = space.users.filter(
+      (user) =>
+        user.session !== session ||
+        user.pane?.id !== pane?.id ||
+        user.pane?.socket !== pane?.socket,
+    );
+    space.users = [...others, { session, pane, at: Date.now() }];
   }
 
   function emptyState() {
@@ -1546,6 +1566,7 @@ export function createTaskSpacesApi(
           // Which agent profile opened it — the overview's right-hand label.
           ...identity,
           pane: currentPane(),
+          users: [],
           browserContextId,
           ...(browserContextId && syncIsolatedLocalStorage()
             ? { storageSeed: "localStorage" }
