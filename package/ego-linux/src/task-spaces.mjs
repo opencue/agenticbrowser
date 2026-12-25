@@ -440,7 +440,9 @@ export function createTaskSpacesApi(
     // before returning, so retry cannot mistake them for live tracked targets.
     if (!started) return false;
     // ACK and absence from a bulk inventory are not proof of destruction.
-    const deadline = Date.now() + 500;
+    // Longer than one check may take (750 ms): a slow machine closes a tab late,
+    // and half a second reported tabs as left open that were on their way out.
+    const deadline = Date.now() + 3000;
     const gone = await Promise.all(
       ids.map(async (id) => {
         while (!(await targetIsGone(cdp, id))) {
