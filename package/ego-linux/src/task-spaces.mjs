@@ -161,6 +161,28 @@ export function createTaskSpacesApi(
       (pid) => pid !== process.pid && processIsAlive(pid),
     );
     space.runPids = [...others, process.pid];
+    noteUser(space);
+  }
+
+  /**
+   * Everyone who has worked in this space, and when last: `session` and `pane`
+   * name only its opener, so a space another agent carried on with would look
+   * abandoned once that opener is gone. A space from before this list has none,
+   * and gets none: a list that starts halfway would hide the earlier users. Nor
+   * does one a person opens from the overview, who is no agent to be listed.
+   * An entry with neither session nor pane is somebody who cannot be told apart.
+   */
+  function noteUser(space) {
+    if (!space.users || isPanelProcess()) return;
+    const { session } = agentIdentity();
+    const pane = currentPane();
+    const others = space.users.filter(
+      (user) =>
+        user.session !== session ||
+        user.pane?.id !== pane?.id ||
+        user.pane?.socket !== pane?.socket,
+    );
+    space.users = [...others, { session, pane, at: Date.now() }];
   }
 
   function emptyState() {
@@ -982,6 +1004,8 @@ export function createTaskSpacesApi(
     // they all pass through is what keeps live work from being swept out from
     // under an agent that simply had a long think between rounds.
     space.touchedAt = Date.now();
+    // The chief who pauses a space does not work in it.
+    if (!op.endsWith("ForTeam")) noteUser(space);
     return space;
   }
 
@@ -1546,6 +1570,7 @@ export function createTaskSpacesApi(
           // Which agent profile opened it — the overview's right-hand label.
           ...identity,
           pane: currentPane(),
+          ...(isPanelProcess() ? {} : { users: [] }),
           browserContextId,
           ...(browserContextId && syncIsolatedLocalStorage()
             ? { storageSeed: "localStorage" }
@@ -1945,6 +1970,8 @@ export function createTaskSpacesApi(
         if (!isPanelProcess() && isUserControlled(space)) {
           return userControlResult();
         }
+        // A run that selected nothing works in the space selected last.
+        if (space) noteUser(space);
         // Legacy spaces may still carry a never-used blank anchor. Reuse it so
         // upgrades do not strand that tab; new spaces are targetless instead.
         const anchor =
@@ -2175,6 +2202,7 @@ export function createTaskSpacesApi(
         if (space.activeTargetId === targetId) return;
         space.activeTargetId = targetId;
         space.touchedAt = Date.now();
+        noteUser(space);
         await writeState(state);
       });
     },
