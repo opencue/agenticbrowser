@@ -72,6 +72,8 @@ export const PRELUDE =
 const PAGE_RETURNING = ["page", "userPage", "newPage", "adopt", "pages"];
 
 const patched = new WeakSet();
+/** Page → name of the task space that handed it out, for the screenshot hook. */
+const spaceNames = new WeakMap();
 
 function isObject(value) {
   return value !== null && typeof value === "object";
@@ -103,15 +105,40 @@ export function extendPage(page) {
   installViewport(proto, defineMethod);
   // last: it wraps methods the installs above may have added (waitForRequest/Response)
   installDefaultTimeout(proto, defineMethod);
+  // after the timeout, so that telling the host never counts against it
+  installScreenshotHook(proto);
   return page;
 }
 
-function extendResult(result) {
-  if (Array.isArray(result)) {
-    for (const item of result) extendPage(item);
-    return result;
+/** The host may want to hear of each screenshot (`onScreenshot`). */
+function installScreenshotHook(proto) {
+  const screenshot = proto.screenshot;
+  if (typeof screenshot !== "function") return;
+  Object.defineProperty(proto, "screenshot", {
+    value: async function (...args) {
+      const path = await screenshot.apply(this, args);
+      try {
+        await globalThis[GLOBAL_KEY]?.onScreenshot?.(this, path, {
+          options: args[0],
+          space: spaceNames.get(this),
+        });
+      } catch {
+        // The screenshot has succeeded whatever the host does with it.
+      }
+      return path;
+    },
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
+function extendResult(result, space) {
+  for (const page of Array.isArray(result) ? result : [result]) {
+    if (isObject(page) && space) spaceNames.set(page, space);
+    extendPage(page);
   }
-  return extendPage(result);
+  return result;
 }
 
 export function extendTask(task) {
@@ -126,8 +153,8 @@ export function extendTask(task) {
       value: function (...args) {
         const result = original.apply(this, args);
         return result && typeof result.then === "function"
-          ? result.then(extendResult)
-          : extendResult(result);
+          ? result.then((value) => extendResult(value, this.name))
+          : extendResult(result, this.name);
       },
       writable: true,
       configurable: true,
@@ -187,7 +214,7 @@ function compiles(code) {
  */
 export function withExtensions(
   code,
-  { target = globalThis, beforeStatus } = {},
+  { target = globalThis, beforeStatus, onScreenshot } = {},
 ) {
   target[GLOBAL_KEY] = {
     wrap,
@@ -195,6 +222,7 @@ export function withExtensions(
     extendPage,
     installCompat,
     beforeStatus,
+    onScreenshot,
   };
   // Agents write heredocs as CommonJS, where require is simply there.
   target.require ??= createRequire(join(process.cwd(), "script.js"));

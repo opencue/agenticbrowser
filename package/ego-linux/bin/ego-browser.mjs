@@ -1073,11 +1073,15 @@ async function main() {
     // package/ego-v2-ext/src/index.mjs.
     if (harness === HARNESS_V2.href && stdinText !== undefined) {
       const { withExtensions } = await import(V2_EXTENSIONS.href);
+      // Wired here, not in the harness: only this host knows the desktop it runs
+      // on, and the upstream runtime stays a mirror.
+      const { createShotSink } = await import("../src/shot-sink.mjs");
       return await runMain({
         argv: rest,
         // Before the status line is printed, so it never lists the closed tab.
         stdinText: withExtensions(stdinText, {
           beforeStatus: () => shim.closeUnusedStartTabs().catch(() => {}),
+          onScreenshot: createShotSink(),
         }),
       });
     }

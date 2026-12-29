@@ -247,6 +247,16 @@ window. The default TTL is 24 hours. Set `EGO_BROWSER_ARTIFACT_TTL_HOURS` to
 another non-negative number; `0` disables cleanup. Explicit screenshot paths,
 saved downloads, and custom failure-artifact directories are never swept.
 
+### Screenshots in a picture gallery
+
+After a successful `page.screenshot()` the CLI hands the file to `fcc-gallery`
+(from opencue/freeswarm) when it is on `PATH`, with the task space name, the page
+title and viewport width, and the address without query or fragment.
+`EGO_SHOT_SINK` names another command with the same `add` arguments, `off` turns
+it off. It runs detached and cannot fail the screenshot; only reading the page
+title is waited for, at most 500 ms. Without `EGO_SHOT_SINK` it is silent under
+`node --test` and in CI.
+
 Upstream draws this inside the browser's own chrome, replacing the tab strip.
 That is not reachable from outside a Chromium fork — Chrome 137 removed the
 `--load-extension` switch, and the CDP `Extensions` domain answers

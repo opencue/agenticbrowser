@@ -380,6 +380,8 @@ async function runCodexSession(options) {
       env: {
         ...process.env,
         EGO_BROWSER_AGENT_WORKSPACE: options.skillDir,
+        // An eval's screenshots are not for anybody's picture gallery.
+        EGO_SHOT_SINK: "off",
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
