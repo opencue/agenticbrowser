@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -74,7 +74,7 @@ describe("screenshot sink", () => {
       "--title=-rf @x · 375px",
       "--url=https://example.com/cart",
       `--variant=${createHash("sha256").update("?token=secret").digest("hex").slice(0, 12)}`,
-      "/tmp/a.png",
+      resolve("/tmp/a.png"),
     ]);
   });
 
