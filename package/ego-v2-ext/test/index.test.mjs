@@ -175,3 +175,34 @@ describe("v2 extension installer", () => {
     assert.equal(wrap(undefined), undefined);
   });
 });
+
+describe("screenshot hook", () => {
+  it("tells the host after the screenshot, and its failure changes nothing", async () => {
+    class Page {
+      async screenshot() {
+        return "/tmp/shot.png";
+      }
+    }
+    class TaskSpace {
+      constructor() {
+        this.name = "checkout";
+      }
+      page() {
+        return new Page();
+      }
+    }
+    const heard = [];
+    withExtensions("", {
+      onScreenshot: (page, path, more) => {
+        heard.push([path, more.space, more.options]);
+        throw new Error("sink broke");
+      },
+    });
+    const page = extendTask(new TaskSpace()).page("p1");
+    assert.equal(await page.screenshot({ fullPage: true }), "/tmp/shot.png");
+    assert.deepEqual(heard, [
+      ["/tmp/shot.png", "checkout", { fullPage: true }],
+    ]);
+    delete globalThis.__egoV2Ext;
+  });
+});
