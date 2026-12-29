@@ -1,6 +1,18 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  copyFileSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, extname, join, resolve } from "node:path";
 
 import { detachedSpawnOptions } from "./platform.mjs";
 
@@ -13,6 +25,7 @@ import { detachedSpawnOptions } from "./platform.mjs";
 
 const DEFAULT_SINK = "fcc-gallery";
 const INFO_TIMEOUT_MS = 500;
+const LEFTOVER_MS = 60 * 60 * 1000;
 
 function onPath(name, env) {
   for (const dir of (env.PATH ?? "").split(delimiter)) {
@@ -49,13 +62,17 @@ function webAddress(value) {
   try {
     const url = new URL(value);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    return { address: url.origin + url.pathname, host: url.host };
+    // A short hash of the query still tells ?id=1 and ?id=2 apart.
+    const variant = url.search
+      ? createHash("sha256").update(url.search).digest("hex").slice(0, 12)
+      : "";
+    return { address: url.origin + url.pathname, host: url.host, variant };
   } catch {
     return null;
   }
 }
 
-export function sinkArguments({ path, info, space, options, env }) {
+export function sinkArguments({ path, info, space, options, env, consume }) {
   const page = webAddress(info.url);
   let title = clean(info.title) || page?.host || "screenshot";
   // Phone and desktop shots of one page, or two cut-outs, must not replace each other.
@@ -80,8 +97,48 @@ export function sinkArguments({ path, info, space, options, env }) {
     `--group=${clean(space) || "ego-browser"}`,
     `--title=${title}`,
     ...(page ? [`--url=${page.address}`] : []),
+    ...(page?.variant ? [`--variant=${page.variant}`] : []),
+    ...(consume ? ["--consume"] : []),
     resolve(path),
   ];
+}
+
+/**
+ * A private copy of the picture: the agent may delete or overwrite its file
+ * before the detached gallery reads it. A copy and not a hard link, because the
+ * next screenshot to the same path rewrites that file in place. The gallery
+ * deletes the copy; what it never picked up goes after an hour. Null when no
+ * safe folder or copy can be had.
+ */
+function handOver(path, env) {
+  try {
+    // The same rule as fcc-gallery's, which deletes only in this folder.
+    const dir = join(
+      env.TMPDIR || tmpdir(),
+      `fcc-shots-${process.getuid?.() ?? "user"}`,
+    );
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const folder = lstatSync(dir);
+    // In a shared /tmp another user could have made it first.
+    if (!folder.isDirectory()) return null;
+    if (process.getuid && folder.uid !== process.getuid()) return null;
+    if (folder.mode & 0o077) chmodSync(dir, 0o700);
+    for (const name of readdirSync(dir)) {
+      try {
+        const file = join(dir, name);
+        // ctime: when the copy was made, whatever times it took over.
+        if (Date.now() - lstatSync(file).ctimeMs > LEFTOVER_MS)
+          unlinkSync(file);
+      } catch {
+        // Already gone.
+      }
+    }
+    const copy = join(dir, randomUUID() + extname(path));
+    copyFileSync(path, copy, constants.COPYFILE_FICLONE);
+    return copy;
+  } catch {
+    return null;
+  }
 }
 
 /** The page's own words about itself; a busy or closed page just has none. */
@@ -111,12 +168,21 @@ export function createShotSink({
   if (!command) return undefined;
   return async (page, path, { options, space } = {}) => {
     try {
+      // Before the first await, while the file is certainly this screenshot.
+      const copy = handOver(path, env);
       // Read now, while the page still shows what was captured: after the next
       // goto() the picture would get the next page's title.
       const info = (await pageInfo(page, infoTimeoutMs)) ?? {};
       const child = run(
         command,
-        sinkArguments({ path, info, space, options, env }),
+        sinkArguments({
+          path: copy ?? path,
+          consume: Boolean(copy),
+          info,
+          space,
+          options,
+          env,
+        }),
         detachedSpawnOptions({ env }),
       );
       child.on("error", () => {});

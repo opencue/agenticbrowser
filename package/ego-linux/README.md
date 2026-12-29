@@ -251,7 +251,10 @@ saved downloads, and custom failure-artifact directories are never swept.
 
 After a successful `page.screenshot()` the CLI hands the file to `fcc-gallery`
 (from opencue/freeswarm) when it is on `PATH`, with the task space name, the page
-title and viewport width, and the address without query or fragment.
+title and viewport width, and the address without query or fragment (a short
+hash of the query goes along as `--variant`, so two queries stay two pictures).
+It hands over a private copy with `--consume`, so that the file may be deleted or
+overwritten at once; copies nobody picked up go after an hour.
 `EGO_SHOT_SINK` names another command with the same `add` arguments, `off` turns
 it off. It runs detached and cannot fail the screenshot; only reading the page
 title is waited for, at most 500 ms. Without `EGO_SHOT_SINK` it is silent under
