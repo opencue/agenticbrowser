@@ -1,7 +1,7 @@
 {
   "id": "hrj-mcp",
   "name": "HRJ MCP Server dashboard (local)",
-  "domains": ["192.168.8.133", "localhost", "127.0.0.1"],
+  "domains": ["localhost", "127.0.0.1"],
   "notes": ["notes/overview.md"],
   "nodeTools": {},
   "browserTools": {}

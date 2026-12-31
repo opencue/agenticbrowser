@@ -1,7 +1,7 @@
 # HRJ MCP Server dashboard
 
-The local dashboard is served at `http://192.168.8.133:8787/dashboard`
-(server: `/home/hrj/hrj-mcp`, systemd unit `hrj-http`, data `data/hrj.sqlite`).
+The local dashboard is served at `http://localhost:8787/dashboard`
+(server unit `hrj-http`, data `data/hrj.sqlite`).
 It is a LAN-only app with its own password login, **not** a bearer-token gate.
 
 ## Authentication
@@ -31,7 +31,7 @@ It is a LAN-only app with its own password login, **not** a bearer-token gate.
   `index.html`, logo) in memory at startup. After editing any of them, run
   `sudo systemctl restart hrj-http` before testing in the browser; otherwise the
   browser keeps getting the old bundle even with `cache-control: no-cache`.
-- Run `npm test` in `/home/hrj/hrj-mcp` (40 tests) and `node --check
+- Run `npm test` in the server checkout (40 tests) and `node --check
   dist/dashboard/public/app.js` after changes.
 - End-to-end check: open `/dashboard`, submit `admin` in `#hrj-token` if the
   login card is shown, then inspect the DOM text for expected labels. Do not rely
@@ -45,5 +45,5 @@ It is a LAN-only app with its own password login, **not** a bearer-token gate.
 - The server advertises one fixed, non-editable model name: **HRJ 3.5**.
   Client keys are created with one click (no label/name field) and shown once;
   the table shows only a masked key, last-used time, and a revoke button.
-  Endpoint: `http://192.168.8.133:8787/v1`.
+  Endpoint: `http://localhost:8787/v1`.
 - Logs and audits live in the «📜 Audit» tab; approvals stay CLI-only.
