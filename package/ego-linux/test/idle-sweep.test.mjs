@@ -109,7 +109,10 @@ describe("idle task space sweep", () => {
     );
 
     await api.useTaskSpace(2);
-    assert.deepEqual((await storedSpaces()).map((s) => s.id), [2]);
+    assert.deepEqual(
+      (await storedSpaces()).map((s) => s.id),
+      [2],
+    );
     assert.deepEqual(closed, [], "and nothing was closed on the way back in");
   });
 
@@ -121,7 +124,10 @@ describe("idle task space sweep", () => {
     const closed = [];
     const spaces = await selectSpace(fakeCdp(closed), 2);
 
-    assert.deepEqual(spaces.map((s) => s.id), [2]);
+    assert.deepEqual(
+      spaces.map((s) => s.id),
+      [2],
+    );
     assert.deepEqual(closed, [], "the space someone is on is not swept");
   });
 
@@ -183,8 +189,54 @@ describe("idle task space sweep", () => {
     const closed = [];
     const spaces = await selectSpace(fakeCdp(closed), 1);
 
-    assert.deepEqual(spaces.map((s) => s.id), [1, 2]);
+    assert.deepEqual(
+      spaces.map((s) => s.id),
+      [1, 2],
+    );
     assert.deepEqual(closed, [], "nothing is swept when the sweep is disabled");
+  });
+
+  it("closes the spaces it is told to, and keeps track of a tab that stays", async () => {
+    const now = Date.now();
+    const long = now - 5 * MINUTE;
+    await seed(
+      [space(1, "t-live", now), space(2, "t-idle", long), space(3, "t-stuck")],
+      2,
+    );
+
+    const closed = [];
+    const fake = fakeCdp(closed);
+    const cdp = {
+      async call(method, params) {
+        if (
+          method === "Target.getTargetInfo" &&
+          closed.includes(params.targetId) &&
+          params.targetId !== "t-stuck"
+        ) {
+          throw new Error("No target with given id found");
+        }
+        return fake.call(method, params);
+      },
+    };
+    await createTaskSpacesApi(cdp).closeSelectedIdle((all) =>
+      all.filter(({ id }) => id !== 1),
+    );
+
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.deepEqual(closed, ["t-idle", "t-stuck"], "each is tried once");
+    assert.deepEqual(
+      state.spaces.map(({ id, targetIds }) => [id, targetIds]),
+      [
+        [1, ["t-live"]],
+        [3, ["t-stuck"]],
+      ],
+    );
+    assert.ok(state.spaces[1].touchedAt >= now, "tried again a minute later");
+    assert.equal(state.selectedId, null);
+    assert.deepEqual(
+      state.closedSpaces.map(({ name, idleMinutes }) => [name, idleMinutes]),
+      [["space 2", 5]],
+    );
   });
 });
 

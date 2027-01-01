@@ -18,8 +18,13 @@ process.env.XDG_DATA_HOME = join(SANDBOX, "data");
 process.env.EGO_LINUX_PROFILE = join(SANDBOX, "profile");
 
 const { wantsBackgroundInstance } = await import("../src/instance.mjs");
-const { registerRun, unusedLimitMs, watchBackgroundBrowser } =
-  await import("../src/background.mjs");
+const {
+  FINISHED_KEEP_MS,
+  finishedSpaces,
+  registerRun,
+  unusedLimitMs,
+  watchBackgroundBrowser,
+} = await import("../src/background.mjs");
 const { STATE_DIR, TASK_SPACE_FILE } = await import("../src/paths.mjs");
 
 test.after(() => rm(SANDBOX, { recursive: true, force: true }));
@@ -91,6 +96,58 @@ test("the watcher waits for a live run, then closes the spaces and stops", async
   assert.deepEqual(calls, ["spaces", "stop"]);
   assert.deepEqual([...counted], [1], "a finished space does not count");
   await assert.rejects(access(mark), { code: "ENOENT" });
+});
+
+test("only a space that is finished for a minute and out of use is closed", () => {
+  const now = Date.now();
+  const old = now - FINISHED_KEEP_MS;
+  const user = { ownership: "user", touchedAt: old };
+  const closed = finishedSpaces(
+    [
+      { id: 1, ...user },
+      { id: 2, ...user, touchedAt: now - 1000 },
+      { id: 3, ...user, runPids: [process.pid] },
+      { id: 4, ...user, ownership: "agent" },
+      { id: 5, ...user, ownership: "agentDelegatedToUser" },
+      { id: 6, ownership: "user", createdAt: old },
+      { id: 7, ...user, closeAfterMinutes: 10 },
+    ],
+    now,
+  );
+  assert.deepEqual(
+    closed.map(({ id }) => id),
+    [1, 6],
+  );
+});
+
+test("finished spaces are closed while other runs keep the browser busy", async () => {
+  await mkdir(join(STATE_DIR, "runs"), { recursive: true });
+  const finished = { id: 900001, ownership: "user", touchedAt: 1 };
+  const working = { id: 900002, ownership: "agent", touchedAt: 1 };
+  await writeFile(
+    TASK_SPACE_FILE,
+    JSON.stringify({ spaces: [finished, working] }),
+  );
+  const run = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"]);
+  await writeFile(join(STATE_DIR, "runs", String(run.pid)), "");
+
+  const calls = [];
+  const watching = watchBackgroundBrowser({
+    isRunning: async () => true,
+    closeFinished: async () => {
+      calls.push("finished");
+      await writeFile(TASK_SPACE_FILE, JSON.stringify({ spaces: [working] }));
+    },
+    closeSpaces: async () => calls.push("spaces"),
+    stop: async () => calls.push("stop"),
+    pollMs: 20,
+    limitMs: () => 50,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.deepEqual(calls, ["finished"], "once, and the browser stays");
+  run.kill("SIGKILL");
+  await watching;
+  assert.deepEqual(calls, ["finished", "spaces", "stop"]);
 });
 
 test("a run too short for the watcher to see still counts as use", async () => {

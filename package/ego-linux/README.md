@@ -203,8 +203,9 @@ with its own profile and state (`background-profile` in the data directory,
 when the space is created, if that browser is running. Keep the variable set in
 every round of such a task; its space ids start at 900001. The Spaces panel and
 `ego-browser team` do not list these spaces, and nothing can be handed to the user there: use a shared
-space for a login or a captcha. The browser stops 60 seconds after its last
-space is finished, or once its spaces sit unused for `EGO_LINUX_SPACE_IDLE_MIN`.
+space for a login or a captcha. Nobody can see a page kept there either, so a
+finished space is closed a minute later. The browser stops 60 seconds after its
+last space is finished, or once its spaces sit unused for `EGO_LINUX_SPACE_IDLE_MIN`.
 `--stop` and `--cleanup-session` cover it too. Setting `EGO_LINUX_HEADLESS`,
 `EGO_LINUX_PROFILE` or `EGO_LINUX_CDP_URL` turns this off.
 

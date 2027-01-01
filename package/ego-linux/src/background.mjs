@@ -86,17 +86,40 @@ async function liveRuns() {
   return live;
 }
 
-/**
- * Spaces an agent may still return to. finish() leaves an isolated space's last
- * tab to the user; nobody can see it here, so that space counts as finished.
- */
-async function openSpaces() {
+async function readSpaces() {
   try {
     const { spaces } = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
-    return spaces.filter((s) => s.ownership !== "user" || s.closeAfterMinutes);
+    return spaces.filter(Boolean);
   } catch {
     return [];
   }
+}
+
+/** Spaces an agent may still return to, and those with a lifetime of their own. */
+async function openSpaces() {
+  return (await readSpaces()).filter(
+    (space) => space.ownership !== "user" || space.closeAfterMinutes,
+  );
+}
+
+/** How long a finished space stays, for an agent that claims it once more. */
+export const FINISHED_KEEP_MS = 60_000;
+
+/**
+ * finish() leaves an isolated space's last tab to the user, whom this browser
+ * never shows it to. With agents working all day the browser itself is not
+ * stopped either, so without this every finished space kept its page running.
+ */
+export function finishedSpaces(spaces, now = Date.now()) {
+  return spaces.filter(
+    (space) =>
+      space.ownership === "user" &&
+      // Its own lifetime goes through the sweep that looks at the page first.
+      !space.closeAfterMinutes &&
+      now - (space.touchedAt ?? space.createdAt ?? 0) >= FINISHED_KEEP_MS &&
+      // The run that finished it may still claim it back.
+      !(space.runPids || []).some((pid) => processIsAlive(pid)),
+  );
 }
 
 /**
@@ -113,6 +136,7 @@ export function unusedLimitMs(spaces, env = process.env) {
 /** The watcher process: returns once the browser is stopped or gone. */
 export async function watchBackgroundBrowser({
   isRunning,
+  closeFinished = async () => {},
   closeSpaces,
   stop,
   pollMs = 10_000,
@@ -146,5 +170,9 @@ export async function watchBackgroundBrowser({
       return true;
     });
     if (done) return;
+    // Not under the lock: a run that starts meanwhile need not wait for this.
+    if (finishedSpaces(await readSpaces()).length > 0 && (await isRunning())) {
+      await closeFinished().catch(() => {});
+    }
   }
 }
