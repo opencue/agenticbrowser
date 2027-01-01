@@ -191,9 +191,9 @@ Ego from its desktop icon or `ego-browser --open`; agent presentation requests
 will not raise it. Reopening Ego reuses an existing browser tab even when the
 selected Task Space has none. A single placeholder is created only if there is
 no tab to show. Minimize the window rather
-than closing it to let agents keep testing while you work elsewhere. If the
-last window was closed, creating a regular agent tab fails instead of opening a
-window automatically. Removing the file restores the default tab behavior for
+than closing it to let agents keep testing while you work elsewhere. If no
+window is open, the first agent tab opens in a minimized one, which takes no
+focus and covers nothing. Removing the file restores the default tab behavior for
 new agent connections.
 
 A script run with `EGO_LINUX_TASK_SPACE_STORAGE=isolated` (or `isolated-sync`)

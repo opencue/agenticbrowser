@@ -150,7 +150,12 @@ function abortError() {
 
 export async function connectCdp(
   wsUrl,
-  { nativeDesktopViewport = false, visibleOnDemand = false } = {},
+  {
+    nativeDesktopViewport = false,
+    visibleOnDemand = false,
+    // With no window at all, open the agent's tab in a minimized one.
+    minimizedFirstWindow = false,
+  } = {},
 ) {
   const socket = new WebSocket(wsUrl);
   socket.binaryType = "arraybuffer";
@@ -775,6 +780,19 @@ export async function connectCdp(
         try {
           return await sendOnce();
         } catch (error) {
+          // Nothing comes up over the user's work, and the tab is there when
+          // they open the window. An isolated space is left to fail below.
+          if (
+            needsOpenWindow &&
+            minimizedFirstWindow &&
+            !params.browserContextId &&
+            params.newWindow === false &&
+            /no browser is open/i.test(String(error?.message))
+          ) {
+            params = { ...params, newWindow: true, windowState: "minimized" };
+            attempt -= 1;
+            continue;
+          }
           // The shared-profile advice cannot help here: an isolated space's
           // tabs need a window of their own, which --open never creates.
           if (

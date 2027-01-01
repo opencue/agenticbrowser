@@ -69,6 +69,7 @@ export async function createEgoShim({
   const cdp = await connectCdp(wsUrl, {
     nativeDesktopViewport: !runningHeadless,
     visibleOnDemand: manualWindows,
+    minimizedFirstWindow: manualWindows,
   });
 
   // Agent selection is private to this CDP connection. A person may be working

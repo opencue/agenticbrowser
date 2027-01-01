@@ -1,0 +1,49 @@
+/**
+ * page.goto() carries on when only the page's extras are still loading.
+ *
+ * By default v2 waits for `load`, and throws after 15 s when an image, a font
+ * or a long request holds that event back. The script then stops on a page that
+ * was there to read: most navigation timeouts of agents were this one. Once the
+ * page's own scripts have run (DOMContentLoaded is over) the call returns and
+ * says so on stderr. A caller that names `waitUntil` still gets the error.
+ */
+const SCRIPTS_RAN =
+  "(performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd ?? 0) > 0";
+
+export function installSlowLoad(
+  proto,
+  note = (text) => process.stderr.write(text),
+) {
+  const goto = proto.goto;
+  if (typeof goto !== "function") return;
+  Object.defineProperty(proto, "goto", {
+    value: async function (...args) {
+      try {
+        return await goto.apply(this, args);
+      } catch (error) {
+        if (
+          args[1]?.waitUntil !== undefined ||
+          error?.code !== "EGO_NAVIGATION_TIMEOUT" ||
+          !error.committed ||
+          error.stopped
+        ) {
+          throw error;
+        }
+        try {
+          await this.waitForFunction(SCRIPTS_RAN, undefined, { timeout: 2000 });
+        } catch {
+          throw error;
+        }
+        note(
+          `ego-browser: ${error.url ?? args[0]} is usable but still loading after ` +
+            `${error.timeoutMs} ms; page.goto() carried on. Wait for what you need ` +
+            `with page.waitForSelector(), or pass { waitUntil: "load" } to insist.\n`,
+        );
+        return {};
+      }
+    },
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
