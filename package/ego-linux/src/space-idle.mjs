@@ -81,7 +81,7 @@ export function pageActivity(doc = document, late = false) {
         late &&
         el.value &&
         el.matches(
-          "textarea,input:is(:not([type]),[type=text],[type=email],[type=tel],[type=url],[type=number],[type=search])",
+          "textarea,input:is(:not([type]),[type=text],[type=email],[type=tel],[type=url],[type=number],[type=search],[type=password],[type=date],[type=time],[type=datetime-local])",
         )
       ) {
         win[key].edited.add(el);

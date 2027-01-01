@@ -726,9 +726,9 @@ export function createTaskSpacesApi(
     return Promise.all([...ids].map((id) => evaluateInTarget(id, expression)));
   }
 
-  // `force`: the background browser is about to stop. Nobody can type there, so a
-  // page past its time goes without being asked.
-  async function pruneIdle(state, background = false, force = false) {
+  // In the background browser nobody can type or watch: a page past its time goes
+  // without being asked.
+  async function pruneIdle(state, background = false) {
     if (!IDLE_AFTER_MS) return false;
     const now = Date.now();
     // Stamping is itself a state change worth persisting: drop it and every run
@@ -743,7 +743,7 @@ export function createTaskSpacesApi(
       if (minutes && space.runPids?.some((pid) => processIsAlive(pid))) {
         return false;
       }
-      if (minutes && !force && space.inspectAfter > now) return false;
+      if (minutes && !background && space.inspectAfter > now) return false;
       // Only explicitly timed spaces track owner activity after handoff.
       if (
         !minutes &&
@@ -768,7 +768,7 @@ export function createTaskSpacesApi(
     // Inspect in parallel so a single hung renderer bounds the lock delay.
     const safe = await Promise.all(
       candidates.map(async (space) => {
-        if (!space.closeAfterMinutes || force) return true;
+        if (!space.closeAfterMinutes || background) return true;
         const tabs = await inspectActivity(space, true);
         const windowed = await hasWindow();
         let busy = false;
@@ -2283,7 +2283,7 @@ export function createTaskSpacesApi(
     /** The background watcher may stop the browser only when nothing remains. */
     async closeAllIdle({ all = true } = {}) {
       return withStateLock(async (state) => {
-        await pruneIdle(state, true, all);
+        await pruneIdle(state, true);
         if (all) {
           const ordinary = state.spaces.filter(
             (space) => !space.closeAfterMinutes,

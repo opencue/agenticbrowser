@@ -215,8 +215,8 @@ Use `createTaskSpace(name, { closeAfterMinutes: 5 })` or
 `await task.handOff({ closeAfterMinutes: 5 })` for a temporary result.
 The next idle sweep after the deadline can close even a kept result. Agent use,
 clicks, keys, the mouse wheel and foreground viewing restart the clock. Edited forms,
-playing media and unreadable frames keep the space open, except in the background
-browser when it stops: nobody can type there. Shared spaces are swept
+playing media, unreadable frames and a prefilled field on a page opened after the
+handoff keep the space open, except in the background browser: nobody can type there. Shared spaces are swept
 when another space is selected. `EGO_LINUX_SPACE_IDLE_MIN=0` disables idle cleanup.
 
 Linux admits three headless scripts per user by default. Set

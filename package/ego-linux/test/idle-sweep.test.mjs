@@ -288,17 +288,20 @@ describe("per-space idle windows", () => {
     assert.deepEqual(closed, []);
   });
 
-  it("keeps busy or unreadable pages even at background shutdown", async (t) => {
-    const { closed, cdp, timed } = fixture(t);
-    await seed([timed], timed.id);
+  it("keeps busy pages where a person can type, not in the background", async (t) => {
+    const { now, closed, cdp, timed, live } = fixture(t);
     cdp.activity.busy = true;
-    const api = createTaskSpacesApi(cdp);
-    assert.equal(await api.closeAllIdle({ all: false }), false);
-    cdp.activity = undefined;
-    assert.equal(await api.closeAllIdle({ all: false }), false);
+    await seed([live, timed]);
+    await selectSpace(cdp, 1);
     assert.deepEqual(closed, []);
-    // Unused for the whole limit, and nobody can type there: it goes.
-    assert.equal(await api.closeAllIdle(), true);
+
+    // The same page in the background browser: gone at its own time, not before.
+    const api = createTaskSpacesApi(cdp);
+    await seed([{ ...timed, touchedAt: now - MINUTE }]);
+    assert.equal(await api.closeAllIdle(), false);
+    assert.deepEqual(closed, []);
+    await seed([timed]);
+    assert.equal(await api.closeAllIdle({ all: false }), true);
     assert.deepEqual(closed, ["t-idle"]);
   });
 
