@@ -7,8 +7,24 @@
  * page's own scripts have run (DOMContentLoaded is over) the call returns and
  * says so on stderr. A caller that names `waitUntil` still gets the error.
  */
-const SCRIPTS_RAN =
-  "(performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd ?? 0) > 0";
+const STATE = `({
+  url: location.href,
+  ready: (performance.getEntriesByType("navigation")[0]?.domContentLoadedEventEnd ?? 0) > 0,
+})`;
+
+/** Asked once and briefly; `url` tells whether another navigation came between. */
+async function scriptsRan(page, url) {
+  try {
+    const { result } = await page.cdp(
+      "Runtime.evaluate",
+      { expression: STATE, returnByValue: true, timeout: 200 },
+      { timeout: 500 },
+    );
+    return result?.value?.ready === true && result.value.url === url;
+  } catch {
+    return false;
+  }
+}
 
 /** Only the origin: a login callback carries secrets in the rest of its URL. */
 const originOf = (url) =>
@@ -35,9 +51,7 @@ export function installSlowLoad(
         ) {
           throw error;
         }
-        // Asked once: waiting here would stretch the caller's timeout.
-        const ready = await this.evaluate(SCRIPTS_RAN).catch(() => false);
-        if (ready !== true) throw error;
+        if (!(await scriptsRan(this, error.url))) throw error;
         note(
           `ego-browser: ${originOf(error.url ?? args[0])} is usable but still loading after ` +
             `${error.timeoutMs} ms; page.goto() carried on. Wait for what you need ` +

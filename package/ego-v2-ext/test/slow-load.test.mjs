@@ -14,14 +14,17 @@ const late = (details) =>
     ...details,
   });
 
-function slowPage(error, evaluate = async () => true) {
+const SLOW = "https://slow.test/callback?code=secret";
+const answers = (value) => async () => ({ result: { value } });
+
+function slowPage(error, cdp = answers({ url: SLOW, ready: true })) {
   const notes = [];
   class FakePage {
     async goto() {
       if (error) throw error;
       return { popups: [] };
     }
-    evaluate = evaluate;
+    cdp = cdp;
   }
   installSlowLoad(FakePage.prototype, (text) => notes.push(text));
   return { page: new FakePage(), notes };
@@ -42,8 +45,8 @@ test("a normal navigation keeps its receipt and says nothing", async () => {
 });
 
 test("every other failure is still an error", async () => {
-  const fails = async (error, evaluate, options) => {
-    const { page, notes } = slowPage(error, evaluate);
+  const fails = async (error, cdp, options) => {
+    const { page, notes } = slowPage(error, cdp);
     await assert.rejects(page.goto("https://slow.test/", options), error);
     assert.deepEqual(notes, []);
   };
@@ -53,7 +56,9 @@ test("every other failure is still an error", async () => {
   await fails(new Error("net::ERR_FAILED"));
   await fails(late(), undefined, { waitUntil: "load" });
   // Parsed, but its own scripts are still on their way: nothing to read yet.
-  await fails(late(), async () => false);
+  await fails(late(), answers({ url: SLOW, ready: false }));
+  // Another navigation took the page meanwhile.
+  await fails(late(), answers({ url: "https://other.test/", ready: true }));
   await fails(late(), async () => {
     throw new Error("the page does not answer");
   });
