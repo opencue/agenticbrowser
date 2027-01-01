@@ -32,9 +32,33 @@ const PAGE = `<!doctype html><meta name="viewport" content="width=device-width">
   setTimeout(() => { room.innerHTML = '<div id="part"></div>' }, 300);
 }).observe(room)</script>`;
 
-const server = createServer((_, answer) => {
-  answer.setHeader("content-type", "text/html");
-  answer.end(PAGE);
+// A box that goes from 0 to 200 px in 10 s, once the page lets it; green when
+// the page reads that a light theme is saved. Its CSP allows no inline style.
+const MOVING = (extra) => `<!doctype html><link rel="stylesheet" href="/css">
+<div id="part"><div id="box"></div>${extra}</div><script src="/js"></script>`;
+const CSS = `body{margin:0}#part{position:relative;width:300px;height:160px;background:#fff}
+#box{width:20px;height:20px;background:#00f;animation:go 10s linear both paused}
+.go #box{animation-play-state:running}.light #part{background:#0f0}
+#new{position:absolute;left:200px;top:100px;width:32px;height:32px;background:#000}
+@keyframes go{from{margin-left:0}to{margin-left:200px}}`;
+const JS = `if (localStorage.getItem("theme") === "light") document.body.className = "light";
+localStorage.setItem("theme", localStorage.getItem("theme") ?? "dark");
+setTimeout(() => document.body.classList.add("go"), 300)`;
+
+const FILES = {
+  "/": ["text/html", PAGE],
+  "/moving": ["text/html", MOVING("")],
+  "/moving-new": ["text/html", MOVING('<div id="new"></div>')],
+  "/css": ["text/css", CSS],
+  "/js": ["text/javascript", JS],
+};
+const server = createServer((request, answer) => {
+  const [type, body] = FILES[request.url] ?? ["text/plain", ""];
+  answer.setHeader("content-type", type);
+  if (request.url.startsWith("/moving")) {
+    answer.setHeader("content-security-policy", "default-src 'self'");
+  }
+  answer.end(body);
 });
 
 const run = (args, input = "") =>
@@ -96,4 +120,40 @@ test("a part that loads on scroll is pictured at each size, without the bar over
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [375, 400]);
   assert.deepEqual(red, [0, 0]);
   assert.deepEqual(after, { bar: "visible", y: 0 });
+});
+
+test("a moment, a saved choice and a comparison", async () => {
+  const at = `http://127.0.0.1:${server.address().port}`;
+  const out = await run(
+    ["nodejs"],
+    `await taskSpaces.run("moments", async () => {
+      const dir = ${JSON.stringify(SANDBOX)};
+      const pixels = (path, points) => page.evaluate(\`(async () => {
+        const bytes = Uint8Array.from(atob("\${require("node:fs").readFileSync(path, "base64")}"), (c) => c.charCodeAt(0));
+        const img = await createImageBitmap(new Blob([bytes]));
+        const at = new OffscreenCanvas(img.width, img.height).getContext("2d"); at.drawImage(img, 0, 0);
+        return \${JSON.stringify(points)}.map(([x, y]) => [...at.getImageData(x, y, 1, 1).data].slice(0, 3).join());
+      })()\`);
+      await page.goto("${at}/moving");
+      const [half] = await page.shots({ selector: "#part", sizes: ["desktop"], moment: 5000, dir: dir + "/half" });
+      const box = await pixels(half.path, [[98, 10], [110, 10], [122, 10]]);
+      const goesOn = await page.evaluate("document.querySelector('#box').getAnimations()[0].playState");
+      const [light] = await page.shots({ selector: "#part", sizes: ["phone"], saved: { theme: "light" }, dir: dir + "/light" });
+      const [back] = await pixels(light.path, [[150, 120]]);
+      const theme = await page.evaluate("[localStorage.getItem('theme'), document.body.className.includes('light')].join()");
+      const [same] = await page.compareShots({ before: "${at}/moving", after: "${at}/moving", selector: "#part", sizes: ["phone"], moment: 2000, dir: dir + "/same" });
+      const [other] = await page.compareShots({ before: "${at}/moving", after: "${at}/moving-new", selector: "#part", sizes: ["phone"], moment: 2000, dir: dir + "/other" });
+      console.log("RESULT " + JSON.stringify({ box, goesOn, back, theme, same: same.areas, other: other.areas, width: other.width }));
+    }, { keep: false })`,
+  );
+  const result = JSON.parse(out.match(/^RESULT (.*)$/m)[1]);
+  assert.deepEqual(result, {
+    box: ["255,255,255", "0,0,255", "255,255,255"],
+    goesOn: "running",
+    back: "0,255,0",
+    theme: "dark,false",
+    same: [],
+    other: [{ x: 192, y: 96, width: 48, height: 48 }],
+    width: 300 * 2 + 24 * 3,
+  });
 });

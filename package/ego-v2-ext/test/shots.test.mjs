@@ -4,8 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { readCompareOptions } from "../src/compare-shots.mjs";
 import { installShots, readOptions } from "../src/shots.mjs";
 import { installViewport } from "../src/viewport.mjs";
+
+/** The step that a piece of page code asks for, such as "settle". */
+const step = (code) => /\)\(\)\)\.(\w+)\(/.exec(code)?.[1];
 
 test("sizes have names, and a phone is a mobile page", () => {
   const { sizes } = readOptions({});
@@ -36,6 +40,10 @@ test("what cannot be meant is refused before the page is touched", () => {
     [{ dismiss: "No" }, /list of button names/],
     [{ dir: "shots" }, /absolute/],
     [{ timeout: 0 }, /milliseconds/],
+    [{ moment: -1 }, /moment/],
+    [{ saved: "dark" }, /saved is/],
+    [{ saved: { theme: 1 } }, /saved is/],
+    [{ saved: { theme: "dark" }, reload: false }, /needs reload/],
   ]) {
     assert.throws(() => readOptions(options), message);
   }
@@ -49,7 +57,7 @@ test("the page gets its size and its sleep back after a failure", async () => {
         return { width: 390, height: 844, zoom: 1, x: 0, y: 40 };
       }
       if (code === "devicePixelRatio") return 1;
-      if (code.includes("scrollIntoView")) return null;
+      if (step(code) === "settle") return null;
       return true;
     }
     async cdp(method, params) {
@@ -60,7 +68,7 @@ test("the page gets its size and its sleep back after a failure", async () => {
   installShots(FakePage.prototype, (proto, name, fn) => (proto[name] = fn));
   await assert.rejects(
     new FakePage().shots({ selector: "#a", sizes: ["desktop"] }),
-    /left the page/,
+    /does not stand still/,
   );
   const methods = sent.map(([method]) => method);
   assert.ok(methods.includes("Emulation.clearDeviceMetricsOverride"));
@@ -81,7 +89,7 @@ test("on a site the owner has zoomed, size and clip are in screen pixels", async
         return { width: 1665, height: 987, zoom: 1.5, x: 0, y: 0 };
       }
       if (code === "devicePixelRatio") return 1.5;
-      if (code.includes("scrollIntoView")) {
+      if (["settle", "ready", "where"].includes(step(code))) {
         return { clip: { x: 10, y: 20, width: 100, height: 40 }, tall: false };
       }
       return true;
@@ -134,7 +142,7 @@ test("a viewport of the agent's own comes back as it was", async (t) => {
         return { width, height, zoom: dpr, x: 0, y: 0 };
       }
       if (code === "devicePixelRatio") return dpr;
-      if (code.includes("scrollIntoView")) {
+      if (["settle", "ready", "where"].includes(step(code))) {
         return { clip: { x: 0, y: 0, width: 9, height: 9 }, tall: false };
       }
       return true;
@@ -168,4 +176,55 @@ test("a viewport of the agent's own comes back as it was", async (t) => {
   await page.cdp("Emulation.setDeviceMetricsOverride", phone);
   await page.shots({ selector: "#a", dir });
   assert.deepEqual(page.last, phone);
+});
+
+test("what is pretended to be saved takes a reload, and another one after it", async (t) => {
+  assert.equal(readOptions({ saved: { theme: "light" } }).reload, true);
+  const dir = await mkdtemp(join(tmpdir(), "ego-shots-unit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sent = [];
+  class FakePage {
+    async evaluate(code) {
+      if (code.startsWith("({ width")) {
+        return { width: 900, height: 900, zoom: 1, x: 0, y: 0 };
+      }
+      if (code === "devicePixelRatio") return 1;
+      return { clip: { x: 0, y: 0, width: 9, height: 9 }, tall: false };
+    }
+    async reload() {
+      sent.push("reload");
+    }
+    async cdp(method) {
+      sent.push(method);
+      return { data: "", identifier: "7" };
+    }
+  }
+  installShots(FakePage.prototype, (proto, name, fn) => (proto[name] = fn));
+  await new FakePage().shots({
+    saved: { theme: "light" },
+    sizes: ["phone"],
+    dir,
+  });
+  assert.deepEqual(
+    sent.filter((name) => /reload|Script|capture/.test(name)),
+    [
+      "Page.addScriptToEvaluateOnNewDocument",
+      "reload",
+      "Page.captureScreenshot",
+      "Page.removeScriptToEvaluateOnNewDocument",
+      "reload",
+    ],
+  );
+});
+
+test("a comparison takes two full addresses and two labels", () => {
+  const urls = { before: "https://a.test/", after: "https://b.test/" };
+  for (const [options, message] of [
+    [{ before: "https://a.test/" }, /after is a full address/],
+    [{ ...urls, after: "/new" }, /after is a full address/],
+    [{ ...urls, labels: ["one"] }, /two texts/],
+    [{ ...urls, sizes: ["watch"] }, /no size/],
+  ]) {
+    assert.throws(() => readCompareOptions(options), message);
+  }
 });

@@ -301,6 +301,7 @@ Spaces whose tabs you close by hand are reconciled away on the next call.
 On top of upstream's v2 API the port adds Playwright-style locators
 (`page.getByRole(...)`, `page.locator(...)`), `page.fastObserve()` /
 `fastAct()`, `page.shots()` (one part of a page at phone and desktop size),
+`page.compareShots()` (two addresses side by side, changes framed),
 `page.debug()`, `task.requestUserAction()`,
 `task.loginPreflight()` / `handleChallenge()`, `page.waitForRequest()` /
 `waitForResponse()`, `page.screencast` and `page.trace()`. See
