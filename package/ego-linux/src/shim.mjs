@@ -10,6 +10,7 @@ import { isBackgroundInstance } from "./instance.mjs";
 import { visibleOnDemand } from "./low-memory.mjs";
 import { createTabsApi } from "./tabs.mjs";
 import { createSnapshotApi } from "./snapshot.mjs";
+import { currentCloseMinutes } from "./space-idle.mjs";
 import { createTaskSpacesApi } from "./task-spaces.mjs";
 import { createCursorApi } from "./cursor.mjs";
 import { createWindowFit } from "./window-fit.mjs";
@@ -46,6 +47,7 @@ export async function createEgoShim({
   // v2 waits for a new space's default tab; v1 keeps spaces targetless until
   // their first navigation.
   defaultSpaceTab = false,
+  beforeRun,
 } = {}) {
   const startupFocus = headless ? null : await captureDesktopFocus();
   const {
@@ -55,6 +57,9 @@ export async function createEgoShim({
     launched,
     headless: runningHeadless = headless,
   } = await ensureBrowser({ headless, lowMemory });
+  if (!process.env.EGO_LINUX_CDP_URL) {
+    await beforeRun?.({ headless: runningHeadless });
+  }
   const desktopFocus = createDesktopFocusGuard({
     browserPid: pid,
     getActiveWindow: runningHeadless
@@ -70,6 +75,12 @@ export async function createEgoShim({
     nativeDesktopViewport: !runningHeadless,
     visibleOnDemand: manualWindows,
   });
+
+  // External endpoints have no managed launch record to tell us their mode.
+  if (beforeRun && process.env.EGO_LINUX_CDP_URL) {
+    const { userAgent } = await cdp.call("Browser.getVersion");
+    await beforeRun({ headless: /headless/i.test(userAgent) });
+  }
 
   // Agent selection is private to this CDP connection. A person may be working
   // in any other task-space tab — not only the Spaces overview — while several
@@ -222,14 +233,17 @@ export async function createEgoShim({
     // The v2 harness waits for a new space's single default tab (the native app
     // opens one); with defaultSpaceTab the space gets an about:blank tab right
     // away instead of staying targetless until the first navigation.
-    async createTaskSpace(name, profileId) {
+    async createTaskSpace(name, profileId, options) {
       if (profileId !== undefined && profileId !== AGENT_PROFILE_ID) {
         return {
           error: `unknown profile id ${JSON.stringify(profileId)}; this port has only "${AGENT_PROFILE_ID}"`,
           error_code: "EGO_PROFILE_NOT_FOUND",
         };
       }
-      const result = await taskSpaces.createTaskSpace(name);
+      const result = await taskSpaces.createTaskSpace(
+        name,
+        options ?? { closeAfterMinutes: currentCloseMinutes() },
+      );
       if (defaultSpaceTab && !result?.error) {
         await taskSpaces.createTabInSelectedSpace(tabs, "about:blank", {
           startTab: true,
@@ -248,8 +262,11 @@ export async function createEgoShim({
     claimTaskSpace: taskSpaces.claimTaskSpace,
     // Handing a space back to the user drops the agent overlay, and taking it
     // over brings it back — the same signal the native app's Space overlay gives.
-    async handOffTaskSpace(id) {
-      const result = await taskSpaces.handOffTaskSpace(id);
+    async handOffTaskSpace(id, options) {
+      const result = await taskSpaces.handOffTaskSpace(
+        id,
+        options ?? { closeAfterMinutes: currentCloseMinutes() },
+      );
       cursor.hide();
       return result;
     },

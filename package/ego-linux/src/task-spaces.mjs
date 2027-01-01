@@ -9,6 +9,7 @@ import { acquireDirectoryLock } from "./launch-lock.mjs";
 import { isBackgroundInstance, wantsIsolatedStorage } from "./instance.mjs";
 import { visibleOnDemand } from "./low-memory.mjs";
 import { STATE_DIR, TASK_SPACE_FILE } from "./paths.mjs";
+import { closeMinutes, pageActivity } from "./space-idle.mjs";
 import { processIsAlive } from "./platform.mjs";
 import {
   ensurePrivateStateDir,
@@ -638,6 +639,8 @@ export function createTaskSpacesApi(
       if (space.id === effectiveSelectedId(state)) return false;
       if (space.ownership !== "agent" || space.createdBy !== "agent")
         return false;
+      // Explicit lifetimes go through the guarded idle sweep, even on blank tabs.
+      if (space.closeAfterMinutes) return false;
       // Ever held a real page => not abandoned, only between pages.
       if (space.lastContentAt) return false;
       const lastUse = space.touchedAt || space.createdAt;
@@ -708,22 +711,40 @@ export function createTaskSpacesApi(
       ? IDLE_MINUTES * 60000
       : 0;
 
-  async function pruneIdle(state) {
+  async function inspectActivity(space) {
+    const ids = new Set(space.targetIds);
+    // Disposing an isolated context closes even windows opened since the
+    // last list. Include those pages in the safety check too.
+    if (space.browserContextId) {
+      const live = await livePageTargets().catch(() => null);
+      if (!live) return [undefined];
+      for (const [id, target] of live) {
+        if (target.browserContextId === space.browserContextId) ids.add(id);
+      }
+    }
+    const expression = `(${pageActivity})()`;
+    return Promise.all([...ids].map((id) => evaluateInTarget(id, expression)));
+  }
+
+  async function pruneIdle(state, background = false) {
     if (!IDLE_AFTER_MS) return false;
     const now = Date.now();
     // Stamping is itself a state change worth persisting: drop it and every run
     // would re-stamp from scratch, so nothing would ever reach the threshold.
     let stamped = false;
-    const doomed = state.spaces.filter((space) => {
-      if (space.id === effectiveSelectedId(state)) return false;
-      // touchedAt only moves when an API call names the space, and nothing a
-      // person does at the keyboard produces one. A space handed over for a
-      // login or a captcha, or completed with keep: true — which exists purely
-      // to say "leave this page open" — would therefore go idle while it is
-      // being used, and get closed out from under them.
+    const candidates = state.spaces.filter((space) => {
+      const minutes = space.closeAfterMinutes;
+      // The background watcher holds the run lock and has confirmed no live runs.
+      if (background ? !minutes : space.id === effectiveSelectedId(state)) {
+        return false;
+      }
+      if (minutes && space.runPids?.some((pid) => processIsAlive(pid))) {
+        return false;
+      }
+      // Only explicitly timed spaces track owner activity after handoff.
       if (
-        space.ownership === "user" ||
-        space.ownership === "agentDelegatedToUser"
+        !minutes &&
+        (space.ownership === "user" || space.ownership === "agentDelegatedToUser")
       ) {
         return false;
       }
@@ -736,8 +757,32 @@ export function createTaskSpacesApi(
         stamped = true;
         return false;
       }
-      return now - space.touchedAt >= IDLE_AFTER_MS;
+      return now - space.touchedAt >= (minutes ? minutes * 60000 : IDLE_AFTER_MS);
     });
+    // Inspect in parallel so a single hung renderer bounds the lock delay.
+    const safe = await Promise.all(candidates.map(async (space) => {
+      if (!space.closeAfterMinutes) return true;
+      const tabs = await inspectActivity(space);
+      const windowed = await hasWindow();
+      let busy = false;
+      for (const tab of tabs) {
+        if (
+          !Number.isFinite(tab?.at) ||
+          tab.busy !== false ||
+          typeof tab.visible !== "boolean"
+        ) {
+          busy = true;
+          continue;
+        }
+        const at = windowed && tab.visible ? now : Math.min(now, tab.at);
+        if (at > space.touchedAt) {
+          space.touchedAt = at;
+          stamped = true;
+        }
+      }
+      return !busy && now - space.touchedAt >= space.closeAfterMinutes * 60000;
+    }));
+    const doomed = candidates.filter((_, i) => safe[i]);
     if (doomed.length === 0) return stamped;
     await closeIdle(state, doomed, now);
     return true;
@@ -764,6 +809,7 @@ export function createTaskSpacesApi(
 
     const gone = new Set(doomed.map((space) => space.id));
     state.spaces = state.spaces.filter((space) => !gone.has(space.id));
+    if (gone.has(state.selectedId)) state.selectedId = null;
   }
 
   /** Live tabs opened by an agent-owned space's pages that no space tracks yet. */
@@ -1548,7 +1594,8 @@ export function createTaskSpacesApi(
       });
     },
 
-    async createTaskSpace(name) {
+    async createTaskSpace(name, { closeAfterMinutes } = {}) {
+      closeMinutes(closeAfterMinutes);
       return withStateLock(async (state) => {
         const identity = agentIdentity();
         const wantedName = String(name ?? `task ${state.nextId}`);
@@ -1563,6 +1610,7 @@ export function createTaskSpacesApi(
           id: state.nextId,
           taskId: state.nextId,
           name: wantedName,
+          ...(closeAfterMinutes && { closeAfterMinutes }),
           createdAt: Date.now(),
           touchedAt: Date.now(),
           ownership: "agent",
@@ -1623,6 +1671,7 @@ export function createTaskSpacesApi(
         const doomed = state.spaces.filter((space) => {
           if (!createdSpaceIds.has(space.id)) return false;
           if (space.ownership !== "agent" || space.lastContentAt) return false;
+          if (space.closeAfterMinutes && space.targetIds?.length) return false;
           const ids = space.targetIds || [];
           if (ids.length === 0) return space.pendingFirstTab === true;
           const tabs = ids.map((id) => live.get(id)).filter(Boolean);
@@ -1788,14 +1837,17 @@ export function createTaskSpacesApi(
       });
     },
 
-    async handOffTaskSpace(id) {
+    async handOffTaskSpace(id, { closeAfterMinutes } = {}) {
+      closeMinutes(closeAfterMinutes);
       return withStateLock(async (state) => {
         const space = await requireSpace(state, id, "handOffTaskSpace");
+        if (closeAfterMinutes) space.closeAfterMinutes = closeAfterMinutes;
         // Availability is checked before ownership moves; this never focuses or
         // raises the managed browser over the user's current application.
         const presentation = await presentSpace(space);
         space.ownership = "agentDelegatedToUser";
         delete space.pausedBy;
+        if (space.closeAfterMinutes) await inspectActivity(space);
         // Whatever is open now is what the user was asked to look at.
         delete space.popups;
         await writeState(state);
@@ -1875,6 +1927,7 @@ export function createTaskSpacesApi(
         // `keep: true` leaves a page for the user without taking application focus.
         const presentation = await presentSpace(space);
         space.ownership = "user";
+        if (space.closeAfterMinutes) await inspectActivity(space);
         delete space.pausedBy;
         delete space.popups;
         await writeState(state);
@@ -2142,6 +2195,10 @@ export function createTaskSpacesApi(
           for (const space of state.spaces) {
             if (!space.runPids?.includes(process.pid)) continue;
             space.runPids = space.runPids.filter((pid) => pid !== process.pid);
+            if (space.closeAfterMinutes) {
+              space.touchedAt = Date.now();
+              if (space.ownership === "agent") await inspectActivity(space);
+            }
           }
           await writeState(state);
         }
@@ -2207,11 +2264,16 @@ export function createTaskSpacesApi(
       });
     },
 
-    /** Close every space as idle, before their unused browser is stopped. */
-    async closeAllIdle() {
+    /** The background watcher may stop the browser only when nothing remains. */
+    async closeAllIdle({ all = true } = {}) {
       return withStateLock(async (state) => {
-        await closeIdle(state, [...state.spaces], Date.now());
+        await pruneIdle(state, true);
+        if (all) {
+          const ordinary = state.spaces.filter((space) => !space.closeAfterMinutes);
+          await closeIdle(state, ordinary, Date.now());
+        }
         await writeState(state);
+        return state.spaces.length === 0;
       });
     },
 

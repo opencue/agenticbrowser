@@ -1256,3 +1256,21 @@ export async function openInDefaultBrowser(
     });
   });
 }
+
+// Linux abstract Unix sockets disappear with the last open descriptor, even
+// on SIGKILL. All profiles of one user share the same headless work budget.
+export const runQueuePrefix =
+  process.platform === "linux" ? `ego-runs-${process.getuid()}-` : null;
+
+export async function activeRunTickets(prefix) {
+  const sockets = await readFile("/proc/net/unix", "utf8");
+  const tickets = [];
+  for (const line of sockets.split("\n")) {
+    if (!line.includes("@" + prefix)) continue;
+    const name = line.trim().split(/\s+/)[7];
+    if (!name?.startsWith("@" + prefix)) continue;
+    const ticket = name.slice(prefix.length + 1);
+    if (/^\d+$/.test(ticket)) tickets.push(BigInt(ticket));
+  }
+  return tickets;
+}

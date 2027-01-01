@@ -93,9 +93,9 @@ async function liveRuns() {
 async function openSpaces() {
   try {
     const { spaces } = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
-    return spaces.filter(({ ownership }) => ownership !== "user").length;
+    return spaces.filter((s) => s.ownership !== "user" || s.closeAfterMinutes);
   } catch {
-    return 0;
+    return [];
   }
 }
 
@@ -130,8 +130,15 @@ export async function watchBackgroundBrowser({
         const { mtimeMs = 0 } = await stat(LAST_USED_FILE).catch(() => ({}));
         lastUsed = Math.max(lastUsed, mtimeMs);
         const spaces = await openSpaces();
-        if (Date.now() - lastUsed < limitMs(spaces)) return false;
-        await closeSpaces().catch(() => {});
+        const limit = limitMs(spaces.length);
+        const all = Date.now() - lastUsed >= limit;
+        const due = Number.isFinite(limit) && spaces.some((space) =>
+          space.closeAfterMinutes &&
+          Date.now() - space.touchedAt >= space.closeAfterMinutes * 60_000,
+        );
+        if (!all && !due) return false;
+        const empty = await closeSpaces({ all }).catch(() => false);
+        if (!all || empty === false) return false;
         await stop();
       }
       // Still under the lock: the next run must see that nobody watches.

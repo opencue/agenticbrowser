@@ -20,6 +20,8 @@ import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { wrapSpaceFactory } from "../src/space-idle.mjs";
+import { waitForRun } from "../src/run-queue.mjs";
 import { agentIdentity } from "../src/agent-identity.mjs";
 import { cleanupExpiredArtifacts } from "../src/artifact-retention.mjs";
 import {
@@ -141,6 +143,8 @@ Port commands:
                             Without an explicit preference, a launch with less
                             than EGO_LINUX_LOW_MEMORY_MB (default 4096, 0 = off)
                             of available memory is headless and trimmed
+                            Linux queues headless scripts above EGO_LINUX_MAX_RUNS
+                            (default 3, 0 = unlimited)
 `;
 
 async function importChromeProfile() {
@@ -621,7 +625,7 @@ async function pruneSpaces() {
         .map((id) => byTarget.get(id))
         .filter(Boolean);
       if (tabs.length === 0) continue;
-      if (space.id === selectedId) continue;
+      if (space.id === selectedId || space.closeAfterMinutes) continue;
       if (space.lastContentAt) continue;
       if (!tabs.every((target) => target.url === "about:blank")) continue;
       await shim.ego.closeTaskSpace(space.id).then(
@@ -781,10 +785,10 @@ async function watchBackground() {
   await watchBackgroundBrowser({
     isRunning: async () => (await browserStatus()).running,
     stop: stopBrowser,
-    async closeSpaces() {
+    async closeSpaces(options) {
       const shim = await createEgoShim({ headless: true });
       try {
-        await shim.closeAllIdle();
+        return await shim.closeAllIdle(options);
       } finally {
         shim.close();
       }
@@ -1051,6 +1055,9 @@ async function main() {
     lowMemory,
     // v2 waits for a new space's default tab (see README "Runtime").
     defaultSpaceTab: true,
+    beforeRun: rest.includes("--help") || rest.includes("-h")
+      ? undefined
+      : waitForRun,
   });
   globalThis.ego = shim.ego;
 
@@ -1072,14 +1079,18 @@ async function main() {
     // requestUserAction) without touching the upstream mirror; see
     // package/ego-v2-ext/src/index.mjs.
     if (harness === HARNESS_V2.href && stdinText !== undefined) {
-      const { withExtensions } = await import(V2_EXTENSIONS.href);
+      const { withExtensions, TASK_FACTORIES } = await import(V2_EXTENSIONS.href);
       // Wired here, not in the harness: only this host knows the desktop it runs
       // on, and the upstream runtime stays a mirror.
       const { createShotSink } = await import("../src/shot-sink.mjs");
+      globalThis.__egoSpaceFactory = wrapSpaceFactory;
+      const prelude = TASK_FACTORIES.map((name) =>
+        `if(typeof ${name}==="function")${name}=globalThis.__egoSpaceFactory(${name},${name === "createTaskSpace"});`,
+      ).join("");
       return await runMain({
         argv: rest,
         // Before the status line is printed, so it never lists the closed tab.
-        stdinText: withExtensions(stdinText, {
+        stdinText: prelude + withExtensions(stdinText, {
           beforeStatus: () => shim.closeUnusedStartTabs().catch(() => {}),
           onScreenshot: createShotSink(),
         }),

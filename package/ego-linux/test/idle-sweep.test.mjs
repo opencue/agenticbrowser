@@ -187,3 +187,83 @@ describe("idle task space sweep", () => {
     assert.deepEqual(closed, [], "nothing is swept when the sweep is disabled");
   });
 });
+
+describe("per-space idle windows", () => {
+  function fixture(t) {
+    const now = 1_800_000_000_000;
+    t.mock.method(Date, "now", () => now);
+    process.env.EGO_LINUX_SPACE_IDLE_MIN = "30";
+    const closed = [];
+    const base = fakeCdp(closed);
+    const activity = { at: now - 10 * MINUTE, visible: false, busy: false };
+    const cdp = {
+      async call(method, params) {
+        if (method === "Browser.getVersion") return { userAgent: this.agent };
+        if (method === "Runtime.evaluate") return { result: { value: this.activity } };
+        return base.call(method, params);
+      },
+      activity,
+      agent: "Chrome",
+    };
+    const timed = {
+      ...space(2, "t-idle", now - 5 * MINUTE),
+      ownership: "user",
+      closeAfterMinutes: 5,
+    };
+    return { now, closed, cdp, timed, live: space(1, "t-live", now) };
+  }
+
+  it("expires a kept page at its own deadline even when headless reports visible", async (t) => {
+    const { closed, cdp, timed, live } = fixture(t);
+    await seed([live, timed]);
+    cdp.agent = "HeadlessChrome";
+    cdp.activity.visible = true;
+    await selectSpace(cdp, 1);
+    assert.deepEqual(closed, ["t-idle"]);
+  });
+
+  it("restarts the clock from activity or a visible foreground tab", async (t) => {
+    const { now, closed, cdp, timed, live } = fixture(t);
+    timed.ownership = "agentDelegatedToUser";
+    for (const visible of [false, true]) {
+      await seed([live, timed]);
+      cdp.activity.at = now - MINUTE;
+      cdp.activity.visible = visible;
+      const spaces = await selectSpace(cdp, 1);
+      assert.equal(spaces[1].touchedAt, visible ? now : now - MINUTE);
+    }
+    assert.deepEqual(closed, []);
+  });
+
+  it("keeps busy or unreadable pages even at background shutdown", async (t) => {
+    const { closed, cdp, timed } = fixture(t);
+    await seed([timed], timed.id);
+    cdp.activity.busy = true;
+    const api = createTaskSpacesApi(cdp);
+    assert.equal(await api.closeAllIdle(), false);
+    cdp.activity = undefined;
+    assert.equal(await api.closeAllIdle(), false);
+    assert.deepEqual(closed, []);
+  });
+
+  it("honours the global off switch and active runs", async (t) => {
+    const { closed, cdp, timed, live } = fixture(t);
+    await seed([live, { ...timed, runPids: [process.pid] }]);
+    await selectSpace(cdp, 1);
+    process.env.EGO_LINUX_SPACE_IDLE_MIN = "0";
+    await seed([live, timed]);
+    await selectSpace(cdp, 1);
+    assert.deepEqual(closed, []);
+  });
+
+  it("persists creation and handoff settings and rejects invalid durations", async (t) => {
+    const { cdp } = fixture(t);
+    await seed([]);
+    const api = createTaskSpacesApi(cdp);
+    await assert.rejects(api.createTaskSpace("bad", { closeAfterMinutes: -1 }), /positive/);
+    const task = await api.createTaskSpace("result", { closeAfterMinutes: 7 });
+    assert.equal((await storedSpaces())[0].closeAfterMinutes, 7);
+    await api.handOffTaskSpace(task.id, { closeAfterMinutes: 2 });
+    assert.equal((await storedSpaces())[0].closeAfterMinutes, 2);
+  });
+});
