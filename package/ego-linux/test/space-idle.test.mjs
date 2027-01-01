@@ -35,7 +35,7 @@ test("listeners survive repeated reads and protect edits and playback", (t) => {
     visibilityState: "hidden",
   };
   assert.equal(pageActivity(doc).busy, false);
-  for (const event of ["click", "keydown", "scroll", "visibilitychange"]) {
+  for (const event of ["click", "keydown", "wheel", "visibilitychange"]) {
     now++;
     listeners.get(event)();
     assert.equal(pageActivity(doc).at, now);
@@ -45,4 +45,23 @@ test("listeners survive repeated reads and protect edits and playback", (t) => {
   field.value = "";
   media.paused = false;
   assert.equal(pageActivity(doc).busy, true);
+});
+
+test("drafts in fields that mirror their value and in shadow roots count as edits", () => {
+  const page = () => {
+    const listeners = new Map();
+    const field = { matches: (s) => s.includes("textarea"), value: "draft", defaultValue: "draft" };
+    const doc = {
+      defaultView: { addEventListener: (event, fn) => listeners.set(event, fn) },
+      querySelectorAll: () => [field],
+      visibilityState: "hidden",
+    };
+    return { listeners, field, doc };
+  };
+  const handedOver = page();
+  assert.equal(pageActivity(handedOver.doc).busy, false);
+  handedOver.listeners.get("input")({ type: "input", target: {}, composedPath: () => [handedOver.field] });
+  assert.equal(pageActivity(handedOver.doc).busy, true);
+  // First seen by a sweep: what stands there may have been typed by a person.
+  assert.equal(pageActivity(page().doc, true).busy, true);
 });

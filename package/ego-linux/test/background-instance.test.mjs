@@ -150,6 +150,26 @@ test("finished spaces are closed while other runs keep the browser busy", async 
   assert.deepEqual(calls, ["finished", "spaces", "stop"]);
 });
 
+test("a browser that no longer answers the sweep is stopped, not asked for ever", async () => {
+  await writeFile(
+    TASK_SPACE_FILE,
+    JSON.stringify({ spaces: [{ id: 1, ownership: "agent", touchedAt: 1 }] }),
+  );
+  let tries = 0;
+  let stops = 0;
+  await watchBackgroundBrowser({
+    isRunning: async () => true,
+    closeSpaces: async () => {
+      tries++;
+      throw new Error("CDP timeout");
+    },
+    stop: async () => stops++,
+    pollMs: 20,
+    limitMs: () => 50,
+  });
+  assert.deepEqual([tries, stops], [1, 1]);
+});
+
 test("a run too short for the watcher to see still counts as use", async () => {
   await writeFile(TASK_SPACE_FILE, JSON.stringify({ spaces: [] }));
   let stoppedAt = 0;

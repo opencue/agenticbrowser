@@ -72,7 +72,36 @@ test("waiting ends at five minutes with one warning and a fallback note", async 
   assert.equal(q.options.now(), 300_000);
   assert.equal(q.notes.length, 2);
   assert.match(q.notes[0], /1 at work/);
-  assert.match(q.notes[1], /5 minutes/);
+  assert.match(q.notes[1], /300 seconds/);
+  await q.enter({ EGO_LINUX_MAX_RUNS: "1", EGO_LINUX_RUN_WAIT_MS: "30000" });
+  assert.equal(q.options.now(), 330_000);
+});
+
+test("places that cannot be counted hold nobody up and are given back", async () => {
+  const q = queue();
+  await q.enter({}, { list: async () => { throw new Error("EACCES"); } });
+  assert.equal(q.options.now(), 0);
+  assert.equal(q.alive.size, 0);
+  assert.match(q.notes[0], /EACCES/);
+});
+
+test("a stuck register is announced and not asked a hundred times a second", async () => {
+  const q = queue();
+  let polls = 0;
+  await q.enter({}, {
+    join: async () => null,
+    pause: async (ms) => { polls++; await q.options.pause(ms); },
+  });
+  assert.ok(polls < 1000, String(polls));
+  assert.match(q.notes[0], /waiting/);
+});
+
+test("only a run whose holder still lives counts as nested", async () => {
+  const q = queue();
+  await q.enter({ EGO_LINUX_INSIDE_RUN: String(process.pid) });
+  assert.equal(q.alive.size, 0);
+  await q.enter({ EGO_LINUX_INSIDE_RUN: "999999999" });
+  assert.equal(q.alive.size, 1);
 });
 
 test("Linux queue entries exist only while bound", { skip: !runQueuePrefix }, async () => {

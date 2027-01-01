@@ -50,16 +50,24 @@ export async function createEgoShim({
   beforeRun,
 } = {}) {
   const startupFocus = headless ? null : await captureDesktopFocus();
+  let browser = await ensureBrowser({ headless, lowMemory });
+  if (beforeRun && !process.env.EGO_LINUX_CDP_URL) {
+    const asked = Date.now();
+    await beforeRun({ headless: browser.headless ?? headless });
+    // It may have been stopped or replaced while this run stood in line.
+    if (Date.now() - asked >= 400) {
+      const { launched } = browser;
+      browser = await ensureBrowser({ headless, lowMemory });
+      browser = { ...browser, launched: launched || browser.launched };
+    }
+  }
   const {
     wsUrl,
     port,
     pid,
     launched,
     headless: runningHeadless = headless,
-  } = await ensureBrowser({ headless, lowMemory });
-  if (!process.env.EGO_LINUX_CDP_URL) {
-    await beforeRun?.({ headless: runningHeadless });
-  }
+  } = browser;
   const desktopFocus = createDesktopFocusGuard({
     browserPid: pid,
     getActiveWindow: runningHeadless

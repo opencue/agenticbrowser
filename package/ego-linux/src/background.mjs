@@ -161,7 +161,8 @@ export async function watchBackgroundBrowser({
           Date.now() - space.touchedAt >= space.closeAfterMinutes * 60_000,
         );
         if (!all && !due) return false;
-        const empty = await closeSpaces({ all }).catch(() => false);
+        // A sweep that fails is a browser that does not answer: that one is stopped.
+        const empty = await closeSpaces({ all }).catch(() => undefined);
         if (!all || empty === false) return false;
         await stop();
       }

@@ -214,14 +214,16 @@ last space is finished, or once its spaces sit unused for `EGO_LINUX_SPACE_IDLE_
 Use `createTaskSpace(name, { closeAfterMinutes: 5 })` or
 `await task.handOff({ closeAfterMinutes: 5 })` for a temporary result.
 The next idle sweep after the deadline can close even a kept result. Agent use,
-clicks, keys, scrolling and foreground viewing restart the clock. Edited forms,
-playing media and unreadable frames keep the space open. Shared spaces are swept
+clicks, keys, the mouse wheel and foreground viewing restart the clock. Edited forms,
+playing media and unreadable frames keep the space open, except in the background
+browser when it stops: nobody can type there. Shared spaces are swept
 when another space is selected. `EGO_LINUX_SPACE_IDLE_MIN=0` disables idle cleanup.
 
 Linux admits three headless scripts per user by default. Set
 `EGO_LINUX_MAX_RUNS` to change this or `0` to disable it. FIFO waiting happens
 before script execution. Nested and visible runs bypass it. After five minutes
-a waiter proceeds with a warning.
+(an MCP call: a quarter of its time limit, at most 30 seconds) a waiter proceeds
+with a warning. A script that waits for a person keeps its place.
 
 **GPU experiment.** The launcher uses `--headless=new` without `--enable-gpu`.
 [Chromium documents](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/gpu/using-gpu-hardware-in-headless-chrome.md)

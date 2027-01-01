@@ -292,9 +292,30 @@ describe("per-space idle windows", () => {
     await seed([timed], timed.id);
     cdp.activity.busy = true;
     const api = createTaskSpacesApi(cdp);
-    assert.equal(await api.closeAllIdle(), false);
+    assert.equal(await api.closeAllIdle({ all: false }), false);
     cdp.activity = undefined;
-    assert.equal(await api.closeAllIdle(), false);
+    assert.equal(await api.closeAllIdle({ all: false }), false);
+    assert.deepEqual(closed, []);
+    // Unused for the whole limit, and nobody can type there: it goes.
+    assert.equal(await api.closeAllIdle(), true);
+    assert.deepEqual(closed, ["t-idle"]);
+  });
+
+  it("asks a page that hangs once in five minutes, not in every run", async (t) => {
+    const { closed, cdp, timed, live } = fixture(t);
+    await seed([live, timed]);
+    let asked = 0;
+    const call = cdp.call;
+    cdp.call = function (method, params) {
+      if (method === "Runtime.evaluate") asked++;
+      return call.call(this, method, params);
+    };
+    cdp.activity = undefined;
+    await selectSpace(cdp, 1);
+    const once = asked;
+    assert.ok(once > 0);
+    await selectSpace(cdp, 1);
+    assert.equal(asked, once);
     assert.deepEqual(closed, []);
   });
 

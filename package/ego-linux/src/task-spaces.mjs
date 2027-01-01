@@ -711,7 +711,7 @@ export function createTaskSpacesApi(
       ? IDLE_MINUTES * 60000
       : 0;
 
-  async function inspectActivity(space) {
+  async function inspectActivity(space, late = false) {
     const ids = new Set(space.targetIds);
     // Disposing an isolated context closes even windows opened since the
     // last list. Include those pages in the safety check too.
@@ -722,11 +722,13 @@ export function createTaskSpacesApi(
         if (target.browserContextId === space.browserContextId) ids.add(id);
       }
     }
-    const expression = `(${pageActivity})()`;
+    const expression = `(${pageActivity})(document, ${late})`;
     return Promise.all([...ids].map((id) => evaluateInTarget(id, expression)));
   }
 
-  async function pruneIdle(state, background = false) {
+  // `force`: the background browser is about to stop. Nobody can type there, so a
+  // page past its time goes without being asked.
+  async function pruneIdle(state, background = false, force = false) {
     if (!IDLE_AFTER_MS) return false;
     const now = Date.now();
     // Stamping is itself a state change worth persisting: drop it and every run
@@ -741,6 +743,7 @@ export function createTaskSpacesApi(
       if (minutes && space.runPids?.some((pid) => processIsAlive(pid))) {
         return false;
       }
+      if (minutes && !force && space.inspectAfter > now) return false;
       // Only explicitly timed spaces track owner activity after handoff.
       if (
         !minutes &&
@@ -761,8 +764,8 @@ export function createTaskSpacesApi(
     });
     // Inspect in parallel so a single hung renderer bounds the lock delay.
     const safe = await Promise.all(candidates.map(async (space) => {
-      if (!space.closeAfterMinutes) return true;
-      const tabs = await inspectActivity(space);
+      if (!space.closeAfterMinutes || force) return true;
+      const tabs = await inspectActivity(space, true);
       const windowed = await hasWindow();
       let busy = false;
       for (const tab of tabs) {
@@ -772,6 +775,11 @@ export function createTaskSpacesApi(
           typeof tab.visible !== "boolean"
         ) {
           busy = true;
+          if (!Number.isFinite(tab?.at)) {
+            // Asking a page that hangs costs every run seconds under the lock.
+            space.inspectAfter = now + 5 * 60000;
+            stamped = true;
+          }
           continue;
         }
         const at = windowed && tab.visible ? now : Math.min(now, tab.at);
@@ -2268,7 +2276,7 @@ export function createTaskSpacesApi(
     /** The background watcher may stop the browser only when nothing remains. */
     async closeAllIdle({ all = true } = {}) {
       return withStateLock(async (state) => {
-        await pruneIdle(state, true);
+        await pruneIdle(state, true, all);
         if (all) {
           const ordinary = state.spaces.filter((space) => !space.closeAfterMinutes);
           await closeIdle(state, ordinary, Date.now());

@@ -40,18 +40,24 @@ export function wrapSpaceFactory(factory, create) {
 // Runs in Chrome. Listeners survive the CLI disconnecting. A navigation
 // replaces them, so count the new document itself as activity. Return only
 // timestamps and booleans, never the contents of a field.
-export function pageActivity(doc = document) {
+// `late`: a sweep looks. A document it sees for the first time may already hold
+// what a person typed, in a field that mirrors it into defaultValue.
+export function pageActivity(doc = document, late = false) {
   const win = doc.defaultView;
   const key = Symbol.for("ego.linux.spaceActivity");
-  if (!win[key]) {
+  const first = !win[key];
+  if (first) {
     const state = { at: Date.now(), edited: new WeakSet() };
     win[key] = state;
     const touch = (event) => {
       state.at = Date.now();
       // Controlled inputs may mirror edits into defaultValue.
-      if (event?.type === "input") state.edited.add(event.target);
+      if (event?.type === "input") {
+        // In a shadow root event.target is the host, not the field.
+        state.edited.add(event.composedPath?.()[0] ?? event.target);
+      }
     };
-    for (const event of ["click", "keydown", "scroll", "input", "visibilitychange"]) {
+    for (const event of ["click", "keydown", "wheel", "touchstart", "input", "visibilitychange"]) {
       win.addEventListener(event, touch, true);
     }
   }
@@ -63,6 +69,10 @@ export function pageActivity(doc = document) {
   function inspect(root) {
     for (const el of root.querySelectorAll("*")) {
       if (el.shadowRoot) inspect(el.shadowRoot);
+      if (first && late && el.value &&
+        el.matches("textarea,input:is(:not([type]),[type=text],[type=email],[type=tel],[type=url],[type=number],[type=search])")) {
+        win[key].edited.add(el);
+      }
       if (win[key].edited.has(el) && el.matches("textarea,input,select,[contenteditable]")) {
         result.busy = true;
       }
@@ -70,7 +80,7 @@ export function pageActivity(doc = document) {
         // Cross-origin or loading frame: cannot rule out edits or playback.
         if (!el.contentDocument) result.busy = true;
         else {
-          const child = pageActivity(el.contentDocument);
+          const child = pageActivity(el.contentDocument, late);
           result.at = Math.max(result.at, child.at);
           result.busy ||= child.busy;
         }
