@@ -1875,6 +1875,7 @@ export function createTaskSpacesApi(
         // `keep: true` leaves a page for the user without taking application focus.
         const presentation = await presentSpace(space);
         space.ownership = "user";
+        space.touchedAt = Date.now();
         delete space.pausedBy;
         delete space.popups;
         await writeState(state);
@@ -2211,6 +2212,18 @@ export function createTaskSpacesApi(
     async closeAllIdle() {
       return withStateLock(async (state) => {
         await closeIdle(state, [...state.spaces], Date.now());
+        await writeState(state);
+      });
+    },
+
+    /** Close the spaces `select` picks; background.mjs knows which are finished. */
+    async closeSelectedIdle(select) {
+      return withStateLock(async (state) => {
+        const doomed = select(state.spaces);
+        if (doomed.length === 0) return;
+        await closeIdle(state, doomed, Date.now());
+        if (doomed.some(({ id }) => id === state.selectedId))
+          state.selectedId = null;
         await writeState(state);
       });
     },

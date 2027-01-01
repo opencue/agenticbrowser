@@ -109,7 +109,10 @@ describe("idle task space sweep", () => {
     );
 
     await api.useTaskSpace(2);
-    assert.deepEqual((await storedSpaces()).map((s) => s.id), [2]);
+    assert.deepEqual(
+      (await storedSpaces()).map((s) => s.id),
+      [2],
+    );
     assert.deepEqual(closed, [], "and nothing was closed on the way back in");
   });
 
@@ -121,7 +124,10 @@ describe("idle task space sweep", () => {
     const closed = [];
     const spaces = await selectSpace(fakeCdp(closed), 2);
 
-    assert.deepEqual(spaces.map((s) => s.id), [2]);
+    assert.deepEqual(
+      spaces.map((s) => s.id),
+      [2],
+    );
     assert.deepEqual(closed, [], "the space someone is on is not swept");
   });
 
@@ -183,7 +189,29 @@ describe("idle task space sweep", () => {
     const closed = [];
     const spaces = await selectSpace(fakeCdp(closed), 1);
 
-    assert.deepEqual(spaces.map((s) => s.id), [1, 2]);
+    assert.deepEqual(
+      spaces.map((s) => s.id),
+      [1, 2],
+    );
     assert.deepEqual(closed, [], "nothing is swept when the sweep is disabled");
+  });
+
+  it("closes exactly the spaces it is told to, and forgets the selection", async () => {
+    const now = Date.now();
+    await seed([space(1, "t-live", now), space(2, "t-idle", now)], 2);
+
+    const closed = [];
+    await createTaskSpacesApi(fakeCdp(closed)).closeSelectedIdle((all) =>
+      all.filter(({ id }) => id === 2),
+    );
+
+    const state = JSON.parse(await readFile(TASK_SPACE_FILE, "utf8"));
+    assert.deepEqual(
+      state.spaces.map((s) => s.id),
+      [1],
+    );
+    assert.equal(state.selectedId, null);
+    assert.equal(state.closedSpaces[0].name, "space 2");
+    assert.deepEqual(closed, ["t-idle"]);
   });
 });

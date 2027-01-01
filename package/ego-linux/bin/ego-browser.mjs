@@ -776,19 +776,23 @@ async function inBackgroundInstance(...args) {
 
 /** Stop the background browser once no script run needs it any more. */
 async function watchBackground() {
-  const { watchBackgroundBrowser } = await import("../src/background.mjs");
+  const { finishedSpaces, watchBackgroundBrowser } =
+    await import("../src/background.mjs");
   const { browserStatus, stopBrowser } = await import("../src/chrome.mjs");
+  const withShim = async (action) => {
+    const shim = await createEgoShim({ headless: true });
+    try {
+      await action(shim);
+    } finally {
+      shim.close();
+    }
+  };
   await watchBackgroundBrowser({
     isRunning: async () => (await browserStatus()).running,
     stop: stopBrowser,
-    async closeSpaces() {
-      const shim = await createEgoShim({ headless: true });
-      try {
-        await shim.closeAllIdle();
-      } finally {
-        shim.close();
-      }
-    },
+    closeFinished: () =>
+      withShim((shim) => shim.closeSelectedIdle((all) => finishedSpaces(all))),
+    closeSpaces: () => withShim((shim) => shim.closeAllIdle()),
   });
   return 0;
 }
