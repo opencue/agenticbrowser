@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   connectCdp,
   normalizeHeadedDesktopViewport,
+  takeExactViewport,
 } from "../src/transport.mjs";
 
 class FakeWebSocket {
@@ -254,6 +255,24 @@ test("mobile and headless viewport emulation stay explicit", () => {
   assert.equal(
     normalizeHeadedDesktopViewport(headlessDesktop, false),
     headlessDesktop,
+  );
+});
+
+test("a viewport for a picture keeps its desktop size, without the mark", () => {
+  const params = { width: 1280, height: 900, mobile: false };
+  const message = { id: 10, method: "Emulation.setDeviceMetricsOverride" };
+  const marked = { ...message, params: { ...params, egoExact: true } };
+  assert.deepEqual(JSON.parse(takeExactViewport(JSON.stringify(marked))), {
+    ...message,
+    params,
+  });
+  assert.equal(takeExactViewport(JSON.stringify({ ...message, params })), null);
+  const other = { id: 11, method: "Runtime.evaluate" };
+  assert.equal(
+    takeExactViewport(
+      JSON.stringify({ ...other, params: { expression: '"egoExact"' } }),
+    ),
+    null,
   );
 });
 

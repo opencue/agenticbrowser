@@ -637,6 +637,7 @@ lite does not have:
   `getByText()` / `getByLabel()` / … with `count()`, `textContent()`, `fill()`,
   `waitFor()` and more.
 - `page.fastObserve()` / `page.fastAct()`.
+- `page.shots()`: one part of a page at phone and desktop size in one call.
 - `page.debug()`.
 - `task.requestUserAction()`, plus `task.loginPreflight()` and
   `task.handleChallenge()` for login and captcha flows.

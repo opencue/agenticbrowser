@@ -18,6 +18,11 @@ const ARTIFACTS = [
     kind: "directory",
     pattern: /^ego-browser-downloads-\d+-\d+-[a-f0-9]+$/,
   },
+  {
+    // page.shots() without `dir`; the ending is from mkdtemp.
+    kind: "directory",
+    pattern: /^ego-browser-shots-[A-Za-z0-9]{6}$/,
+  },
 ];
 
 /** Resolve the configured lifetime. Zero disables automatic cleanup. */

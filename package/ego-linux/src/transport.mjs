@@ -31,6 +31,8 @@ const binaryDecoder = new TextDecoder();
  * that state, clearing the override is not reliable on Linux; prevent the
  * headed desktop override from reaching the target in the first place.
  * Mobile emulation and deterministic headless dimensions remain untouched.
+ * So is a size that page.shots() asks for (`takeExactViewport`): it lasts for one
+ * picture, and the agent's tab is not the one on screen.
  */
 export function normalizeHeadedDesktopViewport(payload, enabled) {
   if (!enabled || !payload.includes("Emulation.setDeviceMetricsOverride")) {
@@ -57,6 +59,27 @@ export function normalizeHeadedDesktopViewport(payload, enabled) {
     });
   } catch {
     return payload;
+  }
+}
+
+/**
+ * page.shots() marks its viewport with `egoExact`. Chrome must not see the mark;
+ * returns the payload without it, or null when there is none.
+ */
+export function takeExactViewport(payload) {
+  if (!payload.includes('"egoExact"')) return null;
+  try {
+    const message = JSON.parse(payload);
+    if (
+      message.method !== "Emulation.setDeviceMetricsOverride" ||
+      message.params?.egoExact !== true
+    ) {
+      return null;
+    }
+    delete message.params.egoExact;
+    return JSON.stringify(message);
+  } catch {
+    return null;
   }
 }
 
@@ -584,11 +607,11 @@ export async function connectCdp(
         runtime?.onSendCDPMessageError?.(blocked.error, blocked.error_code);
         return;
       }
-      const normalized = normalizeHeadedDesktopViewport(
-        payload,
-        nativeDesktopViewport,
-      );
-      noteActivation(normalized);
+      const exact = takeExactViewport(payload);
+      const normalized =
+        exact ?? normalizeHeadedDesktopViewport(payload, nativeDesktopViewport);
+      // The window does not follow a size that is only there for a picture.
+      if (exact === null) noteActivation(normalized);
       const request = backgroundPayload(normalized);
       if (request === null) return;
       harnessQueue.push(request);

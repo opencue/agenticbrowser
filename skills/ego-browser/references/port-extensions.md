@@ -44,6 +44,36 @@ await page.fastAct(obs, "e2", "search terms");
 obs = await page.fastObserve();
 ```
 
+**`page.shots(options?)`** pictures one part of a page at several sizes, in one
+call, and returns `[{ name, path, width, height }]`. Use it instead of setting a
+viewport, scrolling and clipping yourself:
+
+```js
+await page.goto("https://example.com/");
+const shots = await page.shots({
+  selector: "#pricing", // without it: the top of the screen as it is
+  sizes: ["phone", "desktop"], // also "tablet" or { name, width, height }
+});
+```
+
+- The page is awake while it is pictured. An agent tab is in the background, so
+  otherwise `document.visibilityState` is `hidden`, and what loads on scroll
+  never comes.
+- It goes down the page until the selector matches (`timeout` per size, default
+  20 s), then waits until the part stands still and its images are in.
+- The size is exact, also for a desktop in a browser with a window, and when the
+  user has zoomed the site.
+- Fixed and sticky things over the part (a header, a cookie bar, a dialog) are
+  invisible in the picture and come back after it. Nothing is clicked, unless
+  you name buttons by their exact text: `dismiss: ["Not now"]`. Never name one
+  that decides something for the user.
+- `colorScheme: "light" | "dark"` is what the page is told the system prefers. A
+  choice that the site itself has saved still wins. `reload: true` loads the
+  page anew at each size, for pages that read either only once; what was typed
+  is lost.
+- `dir` is an absolute path for `phone.png`, `desktop.png`, which are
+  overwritten. Without it the pictures go to a temp directory.
+
 **`page.debug(options?)`** returns one JSON dump for a stuck task: page info
 (URL secrets redacted), a snapshot excerpt, a screenshot path, and recent
 navigations, failed requests and HTTP errors. It drains the event buffer. Pass
