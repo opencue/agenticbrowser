@@ -16,7 +16,8 @@ const {
   browserStartupFlags,
   unsafeBrowserLaunchFlags,
 } = await import("../src/chrome.mjs");
-const { APP_DIR, browserDisplayFlags } = await import("../src/platform.mjs");
+const { APP_DIR, browserDisplayFlags, steadyScrollbarFlags } =
+  await import("../src/platform.mjs");
 
 it("does not inherit desktop activation into the managed browser", () => {
   const env = browserLaunchEnvironment({
@@ -128,6 +129,30 @@ it("allows an explicit native Wayland override", () => {
     }),
     ["--ozone-platform=wayland"],
   );
+});
+
+it("keeps the page width steady with an overlay scrollbar, headed Linux only", () => {
+  const overlay = ["--enable-features=OverlayScrollbar"];
+  const on = { env: {}, platform: "linux" };
+  assert.deepEqual(steadyScrollbarFlags(on), overlay);
+  assert.deepEqual(steadyScrollbarFlags({ ...on, headless: true }), []);
+  assert.deepEqual(steadyScrollbarFlags({ ...on, platform: "darwin" }), []);
+  assert.deepEqual(steadyScrollbarFlags({ ...on, platform: "win32" }), []);
+  assert.deepEqual(
+    steadyScrollbarFlags({ ...on, env: { EGO_LINUX_OVERLAY_SCROLLBAR: "0" } }),
+    [],
+  );
+  const base = { debugPort: 9222, profileDir: "/tmp/ego-profile" };
+  for (const headless of [true, false]) {
+    const args = browserLaunchArgs({ ...base, headless });
+    for (const flag of steadyScrollbarFlags({ headless })) {
+      assert.ok(args.includes(flag), `launch args missing ${flag}`);
+    }
+    // Chrome reads only the last --enable-features, so there may be one.
+    assert.ok(
+      args.filter((arg) => arg.startsWith("--enable-features=")).length <= 1,
+    );
+  }
 });
 
 function runNode(script, args, env) {
