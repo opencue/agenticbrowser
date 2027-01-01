@@ -201,15 +201,18 @@ async function sideBySide(alignRows, before, after, labels) {
     return context.getImageData(0, 0, width, image.height).data;
   });
 
+  // Only as far as both pictures go: what one has more at the side would make
+  // each of its rows another one.
+  const common = Math.min(...images.map((image) => image.width));
   const brightness = (data) => {
     const rows = data.length / 4 / width;
     const means = new Float32Array(rows * CELLS);
     const sizes = new Float32Array(CELLS);
-    for (let x = 0; x < width; x++) sizes[Math.floor((x * CELLS) / width)]++;
+    for (let x = 0; x < common; x++) sizes[Math.floor((x * CELLS) / common)]++;
     for (let y = 0; y < rows; y++) {
-      for (let x = 0; x < width; x++) {
+      for (let x = 0; x < common; x++) {
         const i = (y * width + x) * 4;
-        const cell = Math.floor((x * CELLS) / width);
+        const cell = Math.floor((x * CELLS) / common);
         means[y * CELLS + cell] +=
           (0.3 * data[i] + 0.6 * data[i + 1] + 0.1 * data[i + 2]) / sizes[cell];
       }
@@ -290,7 +293,8 @@ async function sideBySide(alignRows, before, after, labels) {
         after: place(run.b),
       });
     }
-    return { found, rows: (blocks.filter(Boolean).length * BLOCK) / columns };
+    const share = blocks.filter(Boolean).length / blocks.length;
+    return { found, rows: share * run.rows };
   };
 
   const areas = [];

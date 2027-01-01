@@ -130,6 +130,7 @@ function kit() {
   const stopped = new Map();
   const ended = [];
   const films = new Map();
+  const quiet = new Map();
   let timer;
 
   // The port's own pointer and cards. They come and go by themselves and draw
@@ -278,7 +279,8 @@ function kit() {
 
   /**
    * The same for the videos in the part. They get speed 0 and not pause(), for
-   * which many players lay a button over the picture. One whose data does not come within 3 s stays as it is.
+   * which many players lay a button over the picture. One whose data does not
+   * come within 3 s stays as it is.
    */
   async function goToInVideos(selector, moment) {
     const part = selector ? document.querySelector(selector) : document;
@@ -296,9 +298,11 @@ function kit() {
         const { paused, currentTime, playbackRate, preload } = video;
         if (!films.has(video)) {
           const untouched = paused && video.played.length === 0;
-          const poster = untouched && currentTime === 0 && video.poster;
+          // A player whose script feeds the video would lose its data by load().
+          const fed = video.srcObject || video.currentSrc.startsWith("blob:");
+          const poster = untouched && currentTime === 0 && video.poster && !fed;
           const film = { currentTime, playbackRate, preload };
-          films.set(video, { ...film, poster: Boolean(poster) });
+          films.set(video, { ...film, paused, poster: Boolean(poster) });
         }
         if (video.readyState < HTMLMediaElement.HAVE_METADATA) {
           video.preload = "auto";
@@ -306,13 +310,16 @@ function kit() {
         }
         // Without an end it is live: there is no such moment.
         if (!Number.isFinite(video.duration)) return;
-        // Also of one that waits: it may begin by itself now that the page is awake.
+        const film = films.get(video);
+        if (!film) return; // put back while this one was waiting
+        // Also of one that waits: it may begin by itself now the page is awake.
         video.playbackRate = 0;
         const at = moment / 1000;
         const { duration } = video;
         const seeked = heard(video, "seeked");
-        video.currentTime = video.loop ? at % duration : Math.min(at, duration);
-        films.get(video).moved = true;
+        const last = Math.max(0, duration - 0.05); // at the end it would stop
+        video.currentTime = video.loop ? at % duration : Math.min(at, last);
+        film.moved = true;
         await seeked;
       }),
     );
@@ -324,13 +331,26 @@ function kit() {
     for (const [video, film] of films) {
       video.preload = film.preload;
       if (!film.moved) continue;
-      video.playbackRate = film.playbackRate;
       // Only loading it anew brings back the picture shown before it plays.
       if (film.poster) video.load();
       else video.currentTime = film.currentTime;
+      video.playbackRate = film.playbackRate; // load() resets it
+      // Chrome takes one that stands close to its end for ended, and stops it.
+      if (!film.paused && video.paused) video.play().catch(() => {});
+      quiet.set(video, Date.now() + 1000);
     }
     films.clear();
   }
+
+  // Of a stop or an end that comes from the above, the page must not hear: a
+  // player would go to its next video.
+  const notItsOwn = (event) => {
+    const { target } = event;
+    const ours = films.get(target)?.moved || quiet.get(target) > Date.now();
+    if (ours) event.stopImmediatePropagation();
+  };
+  for (const name of ["pause", "ended"])
+    addEventListener(name, notItsOwn, true);
 
   const secondEnd = (event) => {
     const { target, animationName } = event;
