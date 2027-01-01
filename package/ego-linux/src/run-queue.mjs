@@ -46,7 +46,7 @@ export async function waitForRun({
 } = {}) {
   const value = Number(env.EGO_LINUX_MAX_RUNS?.trim() || 3);
   const limit = Number.isSafeInteger(value) && value >= 0 ? value : 3;
-  if (!headless || !prefix || !limit || env.insideRun(env)) return;
+  if (!headless || !prefix || !limit || insideRun(env)) return;
 
   // A caller with a time limit of its own (the MCP server) bounds the wait.
   const bound = Number(env.EGO_LINUX_RUN_WAIT_MS) || 300_000;
