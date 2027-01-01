@@ -349,7 +349,12 @@ async function restore(page, before, scheme) {
       Math.abs(now[side] * now.zoom - before[side] * before.zoom) < 3;
     if (same("width") && same("height")) return;
     const own = ownViewports.get(page);
-    const isOwn = own && Math.abs(own.width - before.width * before.zoom) < 3;
+    // The ratio is the zoom of the site, or that of a sharp display.
+    const isOwn =
+      own &&
+      [1, before.zoom].some(
+        (ratio) => Math.abs(own.width - before.width * ratio) < 3,
+      );
     await page.cdp(
       "Emulation.setDeviceMetricsOverride",
       // Otherwise it was set with raw CDP: a phone, as far as can be seen.
