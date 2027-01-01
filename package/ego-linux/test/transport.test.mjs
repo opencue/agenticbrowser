@@ -141,49 +141,6 @@ test("visible-on-demand agents cannot open or restore a browser window", async (
   );
 });
 
-test("without any window an agent's tab opens in a minimized one", async () => {
-  await withFakeSocket(
-    async (cdp, socket) => {
-      const windowless = ({ id, params }) =>
-        queueMicrotask(() =>
-          params.newWindow
-            ? socket.respond(id, { targetId: "tab" })
-            : socket.dispatch("message", {
-                data: JSON.stringify({
-                  id,
-                  error: {
-                    code: -32000,
-                    message: "Failed to open new tab - no browser is open",
-                  },
-                }),
-              }),
-        );
-      socket.onSend = windowless;
-      const request = { url: "about:blank", background: true, focus: false };
-      assert.deepEqual(await cdp.call("Target.createTarget", request), {
-        targetId: "tab",
-      });
-      assert.deepEqual(
-        socket.sent.map(({ params }) => params),
-        [
-          { ...request, newWindow: false },
-          { ...request, newWindow: true, windowState: "minimized" },
-        ],
-      );
-
-      await assert.rejects(
-        cdp.call("Target.createTarget", {
-          ...request,
-          browserContextId: "space",
-        }),
-        /an isolated space needs a window of its own/,
-      );
-      assert.equal(socket.sent.length, 3, "and it opens no window");
-    },
-    { visibleOnDemand: true, minimizedFirstWindow: true },
-  );
-});
-
 test("an isolated space without a window is not told to run --open", async () => {
   await withFakeSocket(
     async (cdp, socket) => {

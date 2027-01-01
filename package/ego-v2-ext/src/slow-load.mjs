@@ -10,6 +10,10 @@
 const SCRIPTS_RAN =
   "(performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd ?? 0) > 0";
 
+/** Only the origin: a login callback carries secrets in the rest of its URL. */
+const originOf = (url) =>
+  URL.canParse(url) ? new URL(url).origin : "the page";
+
 export function installSlowLoad(
   proto,
   note = (text) => process.stderr.write(text),
@@ -25,17 +29,17 @@ export function installSlowLoad(
           args[1]?.waitUntil !== undefined ||
           error?.code !== "EGO_NAVIGATION_TIMEOUT" ||
           !error.committed ||
-          error.stopped
+          error.stopped ||
+          // Not read at the deadline: the page does not answer.
+          !error.readyState
         ) {
           throw error;
         }
-        try {
-          await this.waitForFunction(SCRIPTS_RAN, undefined, { timeout: 2000 });
-        } catch {
-          throw error;
-        }
+        // Asked once: waiting here would stretch the caller's timeout.
+        const ready = await this.evaluate(SCRIPTS_RAN).catch(() => false);
+        if (ready !== true) throw error;
         note(
-          `ego-browser: ${error.url ?? args[0]} is usable but still loading after ` +
+          `ego-browser: ${originOf(error.url ?? args[0])} is usable but still loading after ` +
             `${error.timeoutMs} ms; page.goto() carried on. Wait for what you need ` +
             `with page.waitForSelector(), or pass { waitUntil: "load" } to insist.\n`,
         );
