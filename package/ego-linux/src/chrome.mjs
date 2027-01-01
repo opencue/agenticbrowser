@@ -492,7 +492,7 @@ export async function suppressPasswordSavePrompts(profileDir) {
 }
 
 /**
- * Let the window manager draw the title bar when Chrome runs through XWayland.
+ * Let the window manager draw the title bar through XWayland, when asked to.
  *
  * Chrome's own frame is a client-side decoration: the X window is larger than
  * what the user sees, padded by an invisible shadow margin published as
@@ -508,29 +508,31 @@ export async function suppressPasswordSavePrompts(profileDir) {
  * passes through a 2514x1578 intermediate on its way to 2498x1568, the system
  * frame goes straight to its final size.
  *
- * Only for the XWayland route, which is where the race was observed, and
- * opt-out with EGO_LINUX_SYSTEM_TITLEBAR=0 for anyone who prefers the compact
- * frame over a steady one.
+ * Off unless EGO_LINUX_SYSTEM_TITLEBAR=1 (owner's choice, 2027-01-01): that bar
+ * repeats the title of the open page, centred, so it changes and jumps with
+ * every tab switch and navigation, while maximizing is rare. Without the
+ * variable a profile an earlier launch switched over goes back to Chrome's own
+ * frame. Only for the XWayland route, which is where the race was observed.
  */
 export async function useSystemTitleBar(
   profileDir,
   { displayFlags = browserDisplayFlags(), env = process.env } = {},
 ) {
   if (!displayFlags.includes("--ozone-platform=x11")) return false;
-  const optedOut = env.EGO_LINUX_SYSTEM_TITLEBAR === "0";
+  const wanted = env.EGO_LINUX_SYSTEM_TITLEBAR === "1";
   const defaultDir = join(profileDir, "Default");
   const path = join(defaultDir, "Preferences");
   let prefs;
   try {
     prefs = JSON.parse(await readFile(path, "utf8"));
   } catch (error) {
-    if (error?.code !== "ENOENT" || optedOut) return false;
+    if (error?.code !== "ENOENT" || !wanted) return false;
     prefs = {};
     await mkdir(defaultDir, { recursive: true });
   }
-  if (optedOut) {
-    // An earlier launch may already have seeded the preference, and the
-    // switch has to undo that or it only works on a profile it never touched.
+  if (!wanted) {
+    // An earlier launch may already have seeded the preference, and that has
+    // to be undone or this only works on a profile it never touched.
     // Dropping the key hands the choice back to Chrome's own default.
     if (prefs.browser?.custom_chrome_frame !== false) return false;
     const { custom_chrome_frame: _seeded, ...browser } = prefs.browser;

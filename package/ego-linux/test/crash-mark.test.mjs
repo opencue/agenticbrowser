@@ -288,11 +288,12 @@ describe("Preferences writes are atomic (no scratch files left behind)", () => {
 });
 
 describe("useSystemTitleBar", () => {
-  const xwayland = { displayFlags: ["--ozone-platform=x11"], env: {} };
+  const wanted = { EGO_LINUX_SYSTEM_TITLEBAR: "1" };
+  const xwayland = { displayFlags: ["--ozone-platform=x11"], env: wanted };
   const read = async (dir) =>
     JSON.parse(await readFile(join(dir, "Default", "Preferences"), "utf8"));
 
-  it("turns Chrome's client-side frame off for an XWayland launch", async () => {
+  it("turns Chrome's client-side frame off for an XWayland launch that asks for it", async () => {
     await withProfile(async (dir) => {
       assert.equal(await useSystemTitleBar(dir, xwayland), true);
       assert.equal((await read(dir)).browser.custom_chrome_frame, false);
@@ -319,23 +320,23 @@ describe("useSystemTitleBar", () => {
     });
   });
 
-  it("leaves the profile alone off XWayland and when opted out", async () => {
+  it("leaves the profile alone off XWayland and by default", async () => {
     await withProfile(async (dir) => {
       assert.equal(
-        await useSystemTitleBar(dir, { displayFlags: [], env: {} }),
+        await useSystemTitleBar(dir, { displayFlags: [], env: wanted }),
         false,
       );
       assert.equal(
         await useSystemTitleBar(dir, {
           displayFlags: ["--ozone-platform=wayland"],
-          env: {},
+          env: wanted,
         }),
         false,
       );
       assert.equal(
         await useSystemTitleBar(dir, {
           ...xwayland,
-          env: { EGO_LINUX_SYSTEM_TITLEBAR: "0" },
+          env: {},
         }),
         false,
       );
@@ -343,17 +344,17 @@ describe("useSystemTitleBar", () => {
     });
   });
 
-  it("hands the frame back to Chrome when opted out after seeding", async () => {
+  it("hands the frame back to Chrome by default after seeding", async () => {
     await withProfile(async (dir) => {
-      const optedOut = { ...xwayland, env: { EGO_LINUX_SYSTEM_TITLEBAR: "0" } };
+      const byDefault = { ...xwayland, env: {} };
       await mkdir(join(dir, "Default"), { recursive: true });
       await writeFile(
         join(dir, "Default", "Preferences"),
         JSON.stringify({ browser: { show_home_button: true } }),
       );
       assert.equal(await useSystemTitleBar(dir, xwayland), true);
-      assert.equal(await useSystemTitleBar(dir, optedOut), true);
-      assert.equal(await useSystemTitleBar(dir, optedOut), false);
+      assert.equal(await useSystemTitleBar(dir, byDefault), true);
+      assert.equal(await useSystemTitleBar(dir, byDefault), false);
       assert.deepEqual(await read(dir), {
         browser: { show_home_button: true },
       });

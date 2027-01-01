@@ -82,10 +82,11 @@ no-page Spaces use compact rows instead of blank screenshot cards. Set
 reliable programmatic application activation, so focused presentation may
 report `raise-failed` instead.
 
-Through XWayland the managed browser uses the system title bar rather than
-Chrome's own frame: Chrome's client-side frame is resized in two steps when the
-window is maximized, which flashes an unpainted band across the top. Set
-`EGO_LINUX_SYSTEM_TITLEBAR=0` to keep the compact frame.
+The managed browser uses Chrome's own compact frame, without a separate title
+bar. Through XWayland that frame is resized in two steps when the window is
+maximized, which can flash an unpainted band across the top. Set
+`EGO_LINUX_SYSTEM_TITLEBAR=1` for the system title bar, which does not flash but
+repeats the title of the open page above the tabs.
 
 On Linux the headed browser draws overlay scrollbars. A classic scrollbar takes
 15px and comes and goes while pages load, so every navigation moved the page
