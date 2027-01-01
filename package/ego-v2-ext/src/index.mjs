@@ -30,6 +30,7 @@ import { installCompat } from "./compat.mjs";
 import { installDefaultTimeout } from "./timeout.mjs";
 import { installSlowLoad } from "./slow-load.mjs";
 import { installViewport } from "./viewport.mjs";
+import { installShots } from "./shots.mjs";
 
 const GLOBAL_KEY = "__egoV2Ext";
 
@@ -104,6 +105,7 @@ export function extendPage(page) {
   installNetworkWaits(proto, defineMethod);
   installRecording(proto, defineMethod);
   installViewport(proto, defineMethod);
+  installShots(proto, defineMethod, reportScreenshot);
   // last: it wraps methods the installs above may have added (waitForRequest/Response)
   installDefaultTimeout(proto, defineMethod);
   installSlowLoad(proto);
@@ -113,20 +115,24 @@ export function extendPage(page) {
 }
 
 /** The host may want to hear of each screenshot (`onScreenshot`). */
+async function reportScreenshot(page, path, options) {
+  try {
+    await globalThis[GLOBAL_KEY]?.onScreenshot?.(page, path, {
+      options,
+      space: spaceNames.get(page),
+    });
+  } catch {
+    // The screenshot has succeeded whatever the host does with it.
+  }
+}
+
 function installScreenshotHook(proto) {
   const screenshot = proto.screenshot;
   if (typeof screenshot !== "function") return;
   Object.defineProperty(proto, "screenshot", {
     value: async function (...args) {
       const path = await screenshot.apply(this, args);
-      try {
-        await globalThis[GLOBAL_KEY]?.onScreenshot?.(this, path, {
-          options: args[0],
-          space: spaceNames.get(this),
-        });
-      } catch {
-        // The screenshot has succeeded whatever the host does with it.
-      }
+      await reportScreenshot(this, path, args[0]);
       return path;
     },
     writable: true,

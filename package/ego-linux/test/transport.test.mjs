@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   connectCdp,
   normalizeHeadedDesktopViewport,
+  takeExactViewport,
 } from "../src/transport.mjs";
 
 class FakeWebSocket {
@@ -254,6 +255,52 @@ test("mobile and headless viewport emulation stay explicit", () => {
   assert.equal(
     normalizeHeadedDesktopViewport(headlessDesktop, false),
     headlessDesktop,
+  );
+});
+
+test("a viewport for a picture keeps its desktop size, without the mark", () => {
+  const params = { width: 1280, height: 900, mobile: false };
+  const message = { id: 10, method: "Emulation.setDeviceMetricsOverride" };
+  const marked = { ...message, params: { ...params, egoExact: true } };
+  assert.deepEqual(JSON.parse(takeExactViewport(JSON.stringify(marked))), {
+    ...message,
+    params,
+  });
+  assert.equal(takeExactViewport(JSON.stringify({ ...message, params })), null);
+  const other = { id: 11, method: "Runtime.evaluate" };
+  assert.equal(
+    takeExactViewport(
+      JSON.stringify({ ...other, params: { expression: '"egoExact"' } }),
+    ),
+    null,
+  );
+});
+
+test("only the marked desktop size gets through to a browser with a window", async () => {
+  await withFakeSocket(
+    async (cdp, socket) => {
+      socket.onSend = ({ id }) => queueMicrotask(() => socket.respond(id));
+      const method = "Emulation.setDeviceMetricsOverride";
+      const params = { width: 1280, height: 900, mobile: false };
+      const send = async (id, more) => {
+        cdp.sendRaw(
+          JSON.stringify({ id, method, params: { ...params, ...more } }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      };
+      await send(1, {});
+      await send(2, { egoExact: true });
+      assert.deepEqual(
+        socket.sent
+          .filter((sent) => sent.method.includes("DeviceMetrics"))
+          .map((sent) => [sent.method, sent.params]),
+        [
+          ["Emulation.clearDeviceMetricsOverride", {}],
+          [method, params],
+        ],
+      );
+    },
+    { nativeDesktopViewport: true },
   );
 });
 

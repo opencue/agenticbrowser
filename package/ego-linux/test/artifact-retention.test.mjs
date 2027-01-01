@@ -73,6 +73,8 @@ test("cleanup deletes only expired Ego-generated temp artifacts", async () => {
     recentShot: join(root, "ego-browser-shot-2-200-1.png"),
     oldFailure: join(root, "ego-browser-failure-3-300-1.json"),
     oldDownloads: join(root, "ego-browser-downloads-4-400-a1b2c3"),
+    oldShots: join(root, "ego-browser-shots-aB3xY9"),
+    similarShots: join(root, "ego-browser-shots-test-aB3xY9"),
     unrelated: join(root, "customer-screenshot.png"),
     similar: join(root, "ego-browser-shot-not-ours.png"),
   };
@@ -85,6 +87,8 @@ test("cleanup deletes only expired Ego-generated temp artifacts", async () => {
       writeFile(paths.unrelated, "keep"),
       writeFile(paths.similar, "keep"),
       mkdir(paths.oldDownloads),
+      mkdir(paths.oldShots),
+      mkdir(paths.similarShots),
     ]);
     await writeFile(join(paths.oldDownloads, "download.pdf"), "old");
     await Promise.all([
@@ -92,12 +96,16 @@ test("cleanup deletes only expired Ego-generated temp artifacts", async () => {
       utimes(paths.recentShot, recent, recent),
       utimes(paths.oldFailure, old, old),
       utimes(paths.oldDownloads, old, old),
+      utimes(paths.oldShots, old, old),
+      utimes(paths.similarShots, old, old),
       utimes(paths.unrelated, old, old),
       utimes(paths.similar, old, old),
     ]);
 
     const result = await cleanupExpiredArtifacts({ directory: root, now });
-    assert.deepEqual(result, { deleted: 3 });
+    assert.deepEqual(result, { deleted: 4 });
+    assert.equal(await exists(paths.oldShots), false);
+    assert.equal(await exists(paths.similarShots), true);
     assert.equal(await exists(paths.oldShot), false);
     assert.equal(await exists(paths.oldFailure), false);
     assert.equal(await exists(paths.oldDownloads), false);
