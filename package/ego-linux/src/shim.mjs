@@ -340,7 +340,6 @@ export async function createEgoShim({
     presentTaskSpaceForPanel: (id) =>
       taskSpaces.presentTaskSpace(id, { allowFocus: true }),
     closeAllIdle: taskSpaces.closeAllIdle,
-    closeSelectedIdle: taskSpaces.closeSelectedIdle,
     close: () => {
       void sharedBrowser?.then((shared) => shared?.close());
       return cdp.close();

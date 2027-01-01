@@ -779,20 +779,32 @@ async function watchBackground() {
   const { finishedSpaces, watchBackgroundBrowser } =
     await import("../src/background.mjs");
   const { browserStatus, stopBrowser } = await import("../src/chrome.mjs");
-  const withShim = async (action) => {
-    const shim = await createEgoShim({ headless: true });
-    try {
-      await action(shim);
-    } finally {
-      shim.close();
-    }
-  };
   await watchBackgroundBrowser({
     isRunning: async () => (await browserStatus()).running,
     stop: stopBrowser,
-    closeFinished: () =>
-      withShim((shim) => shim.closeSelectedIdle((all) => finishedSpaces(all))),
-    closeSpaces: () => withShim((shim) => shim.closeAllIdle()),
+    async closeFinished() {
+      // Connects by itself: the shim would start a browser that --stop just ended.
+      const { running, wsUrl } = await browserStatus();
+      if (!running) return;
+      const { connectCdp } = await import("../src/transport.mjs");
+      const { createTaskSpacesApi } = await import("../src/task-spaces.mjs");
+      const cdp = await connectCdp(wsUrl, { nativeDesktopViewport: false });
+      try {
+        await createTaskSpacesApi(cdp).closeSelectedIdle((all) =>
+          finishedSpaces(all),
+        );
+      } finally {
+        cdp.close();
+      }
+    },
+    async closeSpaces() {
+      const shim = await createEgoShim({ headless: true });
+      try {
+        await shim.closeAllIdle();
+      } finally {
+        shim.close();
+      }
+    },
   });
   return 0;
 }

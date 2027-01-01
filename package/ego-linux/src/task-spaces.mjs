@@ -2216,16 +2216,33 @@ export function createTaskSpacesApi(
       });
     },
 
-    /** Close the spaces `select` picks; background.mjs knows which are finished. */
+    /**
+     * Close the spaces `select` picks; background.mjs knows which are finished.
+     * The lock is taken for each one, so a run never waits for the whole sweep.
+     */
     async closeSelectedIdle(select) {
-      return withStateLock(async (state) => {
-        const doomed = select(state.spaces);
-        if (doomed.length === 0) return;
-        await closeIdle(state, doomed, Date.now());
-        if (doomed.some(({ id }) => id === state.selectedId))
-          state.selectedId = null;
-        await writeState(state);
-      });
+      const seen = new Set();
+      for (let more = true; more; ) {
+        more = await withStateLock(async (state) => {
+          const space = select(state.spaces).find(({ id }) => !seen.has(id));
+          if (!space) return false;
+          seen.add(space.id);
+          const now = Date.now();
+          const closure = {
+            name: space.name,
+            urls: (space.urls || []).filter((u) => u && u !== "about:blank"),
+            closedAt: now,
+            reason: "idle",
+            idleMinutes: Math.round((now - (space.touchedAt ?? now)) / 60000),
+          };
+          // A tab that does not close stays tracked, and is tried again later.
+          if (await removeSpace(state, space))
+            rememberClosures(state, [space], () => closure);
+          else space.touchedAt = now;
+          await writeState(state);
+          return true;
+        });
+      }
     },
 
     syncIsolatedLocalStorage,
