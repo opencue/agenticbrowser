@@ -69,7 +69,14 @@ export function runEgoBrowserScript(
     try {
       child = spawn(command, args, {
         cwd,
-        env,
+        // Its time limit runs from here: a script that waits for a browser place
+        // keeps most of it for its own work.
+        env: {
+          ...env,
+          EGO_LINUX_RUN_WAIT_MS: String(
+            Math.min(30_000, Math.ceil(timeoutMs / 4)),
+          ),
+        },
         shell: false,
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],

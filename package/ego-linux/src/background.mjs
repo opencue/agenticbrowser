@@ -95,10 +95,11 @@ async function readSpaces() {
   }
 }
 
-/** Spaces an agent may still return to. */
+/** Spaces an agent may still return to, and those with a lifetime of their own. */
 async function openSpaces() {
-  return (await readSpaces()).filter(({ ownership }) => ownership !== "user")
-    .length;
+  return (await readSpaces()).filter(
+    (space) => space.ownership !== "user" || space.closeAfterMinutes,
+  );
 }
 
 /** How long a finished space stays, for an agent that claims it once more. */
@@ -113,6 +114,8 @@ export function finishedSpaces(spaces, now = Date.now()) {
   return spaces.filter(
     (space) =>
       space.ownership === "user" &&
+      // Its own lifetime goes through the sweep that looks at the page first.
+      !space.closeAfterMinutes &&
       now - (space.touchedAt ?? space.createdAt ?? 0) >= FINISHED_KEEP_MS &&
       // The run that finished it may still claim it back.
       !(space.runPids || []).some((pid) => processIsAlive(pid)),
@@ -151,8 +154,19 @@ export async function watchBackgroundBrowser({
         const { mtimeMs = 0 } = await stat(LAST_USED_FILE).catch(() => ({}));
         lastUsed = Math.max(lastUsed, mtimeMs);
         const spaces = await openSpaces();
-        if (Date.now() - lastUsed < limitMs(spaces)) return false;
-        await closeSpaces().catch(() => {});
+        const limit = limitMs(spaces.length);
+        const all = Date.now() - lastUsed >= limit;
+        const due =
+          Number.isFinite(limit) &&
+          spaces.some(
+            (space) =>
+              space.closeAfterMinutes &&
+              Date.now() - space.touchedAt >= space.closeAfterMinutes * 60_000,
+          );
+        if (!all && !due) return false;
+        // A sweep that fails is a browser that does not answer: that one is stopped.
+        const empty = await closeSpaces({ all }).catch(() => undefined);
+        if (!all || empty === false) return false;
         await stop();
       }
       // Still under the lock: the next run must see that nobody watches.

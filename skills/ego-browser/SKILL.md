@@ -566,6 +566,12 @@ explicitly asks, or when the result must remain in the browser for the user to
 view or continue working with. Pages merely visited, search results, and
 intermediate steps do not need to remain open.
 
+For a temporary Linux result, use `createTaskSpace(name, { closeAfterMinutes: 5 })`
+or `await task.handOff({ closeAfterMinutes: 5 })`. This also applies to kept
+pages. The idle sweep waits for both agent and user inactivity. Omit the option
+for ongoing work or login. Linux queues headless runs above
+`EGO_LINUX_MAX_RUNS` (default 3, 0 disables the limit).
+
 After `finish()`, do not operate any Page in the same script.
 
 For retries within one browser task, reuse the same TaskSpace and Page; do not

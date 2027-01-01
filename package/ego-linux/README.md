@@ -209,6 +209,32 @@ last space is finished, or once its spaces sit unused for `EGO_LINUX_SPACE_IDLE_
 `--stop` and `--cleanup-session` cover it too. Setting `EGO_LINUX_HEADLESS`,
 `EGO_LINUX_PROFILE` or `EGO_LINUX_CDP_URL` turns this off.
 
+### Short-lived results and headless runs
+
+Use `createTaskSpace(name, { closeAfterMinutes: 5 })` or
+`await task.handOff({ closeAfterMinutes: 5 })` for a temporary result.
+The next idle sweep after the deadline can close even a kept result. Agent use,
+clicks, keys, the mouse wheel and foreground viewing restart the clock. Edited forms,
+playing media, unreadable frames and a prefilled field on a page opened after the
+handoff keep the space open, except in the background browser: nobody can type there. Shared spaces are swept
+when another space is selected. `EGO_LINUX_SPACE_IDLE_MIN=0` disables idle cleanup.
+
+Linux admits three headless scripts per user by default. Set
+`EGO_LINUX_MAX_RUNS` to change this or `0` to disable it. FIFO waiting happens
+before script execution. Nested and visible runs bypass it. After five minutes
+(an MCP call: a quarter of its time limit, at most 30 seconds) a waiter proceeds
+with a warning. A script that waits for a person keeps its place.
+
+**GPU experiment.** The launcher uses `--headless=new` without `--enable-gpu`.
+[Chromium documents](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/gpu/using-gpu-hardware-in-headless-chrome.md)
+software rendering by default. In a disposable profile compare stock with
+`--enable-gpu --use-angle=vulkan` and separately `--enable-gpu --use-angle=gl-egl`.
+Vulkan may work without X11. GL/EGL may need a display. Driver support varies.
+Keep the sandbox enabled. Check the renderer and feature status with CDP
+`SystemInfo.getInfo`, then repeat identical pages at fixed concurrency and
+viewport. Compare CPU, RAM, swap, GPU utilization, elapsed time, screenshot
+diffs, blank frames and crashes before considering a rollout.
+
 ### The Spaces panel
 
 This port is not a native Ego Lite application. On stock Chrome/Chromium the
