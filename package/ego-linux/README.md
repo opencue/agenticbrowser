@@ -87,6 +87,10 @@ Chrome's own frame: Chrome's client-side frame is resized in two steps when the
 window is maximized, which flashes an unpainted band across the top. Set
 `EGO_LINUX_SYSTEM_TITLEBAR=0` to keep the compact frame.
 
+On Linux the headed browser draws overlay scrollbars. A classic scrollbar takes
+15px and comes and goes while pages load, so every navigation moved the page
+sideways. Set `EGO_LINUX_OVERLAY_SCROLLBAR=0` for the classic scrollbar.
+
 The CDP endpoint uses a randomly allocated non-zero loopback port. Chrome treats
 `--remote-debugging-port=0` as an automation signal and exposes
 `navigator.webdriver=true`, which can trigger Google sign-in rejection and

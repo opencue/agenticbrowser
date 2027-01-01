@@ -54,6 +54,29 @@ export function browserDisplayFlags({
   return [];
 }
 
+/**
+ * Keep a page from stepping sideways while the user navigates.
+ *
+ * A classic scrollbar takes 15px of the page. It is gone while a page is still
+ * short and back once it has loaded, so each navigation re-lays the page out
+ * 15px narrower and everything centred on it jumps. An overlay scrollbar takes
+ * no room: measured on Chrome 148, a page going from short to long goes from
+ * 1280px to 1265px with the classic one and stays at 1280px with this one.
+ *
+ * Linux only: macOS already draws overlay scrollbars, and Windows was not
+ * measured. Headless has nobody watching and keeps its widths.
+ * EGO_LINUX_OVERLAY_SCROLLBAR=0 brings the classic scrollbar back.
+ */
+export function steadyScrollbarFlags({
+  headless = false,
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  if (headless || platform !== "linux") return [];
+  if (env.EGO_LINUX_OVERLAY_SCROLLBAR === "0") return [];
+  return ["--enable-features=OverlayScrollbar"];
+}
+
 function runCapturedCommand(command, args, { timeoutMs = 2000 } = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, args, {

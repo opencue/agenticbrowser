@@ -32,6 +32,7 @@ import {
   processIsAlive,
   readSingletonOwner,
   resolveBrowserBinary,
+  steadyScrollbarFlags,
   terminateProcess,
 } from "./platform.mjs";
 
@@ -147,6 +148,7 @@ export function browserLaunchArgs({
     ...(lowMemory ? LOW_MEMORY_FLAGS : []),
     ...(headless ? HEADLESS_FLAGS : []),
     ...browserDisplayFlags({ headless }),
+    ...steadyScrollbarFlags({ headless }),
     `${PROFILE_FLAG}${profileDir}`,
     // A concrete port, never 0: Chrome 148 reports navigator.webdriver === true
     // to every page when it binds an OS-assigned debugging port, and Cloudflare
