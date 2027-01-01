@@ -129,6 +129,7 @@ function kit() {
   const hidden = [];
   const stopped = new Map();
   const ended = [];
+  const films = new Map();
   let timer;
 
   // The port's own pointer and cards. They come and go by themselves and draw
@@ -275,6 +276,62 @@ function kit() {
     }
   }
 
+  /**
+   * The same for the videos in the part. They get speed 0 and not pause(), for
+   * which many players lay a button over the picture. One whose data does not come within 3 s stays as it is.
+   */
+  async function goToInVideos(selector, moment) {
+    const part = selector ? document.querySelector(selector) : document;
+    const videos = [...part.querySelectorAll("video")];
+    if (part instanceof HTMLVideoElement) videos.push(part);
+    const heard = (video, name) =>
+      Promise.race([
+        new Promise((resolve) =>
+          video.addEventListener(name, () => resolve(true), { once: true }),
+        ),
+        pause(3000),
+      ]);
+    await Promise.all(
+      videos.map(async (video) => {
+        const { paused, currentTime, playbackRate, preload } = video;
+        if (!films.has(video)) {
+          const untouched = paused && video.played.length === 0;
+          const poster = untouched && currentTime === 0 && video.poster;
+          const film = { currentTime, playbackRate, preload };
+          films.set(video, { ...film, poster: Boolean(poster) });
+        }
+        if (video.readyState < HTMLMediaElement.HAVE_METADATA) {
+          video.preload = "auto";
+          if (!(await heard(video, "loadedmetadata"))) return;
+        }
+        // Without an end it is live: there is no such moment.
+        if (!Number.isFinite(video.duration)) return;
+        // Also of one that waits: it may begin by itself now that the page is awake.
+        video.playbackRate = 0;
+        const at = moment / 1000;
+        const { duration } = video;
+        const seeked = heard(video, "seeked");
+        video.currentTime = video.loop ? at % duration : Math.min(at, duration);
+        films.get(video).moved = true;
+        await seeked;
+      }),
+    );
+    // The new picture is on the screen with one of the next frames.
+    if (videos.length > 0) await pause(100);
+  }
+
+  function startVideos() {
+    for (const [video, film] of films) {
+      video.preload = film.preload;
+      if (!film.moved) continue;
+      video.playbackRate = film.playbackRate;
+      // Only loading it anew brings back the picture shown before it plays.
+      if (film.poster) video.load();
+      else video.currentTime = film.currentTime;
+    }
+    films.clear();
+  }
+
   const secondEnd = (event) => {
     const { target, animationName } = event;
     const known = ended.some(
@@ -403,13 +460,17 @@ function kit() {
   }
 
   /** All that is left to do before the picture; returns where the part is then. */
-  function ready(selector, moment, ms) {
+  async function ready(selector, moment, ms) {
     arm(ms);
     if (selector && !document.querySelector(selector)) return null;
     stop();
     arrive(selector);
     if (moment === undefined) goAhead(selector);
-    else goTo(selector, moment);
+    else {
+      goTo(selector, moment);
+      await goToInVideos(selector, moment);
+      if (selector && !document.querySelector(selector)) return null;
+    }
     if (selector) uncover(selector);
     return where(selector);
   }
@@ -424,6 +485,7 @@ function kit() {
       else el.style.cssText = style; // a strict CSP refuses setAttribute
     }
     start();
+    startVideos();
   }
 
   return { seek, settle, press, ready, where, begun, bare };

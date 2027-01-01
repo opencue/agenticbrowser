@@ -49,7 +49,21 @@ window.ends = 0;
 document.querySelector("#part").addEventListener("animationend", () => ends++);
 setTimeout(() => document.body.classList.add("go"), 300)`;
 
+// The second list has a yellow bar more, and below it a blue square for a black.
+const LIST = (extra, square) => `<!doctype html><style>body{margin:0}
+#part{width:300px}#part>*{height:50px;background:#204060}#b{height:30px;background:#c0c0c0}
+#c{height:60px;background:#fff;position:relative}#d{height:40px;background:#80a040}
+#new{height:40px;background:#ffd000}i{position:absolute;left:32px;top:8px;width:20px;height:20px}</style>
+<div id="part"><div></div>${extra}<div id="b"></div><div id="c"><i style="background:${square}"></i></div><div id="d"></div></div>`;
+// Two seconds red, then two seconds blue.
+const FILM = `data:video/webm;base64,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`;
+const VIDEOS = `<!doctype html><style>body{margin:0}video{display:block;width:64px;height:64px}</style>
+<div id="part"><video id="plays" muted autoplay loop src="${FILM}"></video><video id="waits" muted src="${FILM}"></video></div>`;
+
 const FILES = {
+  "/list": ["text/html", LIST("", "#000")],
+  "/list-new": ["text/html", LIST('<div id="new"></div>', "#00f")],
+  "/videos": ["text/html", VIDEOS],
   "/": ["text/html", PAGE],
   "/moving": ["text/html", MOVING("")],
   "/moving-new": ["text/html", MOVING('<div id="new"></div>')],
@@ -164,7 +178,59 @@ test("a moment, a saved choice and a comparison", async () => {
     back: "0,255,0",
     theme: "dark,false,false",
     same: [],
-    other: [{ x: 192, y: 96, width: 48, height: 48 }],
+    other: [
+      {
+        kind: "changed",
+        before: { x: 192, y: 96, width: 48, height: 48 },
+        after: { x: 192, y: 96, width: 48, height: 48 },
+      },
+    ],
     width: 300 * 2 + 24 * 3,
+  });
+});
+
+test("only what is new and what differs is framed, and videos are at the moment", async () => {
+  const at = `http://127.0.0.1:${server.address().port}`;
+  const out = await run(
+    ["nodejs"],
+    `await taskSpaces.run("lists", async () => {
+      const dir = ${JSON.stringify(SANDBOX)};
+      const [list] = await page.compareShots({ before: "${at}/list", after: "${at}/list-new", selector: "#part", sizes: ["phone"], dir: dir + "/list" });
+      await page.goto("${at}/videos");
+      // Chrome itself stops a silent video in a tab that is not in front.
+      const awake = () => page.cdp("Emulation.setFocusEmulationEnabled", { enabled: true });
+      await awake();
+      await page.waitForFunction(() => document.querySelector("#plays").currentTime > 0);
+      const colours = [];
+      for (const moment of [1000, 3000, 5000]) {
+        const [shot] = await page.shots({ selector: "#part", sizes: ["phone"], moment, dir: dir + "/film" });
+        colours.push(await page.evaluate(\`(async () => {
+          const bytes = Uint8Array.from(atob("\${require("node:fs").readFileSync(shot.path, "base64")}"), (c) => c.charCodeAt(0));
+          const at = new OffscreenCanvas(64, 128).getContext("2d"); at.drawImage(await createImageBitmap(new Blob([bytes])), 0, 0);
+          return [32, 96].map((y) => { const [r, , b] = at.getImageData(32, y, 1, 1).data; return r > 150 && b < 100 ? "red" : b > 150 && r < 100 ? "blue" : r + "," + b; }).join();
+        })()\`));
+      }
+      await awake();
+      await page.waitForFunction(() => !document.querySelector("#plays").paused);
+      const after = await page.evaluate("[plays.paused, plays.playbackRate, waits.paused, waits.playbackRate, waits.currentTime].join()");
+      console.log("RESULT " + JSON.stringify({ areas: list.areas, colours, after }));
+    }, { keep: false })`,
+  );
+  assert.deepEqual(JSON.parse(out.match(/^RESULT (.*)$/m)[1]), {
+    areas: [
+      {
+        kind: "added",
+        before: null,
+        after: { x: 0, y: 50, width: 300, height: 40 },
+      },
+      {
+        kind: "changed",
+        before: { x: 32, y: 82, width: 32, height: 32 },
+        after: { x: 32, y: 122, width: 32, height: 32 },
+      },
+    ],
+    // At 5 s the one that loops is in its second round, the other at its end.
+    colours: ["red,red", "blue,blue", "red,blue"],
+    after: "false,1,true,1,0",
   });
 });
