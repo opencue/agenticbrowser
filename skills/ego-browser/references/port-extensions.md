@@ -67,14 +67,43 @@ const shots = await page.shots({
   invisible in the picture and come back after it. Nothing is clicked, unless
   you name buttons by their exact text: `dismiss: ["Not now"]`. Never name one
   that decides something for the user.
+- Animations stand still for the picture and go on after it. `moment: 3000` shows
+  the part as it is 3 s after its animations started, the same at every size.
+  That holds for CSS animations and the Web Animations API, not for what a
+  script, a canvas or a video moves. One that has ended and left nothing behind
+  cannot be brought back: with `reload: true` nothing has ended yet. One made by
+  a script and ended already may call its `onfinish` a second time.
 - `colorScheme: "light" | "dark"` is what the page is told the system prefers. A
-  choice that the site itself has saved still wins. `reload: true` loads the
-  page anew at each size, for pages that read either only once; what was typed
-  is lost.
+  choice that the site itself has saved still wins: give that one as `saved`,
+  such as `saved: { theme: "light" }`. For the pictures the page then has a copy
+  of its `localStorage` with this in it, and nothing it writes there reaches the
+  user's. Cookies and other storage are as always.
+- `reload: true` loads the page anew at each size, for pages that read either
+  only once; what was typed is lost. `saved` always does, and once more at the
+  end.
 - Use it in a tab of your own, not in one that the user is looking at: that one
   would change its size before their eyes.
 - `dir` is an absolute path for `phone.png`, `desktop.png`, which are
   overwritten. Without it the pictures go to a temp directory.
+
+**`page.compareShots(options)`** pictures the same part of two addresses and puts
+them side by side, one picture per size, with a frame around what differs. It
+takes the options of `page.shots()` as well:
+
+```js
+const [phone] = await page.compareShots({
+  before: "https://example.com/",
+  after: "https://preview.example.com/",
+  selector: "#pricing",
+  moment: 3000, // for a part that moves, or the movement counts as a change
+});
+console.log(phone.path, phone.changed, phone.areas); // changed: share, 0 to 1
+```
+
+`labels: ["Before", "After"]` can be other texts. `before` and `after` in the
+result are the two pictures alone. The comparison goes by place: when something
+new pushes the rest down, all of that is marked. Both addresses are really
+opened, so a page that saves something on a visit (its language, say) does so.
 
 **`page.debug(options?)`** returns one JSON dump for a stuck task: page info
 (URL secrets redacted), a snapshot excerpt, a screenshot path, and recent

@@ -30,6 +30,7 @@ import { installCompat } from "./compat.mjs";
 import { installDefaultTimeout } from "./timeout.mjs";
 import { installSlowLoad } from "./slow-load.mjs";
 import { installViewport } from "./viewport.mjs";
+import { installCompareShots } from "./compare-shots.mjs";
 import { installShots } from "./shots.mjs";
 
 const GLOBAL_KEY = "__egoV2Ext";
@@ -106,6 +107,7 @@ export function extendPage(page) {
   installRecording(proto, defineMethod);
   installViewport(proto, defineMethod);
   installShots(proto, defineMethod, reportScreenshot);
+  installCompareShots(proto, defineMethod, reportScreenshot);
   // last: it wraps methods the installs above may have added (waitForRequest/Response)
   installDefaultTimeout(proto, defineMethod);
   installSlowLoad(proto);

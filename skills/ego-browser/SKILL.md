@@ -638,6 +638,7 @@ lite does not have:
   `waitFor()` and more.
 - `page.fastObserve()` / `page.fastAct()`.
 - `page.shots()`: one part of a page at phone and desktop size in one call.
+- `page.compareShots()`: the same for two addresses, side by side, changes framed.
 - `page.debug()`.
 - `task.requestUserAction()`, plus `task.loginPreflight()` and
   `task.handleChallenge()` for login and captcha flows.
