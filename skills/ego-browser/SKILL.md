@@ -227,7 +227,9 @@ inside the callback or pass one JSON-serializable value as its second argument.
 
 `goto()` and `reload()` stop a navigation that has not committed by their
 timeout, so the Page stays usable on its previous document; retry with a longer
-timeout. Any other call on a Page whose navigation is pending (after a link
+timeout. When a page's scripts have run but something on it still loads at the
+timeout, `goto()` carries on with a note; `{ waitUntil: "load" }` insists on the
+end of loading. Any other call on a Page whose navigation is pending (after a link
 click, for example) waits one bounded period, then fails with
 `EGO_PAGE_UNRESPONSIVE` and stops that navigation; the error says which
 document the Page shows now and how to load the pending one. `evaluate()`

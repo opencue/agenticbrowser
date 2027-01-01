@@ -28,6 +28,7 @@ import { installNetworkWaits } from "./network.mjs";
 import { installRecording } from "./recording.mjs";
 import { installCompat } from "./compat.mjs";
 import { installDefaultTimeout } from "./timeout.mjs";
+import { installSlowLoad } from "./slow-load.mjs";
 import { installViewport } from "./viewport.mjs";
 
 const GLOBAL_KEY = "__egoV2Ext";
@@ -105,6 +106,7 @@ export function extendPage(page) {
   installViewport(proto, defineMethod);
   // last: it wraps methods the installs above may have added (waitForRequest/Response)
   installDefaultTimeout(proto, defineMethod);
+  installSlowLoad(proto);
   // after the timeout, so that telling the host never counts against it
   installScreenshotHook(proto);
   return page;
