@@ -790,7 +790,18 @@ async function watchBackground() {
       const { createTaskSpacesApi } = await import("../src/task-spaces.mjs");
       const cdp = await connectCdp(wsUrl, { nativeDesktopViewport: false });
       try {
-        await createTaskSpacesApi(cdp).closeSelectedIdle((all) =>
+        // Runs wait for the same state lock: a browser that does not answer
+        // must not hold it for the usual 30 seconds.
+        const brief = {
+          ...cdp,
+          call: (method, params, sessionId, options) =>
+            cdp.call(method, params, sessionId, {
+              timeoutMs: 3000,
+              retries: 0,
+              ...options,
+            }),
+        };
+        await createTaskSpacesApi(brief).closeSelectedIdle((all) =>
           finishedSpaces(all),
         );
       } finally {
