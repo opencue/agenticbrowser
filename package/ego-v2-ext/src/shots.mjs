@@ -336,7 +336,8 @@ function kit() {
       else video.currentTime = film.currentTime;
       video.playbackRate = film.playbackRate; // load() resets it
       // Chrome takes one that stands close to its end for ended, and stops it.
-      if (!film.paused && video.paused) video.play().catch(() => {});
+      const stands = video.isConnected && !film.paused && video.paused;
+      if (stands) video.play().catch(() => {});
       quiet.set(video, Date.now() + 1000);
     }
     films.clear();
