@@ -251,7 +251,8 @@ describe("per-space idle windows", () => {
     const cdp = {
       async call(method, params) {
         if (method === "Browser.getVersion") return { userAgent: this.agent };
-        if (method === "Runtime.evaluate") return { result: { value: this.activity } };
+        if (method === "Runtime.evaluate")
+          return { result: { value: this.activity } };
         return base.call(method, params);
       },
       activity,
@@ -333,7 +334,10 @@ describe("per-space idle windows", () => {
     const { cdp } = fixture(t);
     await seed([]);
     const api = createTaskSpacesApi(cdp);
-    await assert.rejects(api.createTaskSpace("bad", { closeAfterMinutes: -1 }), /positive/);
+    await assert.rejects(
+      api.createTaskSpace("bad", { closeAfterMinutes: -1 }),
+      /positive/,
+    );
     const task = await api.createTaskSpace("result", { closeAfterMinutes: 7 });
     assert.equal((await storedSpaces())[0].closeAfterMinutes, 7);
     await api.handOffTaskSpace(task.id, { closeAfterMinutes: 2 });

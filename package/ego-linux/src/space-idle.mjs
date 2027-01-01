@@ -57,7 +57,14 @@ export function pageActivity(doc = document, late = false) {
         state.edited.add(event.composedPath?.()[0] ?? event.target);
       }
     };
-    for (const event of ["click", "keydown", "wheel", "touchstart", "input", "visibilitychange"]) {
+    for (const event of [
+      "click",
+      "keydown",
+      "wheel",
+      "touchstart",
+      "input",
+      "visibilitychange",
+    ]) {
       win.addEventListener(event, touch, true);
     }
   }
@@ -69,11 +76,20 @@ export function pageActivity(doc = document, late = false) {
   function inspect(root) {
     for (const el of root.querySelectorAll("*")) {
       if (el.shadowRoot) inspect(el.shadowRoot);
-      if (first && late && el.value &&
-        el.matches("textarea,input:is(:not([type]),[type=text],[type=email],[type=tel],[type=url],[type=number],[type=search])")) {
+      if (
+        first &&
+        late &&
+        el.value &&
+        el.matches(
+          "textarea,input:is(:not([type]),[type=text],[type=email],[type=tel],[type=url],[type=number],[type=search])",
+        )
+      ) {
         win[key].edited.add(el);
       }
-      if (win[key].edited.has(el) && el.matches("textarea,input,select,[contenteditable]")) {
+      if (
+        win[key].edited.has(el) &&
+        el.matches("textarea,input,select,[contenteditable]")
+      ) {
         result.busy = true;
       }
       if (el.matches("iframe,frame")) {
@@ -92,9 +108,10 @@ export function pageActivity(doc = document, late = false) {
         result.busy ||= el.value !== el.defaultValue;
       } else if (el.matches("select")) {
         const options = [...el.options];
-        const fallback = !el.multiple && !options.some((o) => o.defaultSelected);
-        result.busy ||= options.some((o, i) =>
-          o.selected !== (fallback ? i === 0 : o.defaultSelected),
+        const fallback =
+          !el.multiple && !options.some((o) => o.defaultSelected);
+        result.busy ||= options.some(
+          (o, i) => o.selected !== (fallback ? i === 0 : o.defaultSelected),
         );
       } else if (el.isContentEditable && el.textContent.trim()) {
         result.busy = true;

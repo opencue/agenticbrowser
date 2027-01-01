@@ -1082,9 +1082,8 @@ async function main() {
     lowMemory,
     // v2 waits for a new space's default tab (see README "Runtime").
     defaultSpaceTab: true,
-    beforeRun: rest.includes("--help") || rest.includes("-h")
-      ? undefined
-      : waitForRun,
+    beforeRun:
+      rest.includes("--help") || rest.includes("-h") ? undefined : waitForRun,
   });
   globalThis.ego = shim.ego;
 
@@ -1106,21 +1105,26 @@ async function main() {
     // requestUserAction) without touching the upstream mirror; see
     // package/ego-v2-ext/src/index.mjs.
     if (harness === HARNESS_V2.href && stdinText !== undefined) {
-      const { withExtensions, TASK_FACTORIES } = await import(V2_EXTENSIONS.href);
+      const { withExtensions, TASK_FACTORIES } = await import(
+        V2_EXTENSIONS.href
+      );
       // Wired here, not in the harness: only this host knows the desktop it runs
       // on, and the upstream runtime stays a mirror.
       const { createShotSink } = await import("../src/shot-sink.mjs");
       globalThis.__egoSpaceFactory = wrapSpaceFactory;
-      const prelude = TASK_FACTORIES.map((name) =>
-        `if(typeof ${name}==="function")${name}=globalThis.__egoSpaceFactory(${name},${name === "createTaskSpace"});`,
+      const prelude = TASK_FACTORIES.map(
+        (name) =>
+          `if(typeof ${name}==="function")${name}=globalThis.__egoSpaceFactory(${name},${name === "createTaskSpace"});`,
       ).join("");
       return await runMain({
         argv: rest,
         // Before the status line is printed, so it never lists the closed tab.
-        stdinText: prelude + withExtensions(stdinText, {
-          beforeStatus: () => shim.closeUnusedStartTabs().catch(() => {}),
-          onScreenshot: createShotSink(),
-        }),
+        stdinText:
+          prelude +
+          withExtensions(stdinText, {
+            beforeStatus: () => shim.closeUnusedStartTabs().catch(() => {}),
+            onScreenshot: createShotSink(),
+          }),
       });
     }
     return await runMain({ argv: rest, stdinText });

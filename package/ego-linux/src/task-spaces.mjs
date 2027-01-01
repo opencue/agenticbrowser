@@ -747,7 +747,8 @@ export function createTaskSpacesApi(
       // Only explicitly timed spaces track owner activity after handoff.
       if (
         !minutes &&
-        (space.ownership === "user" || space.ownership === "agentDelegatedToUser")
+        (space.ownership === "user" ||
+          space.ownership === "agentDelegatedToUser")
       ) {
         return false;
       }
@@ -760,36 +761,42 @@ export function createTaskSpacesApi(
         stamped = true;
         return false;
       }
-      return now - space.touchedAt >= (minutes ? minutes * 60000 : IDLE_AFTER_MS);
+      return (
+        now - space.touchedAt >= (minutes ? minutes * 60000 : IDLE_AFTER_MS)
+      );
     });
     // Inspect in parallel so a single hung renderer bounds the lock delay.
-    const safe = await Promise.all(candidates.map(async (space) => {
-      if (!space.closeAfterMinutes || force) return true;
-      const tabs = await inspectActivity(space, true);
-      const windowed = await hasWindow();
-      let busy = false;
-      for (const tab of tabs) {
-        if (
-          !Number.isFinite(tab?.at) ||
-          tab.busy !== false ||
-          typeof tab.visible !== "boolean"
-        ) {
-          busy = true;
-          if (!Number.isFinite(tab?.at)) {
-            // Asking a page that hangs costs every run seconds under the lock.
-            space.inspectAfter = now + 5 * 60000;
+    const safe = await Promise.all(
+      candidates.map(async (space) => {
+        if (!space.closeAfterMinutes || force) return true;
+        const tabs = await inspectActivity(space, true);
+        const windowed = await hasWindow();
+        let busy = false;
+        for (const tab of tabs) {
+          if (
+            !Number.isFinite(tab?.at) ||
+            tab.busy !== false ||
+            typeof tab.visible !== "boolean"
+          ) {
+            busy = true;
+            if (!Number.isFinite(tab?.at)) {
+              // Asking a page that hangs costs every run seconds under the lock.
+              space.inspectAfter = now + 5 * 60000;
+              stamped = true;
+            }
+            continue;
+          }
+          const at = windowed && tab.visible ? now : Math.min(now, tab.at);
+          if (at > space.touchedAt) {
+            space.touchedAt = at;
             stamped = true;
           }
-          continue;
         }
-        const at = windowed && tab.visible ? now : Math.min(now, tab.at);
-        if (at > space.touchedAt) {
-          space.touchedAt = at;
-          stamped = true;
-        }
-      }
-      return !busy && now - space.touchedAt >= space.closeAfterMinutes * 60000;
-    }));
+        return (
+          !busy && now - space.touchedAt >= space.closeAfterMinutes * 60000
+        );
+      }),
+    );
     const doomed = candidates.filter((_, i) => safe[i]);
     if (doomed.length === 0) return stamped;
     await closeIdle(state, doomed, now);
@@ -2278,7 +2285,9 @@ export function createTaskSpacesApi(
       return withStateLock(async (state) => {
         await pruneIdle(state, true, all);
         if (all) {
-          const ordinary = state.spaces.filter((space) => !space.closeAfterMinutes);
+          const ordinary = state.spaces.filter(
+            (space) => !space.closeAfterMinutes,
+          );
           await closeIdle(state, ordinary, Date.now());
         }
         await writeState(state);

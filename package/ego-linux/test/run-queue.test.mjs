@@ -19,11 +19,16 @@ function queue() {
     },
     list: async () => [...alive].reverse(),
     note: (line) => notes.push(line),
-    pause: async (ms) => { time += ms; },
+    pause: async (ms) => {
+      time += ms;
+    },
   };
   return {
-    alive, notes, options,
-    enter: (env = {}, overrides = {}) => waitForRun({ ...options, env, ...overrides }),
+    alive,
+    notes,
+    options,
+    enter: (env = {}, overrides = {}) =>
+      waitForRun({ ...options, env, ...overrides }),
   };
 }
 
@@ -31,27 +36,39 @@ test("three jobs run, a dead holder frees the next place in FIFO order", async (
   const q = queue();
   await Promise.all([q.enter(), q.enter(), q.enter()]);
   let resume;
-  const fourth = q.enter({}, {
-    pause: () => new Promise((resolve) => { resume = resolve; }),
-  });
+  const fourth = q.enter(
+    {},
+    {
+      pause: () =>
+        new Promise((resolve) => {
+          resume = resolve;
+        }),
+    },
+  );
   const order = [];
   let polls = 0;
-  await q.enter({}, {
-    pause: async () => {
-      if (++polls === 1) {
-        q.alive.delete(2);
-      } else {
-        resume();
-        const release = await fourth;
-        order.push(4);
-        release();
-      }
+  await q.enter(
+    {},
+    {
+      pause: async () => {
+        if (++polls === 1) {
+          q.alive.delete(2);
+        } else {
+          resume();
+          const release = await fourth;
+          order.push(4);
+          release();
+        }
+      },
     },
-  });
+  );
   order.push(5);
   assert.deepEqual(order, [4, 5]);
   assert.equal(polls, 2);
-  assert.deepEqual(q.notes, Array(2).fill("waiting for a free browser place: 3 at work"));
+  assert.deepEqual(
+    q.notes,
+    Array(2).fill("waiting for a free browser place: 3 at work"),
+  );
 });
 
 test("visible, unlimited and nested runs do not take a place", async () => {
@@ -79,7 +96,14 @@ test("waiting ends at five minutes with one warning and a fallback note", async 
 
 test("places that cannot be counted hold nobody up and are given back", async () => {
   const q = queue();
-  await q.enter({}, { list: async () => { throw new Error("EACCES"); } });
+  await q.enter(
+    {},
+    {
+      list: async () => {
+        throw new Error("EACCES");
+      },
+    },
+  );
   assert.equal(q.options.now(), 0);
   assert.equal(q.alive.size, 0);
   assert.match(q.notes[0], /EACCES/);
@@ -88,10 +112,16 @@ test("places that cannot be counted hold nobody up and are given back", async ()
 test("a stuck register is announced and not asked a hundred times a second", async () => {
   const q = queue();
   let polls = 0;
-  await q.enter({}, {
-    join: async () => null,
-    pause: async (ms) => { polls++; await q.options.pause(ms); },
-  });
+  await q.enter(
+    {},
+    {
+      join: async () => null,
+      pause: async (ms) => {
+        polls++;
+        await q.options.pause(ms);
+      },
+    },
+  );
   assert.ok(polls < 1000, String(polls));
   assert.match(q.notes[0], /waiting/);
 });
@@ -104,18 +134,22 @@ test("only a run whose holder still lives counts as nested", async () => {
   assert.equal(q.alive.size, 1);
 });
 
-test("Linux queue entries exist only while bound", { skip: !runQueuePrefix }, async () => {
-  const prefix = `${runQueuePrefix}test-${process.pid}-`;
-  const release = await waitForRun({
-    headless: true,
-    prefix,
-    env: {},
-    pause: async () => assert.fail("an empty queue should admit immediately"),
-  });
-  try {
-    assert.equal((await activeRunTickets(prefix)).length, 1);
-  } finally {
-    release();
-  }
-  assert.deepEqual(await activeRunTickets(prefix), []);
-});
+test(
+  "Linux queue entries exist only while bound",
+  { skip: !runQueuePrefix },
+  async () => {
+    const prefix = `${runQueuePrefix}test-${process.pid}-`;
+    const release = await waitForRun({
+      headless: true,
+      prefix,
+      env: {},
+      pause: async () => assert.fail("an empty queue should admit immediately"),
+    });
+    try {
+      assert.equal((await activeRunTickets(prefix)).length, 1);
+    } finally {
+      release();
+    }
+    assert.deepEqual(await activeRunTickets(prefix), []);
+  },
+);

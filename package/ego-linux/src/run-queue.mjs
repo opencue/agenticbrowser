@@ -1,6 +1,10 @@
 import { createServer } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
-import { activeRunTickets, processIsAlive, runQueuePrefix } from "./platform.mjs";
+import {
+  activeRunTickets,
+  processIsAlive,
+  runQueuePrefix,
+} from "./platform.mjs";
 
 async function bind(name) {
   const server = createServer((socket) => socket.destroy());
@@ -59,7 +63,8 @@ export async function waitForRun({
       entry ??= await join(prefix);
       if (entry) {
         const tickets = await list(prefix);
-        if (!tickets.includes(entry.ticket)) throw new Error("missing run ticket");
+        if (!tickets.includes(entry.ticket))
+          throw new Error("missing run ticket");
         if (tickets.filter((t) => t < entry.ticket).length < limit) break;
       }
       if (!announced && (entry || now() - begun >= 1000)) {
@@ -68,7 +73,9 @@ export async function waitForRun({
       }
     } catch (error) {
       // Waiting does not repair this, and a run is worth more than the limit.
-      note(`browser places cannot be counted, running without one: ${error.message}`);
+      note(
+        `browser places cannot be counted, running without one: ${error.message}`,
+      );
       entry?.release();
       entry = undefined;
       break;
@@ -76,7 +83,9 @@ export async function waitForRun({
     await pause(entry || announced ? 500 : 10);
   }
   if (now() >= deadline) {
-    note(`waited ${Math.round((deadline - begun) / 1000)} seconds for a browser place, running anyway`);
+    note(
+      `waited ${Math.round((deadline - begun) / 1000)} seconds for a browser place, running anyway`,
+    );
   }
   // Inherited by scripts launched from this script. The CLI exits after one
   // run, releasing its socket even when the script throws or calls exit().
