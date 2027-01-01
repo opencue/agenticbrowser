@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { readCompareOptions } from "../src/compare-shots.mjs";
+import { alignRows, readCompareOptions } from "../src/compare-shots.mjs";
 import { installShots, readOptions } from "../src/shots.mjs";
 import { installViewport } from "../src/viewport.mjs";
 
@@ -227,4 +227,41 @@ test("a comparison takes two full addresses and two labels", () => {
   ]) {
     assert.throws(() => readCompareOptions(options), message);
   }
+});
+
+test("what is put in or taken out does not change what it has pushed down", () => {
+  // Rows of two cells: text is dark somewhere, and no two lines are alike.
+  const line = (i) => [[(i * 67) % 200, (i * 131) % 200], ...PAPER];
+  const PAPER = [
+    [255, 255],
+    [255, 255],
+  ];
+  const text = (from, to) =>
+    Array.from({ length: to - from }, (_, i) => line(from + i)).flat();
+  const align = (a, b) =>
+    alignRows(Float32Array.from(a.flat()), Float32Array.from(b.flat()), 2);
+  const [top, rest, box] = [text(1, 11), text(11, 41), text(50, 60)];
+
+  assert.deepEqual(align([...top, ...rest], [...top, ...rest]), [
+    { a: 0, b: 0, rows: 120 },
+  ]);
+  assert.deepEqual(align([...top, ...rest], [...top, ...box, ...rest]), [
+    { a: 0, b: 0, rows: 30 },
+    { a: null, b: 30, rows: 30 },
+    { a: 30, b: 60, rows: 90 },
+  ]);
+  assert.deepEqual(align([...top, ...box, ...rest], [...top, ...rest]), [
+    { a: 0, b: 0, rows: 30 },
+    { a: 30, b: null, rows: 30 },
+    { a: 60, b: 30, rows: 90 },
+  ]);
+  // Another text at the same place is a change, not something gone and new.
+  assert.deepEqual(
+    align(
+      [...top, ...text(60, 64), ...rest],
+      [...top, ...text(70, 74), ...rest],
+    ),
+    [{ a: 0, b: 0, rows: 132 }],
+  );
+  assert.deepEqual(align([], top), [{ a: null, b: 0, rows: 30 }]);
 });

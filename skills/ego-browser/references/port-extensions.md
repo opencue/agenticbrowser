@@ -69,8 +69,9 @@ const shots = await page.shots({
   that decides something for the user.
 - Animations stand still for the picture and go on after it. `moment: 3000` shows
   the part as it is 3 s after its animations started, the same at every size.
-  That holds for CSS animations and the Web Animations API, not for what a
-  script, a canvas or a video moves. One that has ended and left nothing behind
+  That holds for CSS animations, the Web Animations API and `<video>`, which goes
+  back to its place afterwards. Not for what a script or a canvas moves, a live
+  stream, or a player in a frame such as YouTube's. One that has ended and left nothing behind
   cannot be brought back: with `reload: true` nothing has ended yet. One made by
   a script and ended already may call its `onfinish` a second time.
 - `colorScheme: "light" | "dark"` is what the page is told the system prefers. A
@@ -100,9 +101,15 @@ const [phone] = await page.compareShots({
 console.log(phone.path, phone.changed, phone.areas); // changed: share, 0 to 1
 ```
 
+Each area is `{ kind, before, after }`, with the box in either picture. `changed`
+(orange) differs, `added` (green) and `removed` (red) are in one picture only and
+have `null` for the other. What something new has only pushed down is no change.
+This goes by rows over the whole width: when one of two columns moves and the
+other stays, that still counts as a change. So does everything below when both
+parts are very tall (more than about 3000 px), where the rows are taken by place.
+
 `labels: ["Before", "After"]` can be other texts. `before` and `after` in the
-result are the two pictures alone. The comparison goes by place: when something
-new pushes the rest down, all of that is marked. Both addresses are really
+result are the two pictures alone. Both addresses are really
 opened, so a page that saves something on a visit (its language, say) does so.
 
 **`page.debug(options?)`** returns one JSON dump for a stuck task: page info
@@ -124,27 +131,29 @@ with the user. Match the labels to the user's language, for example Hungarian
 `doneLabel: "Kész"`, `cancelLabel: "Mégsem"`.
 
 **Login and challenges.**
+
 - `task.loginPreflight(options?)` waits briefly for password-manager autofill.
   When every visible credential field is filled, it submits the single login
   form. It returns `{ detected, ready, needsUser, fieldCount, filledCount,
-  submitted }` and never returns field values. Call it before asking the user to
+submitted }` and never returns field values. Call it before asking the user to
   log in.
 - `task.handleChallenge(options?)` detects a visible Cloudflare, hCaptcha or
   reCAPTCHA challenge without taking focus. It waits briefly for the challenge
   to resolve automatically, and only if it stays does it call
   `task.requestUserAction(...)`. It returns `{ detected: false, handled: false
-  }`, `{ detected: true, ..., resolvedAutomatically: true }`, or the
+}`, `{ detected: true, ..., resolvedAutomatically: true }`, or the
   requestUserAction result with `handled: true`.
 - Both act on the space's active page. Pass `{ page }` to target another one.
 
 **Network waits.** `page.waitForRequest(urlOrPredicate, { timeout })` and
 `page.waitForResponse(urlOrPredicate, { timeout })` match an exact URL string, a
 RegExp, or a synchronous predicate. The default timeout is 10 s.
+
 - Start the wait before the action that triggers the request.
 - A request resolves to `{ url(), method(), headers(), postData(),
-  resourceType() }`.
+resourceType() }`.
 - A response resolves to `{ url(), status(), statusText(), ok(), headers(),
-  request(), body(), text(), json() }`.
+request(), body(), text(), json() }`.
 
 ```js
 const responseP = page.waitForResponse((r) => r.url().includes("/api/save"));
@@ -153,6 +162,7 @@ console.log((await responseP).status());
 ```
 
 **Recording.**
+
 - `await page.screencast.start({ path, size?, quality? })` starts a video and
   `await page.screencast.stop()` finishes it, within one script. Writing the
   video needs `ffmpeg` (or `EGO_BROWSER_FFMPEG_PATH`).
