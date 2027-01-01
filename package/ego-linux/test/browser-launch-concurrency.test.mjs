@@ -145,12 +145,10 @@ it("keeps the page width steady with an overlay scrollbar, headed Linux only", (
   const base = { debugPort: 9222, profileDir: "/tmp/ego-profile" };
   for (const headless of [true, false]) {
     const args = browserLaunchArgs({ ...base, headless });
-    for (const flag of steadyScrollbarFlags({ headless })) {
-      assert.ok(args.includes(flag), `launch args missing ${flag}`);
-    }
-    // Chrome reads only the last --enable-features, so there may be one.
-    assert.ok(
-      args.filter((arg) => arg.startsWith("--enable-features=")).length <= 1,
+    // Also fails on a second --enable-features: Chrome reads only the last one.
+    assert.deepEqual(
+      args.filter((arg) => arg.startsWith("--enable-features=")),
+      steadyScrollbarFlags({ headless }),
     );
   }
 });
