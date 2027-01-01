@@ -128,6 +128,7 @@ function kit() {
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const hidden = [];
   const stopped = new Map();
+  const ended = [];
   let timer;
 
   // The port's own pointer and cards. They come and go by themselves and draw
@@ -147,6 +148,13 @@ function kit() {
     clearTimeout(timer);
     timer = setTimeout(bare, ms);
   };
+
+  function setStyle(el, style) {
+    hidden.push([el, el.getAttribute("style")]);
+    for (const [name, value] of Object.entries(style)) {
+      el.style.setProperty(name, value, "important");
+    }
+  }
 
   /** Goes down the page, step by step, until the part is there; false when it is not after `ms`. */
   async function seek(selector, ms) {
@@ -173,18 +181,23 @@ function kit() {
   }
 
   /**
-   * Stops what moves. A page that moves draws itself
-   * anew all the time, and a picture waits for several such frames: seconds on
-   * a busy computer. One driven by scrolling has no time to stop.
+   * Stops what moves. A page that moves draws itself anew all the time, and a
+   * picture waits for several such frames: seconds on a busy computer. Speed 0
+   * and not pause(), after which `animation-play-state` has no say any more. One
+   * driven by scrolling has no time to stop.
    */
   function stop() {
     for (const animation of document.getAnimations()) {
       const running = animation.playState === "running";
       const timed = animation.timeline === document.timeline;
-      if (!running || !timed || stopped.has(animation)) continue;
-      stopped.set(animation, { startTime: animation.startTime });
-      animation.pause();
+      if (running && timed) freeze(animation);
     }
+  }
+
+  function freeze(animation) {
+    if (stopped.has(animation)) return;
+    stopped.set(animation, { speed: animation.playbackRate });
+    animation.playbackRate = 0;
   }
 
   /** What the page moves in the part, by time. */
@@ -196,12 +209,15 @@ function kit() {
       .filter(({ timeline }) => timeline === document.timeline);
   }
 
-  /** A page may hold its animations until it has seen that the part is in view. */
-  function held(selector) {
+  /**
+   * A page may hold its animations until it has seen that the part is in view.
+   * For a moment of them `all` have to have begun.
+   */
+  function held(selector, all) {
     const states = moving(selector)
       .filter((animation) => !stopped.has(animation))
       .map((animation) => animation.playState);
-    return states.includes("paused") && !states.includes("running");
+    return states.includes("paused") && (all || !states.includes("running"));
   }
 
   /**
@@ -219,26 +235,26 @@ function kit() {
       .filter((ms) => ms > 0 && ms < 1500);
     if (left.length === 0) return;
     const ahead = Math.max(...left);
-    for (const animation of ours) {
-      animation.currentTime += ahead;
-      stopped.set(animation, { moved: true });
-    }
+    for (const animation of ours) animation.currentTime += ahead;
   }
 
   /**
    * What comes in as it is scrolled into view is shown as it is when it has
    * come: a tall part reaches beyond the screen, and its end would be pale.
+   * Without its animation, which begins anew afterwards, where the scrolling is.
    */
   function arrive(selector) {
     const part = selector ? document.querySelector(selector) : document;
     const options = selector ? { subtree: true } : undefined;
-    for (const animation of part.getAnimations(options)) {
-      const { timeline, rangeEnd } = animation;
-      if (timeline?.constructor.name !== "ViewTimeline") continue;
-      if (rangeEnd?.rangeName !== "entry" || stopped.has(animation)) continue;
-      if (animation.playState !== "running") continue;
-      animation.cancel();
-      stopped.set(animation, { scrolled: true });
+    const comes = ({ timeline, rangeEnd }) =>
+      timeline?.constructor.name === "ViewTimeline" &&
+      rangeEnd?.rangeName === "entry";
+    const all = part.getAnimations(options);
+    for (const { effect } of all.filter(comes)) {
+      const { target, pseudoElement } = effect ?? {};
+      if (!target?.style || pseudoElement) continue;
+      if (!target.getAnimations().every(comes)) continue;
+      setStyle(target, { animation: "none" });
     }
   }
 
@@ -246,36 +262,48 @@ function kit() {
   function goTo(selector, moment) {
     for (const animation of moving(selector)) {
       // One that the page itself has stopped waits for its turn.
-      const ended = animation.playState === "finished";
-      if (!ended && !stopped.has(animation)) continue;
-      if (ended) animation.pause();
+      if (animation.playState === "finished") {
+        // It has to be at its end again afterwards, and the page must not hear
+        // of a second end.
+        const { currentTime, animationName, effect } = animation;
+        freeze(animation);
+        stopped.get(animation).end = currentTime;
+        ended.push({ animationName, target: effect?.target });
+      }
+      if (!stopped.has(animation)) continue;
       animation.currentTime = moment;
-      stopped.set(animation, { moved: true });
     }
   }
 
+  const secondEnd = (event) => {
+    const { target, animationName } = event;
+    const known = ended.some(
+      (one) => one.target === target && one.animationName === animationName,
+    );
+    if (known) event.stopImmediatePropagation();
+  };
+  const hearing = ["animationstart", "animationend"];
+  for (const name of hearing) addEventListener(name, secondEnd, true);
+
   function start() {
-    for (const [animation, { startTime, moved, scrolled }] of stopped) {
-      if (scrolled) {
-        if (animation.playState === "idle") animation.play();
+    for (const [animation, { speed, end }] of stopped) {
+      // Gone, or the page has set a speed itself.
+      if (animation.playState === "idle" || animation.playbackRate !== 0) {
         continue;
       }
-      // Gone, or the page has started it again itself.
-      if (animation.playState !== "paused") continue;
-      const now = document.timeline.currentTime;
-      // As if it had never stood still; a moved one goes on from there.
-      animation.startTime = moved
-        ? now - animation.currentTime / (animation.playbackRate || 1)
-        : (startTime ?? now);
+      animation.playbackRate = speed;
+      if (end !== undefined) animation.currentTime = end;
     }
     stopped.clear();
+    // The browser tells of it with the next frame.
+    setTimeout(() => ended.splice(0), 300);
   }
 
   /**
    * Brings the part to the middle and waits until it stands still and the
    * pictures in it are in, 4 s at most.
    */
-  async function settle(selector, ms) {
+  async function settle(selector, all, ms) {
     arm(ms);
     const sheets = document.adoptedStyleSheets;
     if (!sheets.includes(ownThings)) {
@@ -288,7 +316,8 @@ function kit() {
       if (selector && !part) return null;
       // Again and again: what loads above it moves it away.
       part?.scrollIntoView({ block: "center", behavior: "instant" });
-      const waits = held(selector);
+      const waits = held(selector, all);
+      // What one waits for may not begin while the rest is stopped.
       if (!waits) stop();
       const found = where(selector);
       const loading = [...(part ?? document).querySelectorAll("img")].some(
@@ -303,9 +332,20 @@ function kit() {
         now === was && !loading && !waits && document.fonts.status === "loaded";
       if (!still) since = Date.now();
       was = now;
-      if (Date.now() - since >= 400 || Date.now() >= end) return found;
+      if (Date.now() - since >= 400 || Date.now() >= end) {
+        return { ...found, waits };
+      }
       await pause(80);
     }
+  }
+
+  /** Has something in the part begun to move since it was stopped? */
+  function begun(selector) {
+    if (selector && !document.querySelector(selector)) return false;
+    return moving(selector).some(
+      (animation) =>
+        animation.playState === "running" && !stopped.has(animation),
+    );
   }
 
   function press(names) {
@@ -355,9 +395,7 @@ function kit() {
         // Also what in it says `visibility: visible` for itself.
         for (const x of [el, ...el.querySelectorAll("*")]) {
           if (!x.style) continue;
-          hidden.push([x, x.getAttribute("style")]);
-          x.style.setProperty("transition", "none", "important");
-          x.style.setProperty("visibility", "hidden", "important");
+          setStyle(x, { transition: "none", visibility: "hidden" });
         }
       }
     };
@@ -388,29 +426,58 @@ function kit() {
     start();
   }
 
-  return { seek, settle, press, ready, where, bare };
+  return { seek, settle, press, ready, where, begun, bare };
 }
 
 /**
- * Runs in every new document: the page reads `values` from its localStorage, and
- * nothing is written there. The storage is the user's, and their other tabs have
- * the same one.
+ * Runs in every new document of `origin`: instead of its localStorage the page
+ * gets a copy in memory, with `values` in it. The real one is the user's, and
+ * their other tabs have the same one: nothing of the page reaches it. After `ms`
+ * the page has the real one again, should nobody be there to load it anew.
  */
-function pretend(values) {
-  const now = new Map(Object.entries(values));
-  const { getItem, setItem, removeItem } = Storage.prototype;
-  const ours = (store, key) => store === localStorage && now.has(`${key}`);
-  Storage.prototype.getItem = function (key) {
-    return ours(this, key) ? now.get(`${key}`) : getItem.call(this, key);
+function pretend(origin, values, ms) {
+  if (location.origin !== origin) return;
+  const real = Object.getOwnPropertyDescriptor(window, "localStorage");
+  const items = new Map(Object.entries(window.localStorage));
+  for (const [key, value] of Object.entries(values)) {
+    if (value === null) items.delete(key);
+    else items.set(key, value);
+  }
+  const methods = {
+    getItem: (key) => items.get(`${key}`) ?? null,
+    setItem: (key, value) => void items.set(`${key}`, `${value}`),
+    removeItem: (key) => void items.delete(`${key}`),
+    clear: () => items.clear(),
+    key: (index) => [...items.keys()][index] ?? null,
   };
-  Storage.prototype.setItem = function (key, value) {
-    if (ours(this, key)) now.set(`${key}`, `${value}`);
-    else setItem.call(this, key, value);
-  };
-  Storage.prototype.removeItem = function (key) {
-    if (ours(this, key)) now.set(`${key}`, null);
-    else removeItem.call(this, key);
-  };
+  const copy = new Proxy(Object.create(Storage.prototype), {
+    get(target, key) {
+      if (key === "length") return items.size;
+      if (Object.hasOwn(methods, key)) return methods[key];
+      return items.has(key) ? items.get(key) : Object.prototype[key];
+    },
+    set: (target, key, value) => Boolean(items.set(`${key}`, `${value}`)),
+    defineProperty: (target, key, { value }) =>
+      Boolean(items.set(`${key}`, `${value}`)),
+    has: (target, key) => items.has(key) || key in Storage.prototype,
+    deleteProperty: (target, key) => items.delete(key) || true,
+    ownKeys: () => [...items.keys()],
+    getOwnPropertyDescriptor: (target, key) =>
+      items.has(key)
+        ? {
+            value: items.get(key),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          }
+        : undefined,
+  });
+  Object.defineProperty(window, "localStorage", {
+    get: () => copy,
+    enumerable: true,
+    configurable: true,
+  });
+  setTimeout(() => Object.defineProperty(window, "localStorage", real), ms);
 }
 
 const VIEW =
@@ -444,12 +511,31 @@ function checked(found, selector) {
  * One picture. A page may build itself anew, for the new size or once its code
  * has loaded: the part moves or goes, and comes back. Then it is taken again.
  */
-async function capture(page, { selector, moment, timeout }, zoom) {
+async function capture(page, { selector, moment, timeout }, zoom, grow) {
   const spare = timeout + 10_000;
+  const timed = moment !== undefined;
   const ask = (...args) => page.evaluate(call(...args));
-  for (let tries = 0; tries < 5; tries++) {
+  let grown = false;
+  for (let tries = 0; tries < 6; tries++) {
     if (selector) await find(page, selector, timeout);
-    if (!(await ask("settle", selector, spare))) continue;
+    const until = Date.now() + Math.min(timeout, 8000);
+    let calm;
+    do {
+      calm = await ask("settle", selector, timed, spare);
+      // A moment of what has not begun would be a picture of nothing.
+    } while (timed && calm?.waits && Date.now() < until);
+    if (!calm) continue;
+    const { height } = calm.clip;
+    if (calm.tall && !grown && height <= 8192) {
+      // Chrome would make the screen as tall as the picture while it takes it,
+      // and a page that sees this begins its scenes anew. So before.
+      grown = true;
+      await grow(Math.ceil(height) + 2);
+      const now = await ask("settle", selector, timed, spare);
+      // A part that grows with the screen would be another one: back.
+      if (now && Math.abs(now.clip.height - height) > 1) await grow();
+      continue;
+    }
     const found = await ask("ready", selector, moment, spare);
     if (!found) continue;
     const { clip, tall } = checked(found, selector);
@@ -468,6 +554,9 @@ async function capture(page, { selector, moment, timeout }, zoom) {
     const { data } = await page.cdp("Page.captureScreenshot", picture, {
       timeout,
     });
+    // What began just now is at its start in the picture. Not for ever, as some
+    // pages begin something new all the time.
+    if (tries < 4 && (await ask("begun", selector)) === true) continue;
     if (!selector) return { clip, data };
     const then = await ask("where", selector);
     const stayed =
@@ -500,16 +589,20 @@ export function installShots(proto, define, report = async () => {}) {
         });
       }
       if (saved) {
-        const source = `(${pretend})(${list([saved])})`;
+        const origin = await this.evaluate("location.origin");
+        // Longer than one size can take: each of 6 tries may look for the part
+        // and take a picture, with `timeout` for either.
+        const ms = 13 * timeout + 60_000;
+        const source = `(${pretend})(${list([origin, saved, ms])})`;
         script = await this.cdp("Page.addScriptToEvaluateOnNewDocument", {
           source,
         });
       }
       for (const { name, width, height, mobile } of sizes) {
-        const resize = (zoom) =>
+        const resize = (zoom, tall = height) =>
           this.cdp("Emulation.setDeviceMetricsOverride", {
             width: Math.round(width * zoom),
-            height: Math.round(height * zoom),
+            height: Math.round(tall * zoom),
             mobile,
             deviceScaleFactor: 1,
             // Read and removed by the port (ego-linux/src/transport.mjs).
@@ -526,7 +619,9 @@ export function installShots(proto, define, report = async () => {}) {
           await pause(400);
         }
         try {
-          const { clip, data } = await capture(this, read, zoom);
+          const { clip, data } = await capture(this, read, zoom, (tall) =>
+            resize(zoom, tall),
+          );
           const path = join(folder, `${name}.png`);
           await writeFile(path, Buffer.from(data, "base64"));
           taken.push({

@@ -70,11 +70,14 @@ const shots = await page.shots({
 - Animations stand still for the picture and go on after it. `moment: 3000` shows
   the part as it is 3 s after its animations started, the same at every size.
   That holds for CSS animations and the Web Animations API, not for what a
-  script, a canvas or a video moves.
+  script, a canvas or a video moves. One that has ended and left nothing behind
+  cannot be brought back: with `reload: true` nothing has ended yet. One made by
+  a script and ended already may call its `onfinish` a second time.
 - `colorScheme: "light" | "dark"` is what the page is told the system prefers. A
   choice that the site itself has saved still wins: give that one as `saved`,
-  such as `saved: { theme: "light" }`. For the pictures the page then reads this
-  from `localStorage.getItem()`; nothing is written to the user's storage.
+  such as `saved: { theme: "light" }`. For the pictures the page then has a copy
+  of its `localStorage` with this in it, and nothing it writes there reaches the
+  user's. Cookies and other storage are as always.
 - `reload: true` loads the page anew at each size, for pages that read either
   only once; what was typed is lost. `saved` always does, and once more at the
   end.

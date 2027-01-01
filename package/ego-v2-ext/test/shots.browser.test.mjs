@@ -35,14 +35,18 @@ const PAGE = `<!doctype html><meta name="viewport" content="width=device-width">
 // A box that goes from 0 to 200 px in 10 s, once the page lets it; green when
 // the page reads that a light theme is saved. Its CSP allows no inline style.
 const MOVING = (extra) => `<!doctype html><link rel="stylesheet" href="/css">
-<div id="part"><div id="box"></div>${extra}</div><script src="/js"></script>`;
+<div id="part"><div id="box"></div><div id="intro"></div>${extra}</div><script src="/js"></script>`;
 const CSS = `body{margin:0}#part{position:relative;width:300px;height:160px;background:#fff}
 #box{width:20px;height:20px;background:#00f;animation:go 10s linear both paused}
 .go #box{animation-play-state:running}.light #part{background:#0f0}
+#intro{position:absolute;left:0;top:60px;width:20px;height:20px;background:#f0f;animation:go .1s linear both}
 #new{position:absolute;left:200px;top:100px;width:32px;height:32px;background:#000}
 @keyframes go{from{margin-left:0}to{margin-left:200px}}`;
-const JS = `if (localStorage.getItem("theme") === "light") document.body.className = "light";
-localStorage.setItem("theme", localStorage.getItem("theme") ?? "dark");
+const JS = `if (localStorage.theme === "light") document.body.className = "light";
+localStorage.theme = localStorage.getItem("theme") ?? "dark";
+localStorage["seen-" + localStorage.theme] = Object.keys(localStorage).length;
+window.ends = 0;
+document.querySelector("#part").addEventListener("animationend", () => ends++);
 setTimeout(() => document.body.classList.add("go"), 300)`;
 
 const FILES = {
@@ -135,23 +139,30 @@ test("a moment, a saved choice and a comparison", async () => {
         return \${JSON.stringify(points)}.map(([x, y]) => [...at.getImageData(x, y, 1, 1).data].slice(0, 3).join());
       })()\`);
       await page.goto("${at}/moving");
+      await page.waitForFunction(() => window.ends === 1);
       const [half] = await page.shots({ selector: "#part", sizes: ["desktop"], moment: 5000, dir: dir + "/half" });
       const box = await pixels(half.path, [[98, 10], [110, 10], [122, 10]]);
+      await page.waitForTimeout(600);
+      const intro = await page.evaluate("[ends, document.querySelector('#intro').getAnimations()[0].playState].join()");
+      const held = await page.evaluate("(document.body.classList.remove('go'), document.querySelector('#box').getAnimations()[0].playState)");
+      await page.evaluate("document.body.classList.add('go')");
       const goesOn = await page.evaluate("document.querySelector('#box').getAnimations()[0].playState");
       const [light] = await page.shots({ selector: "#part", sizes: ["phone"], saved: { theme: "light" }, dir: dir + "/light" });
       const [back] = await pixels(light.path, [[150, 120]]);
-      const theme = await page.evaluate("[localStorage.getItem('theme'), document.body.className.includes('light')].join()");
+      const theme = await page.evaluate("[localStorage.theme, 'seen-light' in localStorage, document.body.className.includes('light')].join()");
       const [same] = await page.compareShots({ before: "${at}/moving", after: "${at}/moving", selector: "#part", sizes: ["phone"], moment: 2000, dir: dir + "/same" });
       const [other] = await page.compareShots({ before: "${at}/moving", after: "${at}/moving-new", selector: "#part", sizes: ["phone"], moment: 2000, dir: dir + "/other" });
-      console.log("RESULT " + JSON.stringify({ box, goesOn, back, theme, same: same.areas, other: other.areas, width: other.width }));
+      console.log("RESULT " + JSON.stringify({ box, intro, held, goesOn, back, theme, same: same.areas, other: other.areas, width: other.width }));
     }, { keep: false })`,
   );
   const result = JSON.parse(out.match(/^RESULT (.*)$/m)[1]);
   assert.deepEqual(result, {
     box: ["255,255,255", "0,0,255", "255,255,255"],
+    intro: "1,finished",
+    held: "paused",
     goesOn: "running",
     back: "0,255,0",
-    theme: "dark,false",
+    theme: "dark,false,false",
     same: [],
     other: [{ x: 192, y: 96, width: 48, height: 48 }],
     width: 300 * 2 + 24 * 3,

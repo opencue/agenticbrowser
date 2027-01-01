@@ -134,6 +134,34 @@ async function sideBySide(before, after, labels) {
   };
 }
 
+/**
+ * Runs `fn` beside the page, in a world of its own: the page on show may be
+ * another site than the one in the pictures, and must not get to see them.
+ */
+async function apart(page, fn, args) {
+  const { frameTree } = await page.cdp("Page.getFrameTree");
+  const { executionContextId } = await page.cdp("Page.createIsolatedWorld", {
+    frameId: frameTree.frame.id,
+    worldName: "ego-compare-shots",
+  });
+  const { result, exceptionDetails } = await page.cdp(
+    "Runtime.evaluate",
+    {
+      expression: `(${fn})(${args.map((arg) => JSON.stringify(arg)).join()})`,
+      contextId: executionContextId,
+      awaitPromise: true,
+      returnByValue: true,
+    },
+    { timeout: 60_000 },
+  );
+  if (exceptionDetails) {
+    throw new Error(
+      `page.compareShots: ${exceptionDetails.exception?.description ?? exceptionDetails.text}`,
+    );
+  }
+  return result.value;
+}
+
 export function installCompareShots(proto, define, report = async () => {}) {
   define(proto, "compareShots", async function (options) {
     const read = readCompareOptions(options);
@@ -151,9 +179,10 @@ export function installCompareShots(proto, define, report = async () => {}) {
       const files = await Promise.all(
         [before, after].map((file) => readFile(file, "base64")),
       );
-      const { data, ...found } = await this.evaluate(
-        `(${sideBySide})(${[...files, labels].map((x) => JSON.stringify(x)).join()})`,
-      );
+      const { data, ...found } = await apart(this, sideBySide, [
+        ...files,
+        labels,
+      ]);
       const path = join(folder, `${name}.png`);
       await writeFile(path, Buffer.from(data, "base64"));
       await report(this, path);
