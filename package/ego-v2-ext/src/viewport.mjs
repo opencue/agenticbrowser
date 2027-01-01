@@ -1,3 +1,6 @@
+/** What each page was last given by page.setViewportSize, for page.shots(). */
+export const ownViewports = new WeakMap();
+
 /**
  * page.setViewportSize({ width, height }), as in Playwright.
  *
@@ -12,11 +15,8 @@ export function installViewport(proto, define) {
         "page.setViewportSize expects { width, height } in whole pixels",
       );
     }
-    await this.cdp("Emulation.setDeviceMetricsOverride", {
-      width,
-      height,
-      deviceScaleFactor: 0,
-      mobile: false,
-    });
+    const viewport = { width, height, deviceScaleFactor: 0, mobile: false };
+    await this.cdp("Emulation.setDeviceMetricsOverride", viewport);
+    ownViewports.set(this, viewport);
   });
 }

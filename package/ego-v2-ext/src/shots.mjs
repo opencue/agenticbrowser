@@ -15,6 +15,8 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
+import { ownViewports } from "./viewport.mjs";
+
 export const SIZES = {
   phone: { width: 375, height: 812, mobile: true },
   tablet: { width: 768, height: 1024, mobile: true },
@@ -140,7 +142,7 @@ async function settle(selector, ms) {
 }
 
 function press(names) {
-  const buttons = document.querySelectorAll("button, [role='button'], a");
+  const buttons = document.querySelectorAll("button, [role='button']");
   const wanted = [...buttons].filter(
     (el) => names.includes(el.textContent.trim()) && el.checkVisibility(),
   );
@@ -199,9 +201,10 @@ function uncover(selector) {
 function bare() {
   for (const [el, style] of (globalThis.__egoShotsHidden ?? []).reverse()) {
     if (style === null) el.removeAttribute("style");
-    else el.setAttribute("style", style);
+    else el.style.cssText = style; // a strict CSP refuses setAttribute
   }
   delete globalThis.__egoShotsHidden;
+  clearTimeout(globalThis.__egoShotsTimer);
 }
 
 const VIEW =
@@ -238,7 +241,13 @@ async function place(page, selector) {
 async function capture(page, selector, zoom, timeout) {
   let found = await place(page, selector);
   for (let again = 3; ; again--) {
-    if (selector) await page.evaluate(call(uncover, selector));
+    if (selector) {
+      // Should the user take the page over now, nothing of ours reaches it any
+      // more: then the page itself brings its things back.
+      await page.evaluate(
+        `${call(uncover, selector)}; clearTimeout(globalThis.__egoShotsTimer); globalThis.__egoShotsTimer = setTimeout(${bare}, ${timeout + 10_000}); true`,
+      );
+    }
     const { clip, tall } = found;
     const picture = {
       format: "png",
@@ -339,12 +348,20 @@ async function restore(page, before, scheme) {
     const same = (side) =>
       Math.abs(now[side] * now.zoom - before[side] * before.zoom) < 3;
     if (same("width") && same("height")) return;
-    await page.cdp("Emulation.setDeviceMetricsOverride", {
-      width: before.width,
-      height: before.height,
-      deviceScaleFactor: 0,
-      mobile: before.width < 1000,
-    });
+    const own = ownViewports.get(page);
+    const isOwn = own && Math.abs(own.width - before.width * before.zoom) < 3;
+    await page.cdp(
+      "Emulation.setDeviceMetricsOverride",
+      // Otherwise it was set with raw CDP: a phone, as far as can be seen.
+      isOwn
+        ? own
+        : {
+            width: before.width,
+            height: before.height,
+            deviceScaleFactor: before.zoom,
+            mobile: before.width < 1000,
+          },
+    );
   });
   if (scheme) {
     await quietly(() =>

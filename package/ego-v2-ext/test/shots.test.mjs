@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { installShots, readOptions } from "../src/shots.mjs";
+import { installViewport } from "../src/viewport.mjs";
 
 test("sizes have names, and a phone is a mobile page", () => {
   const { sizes } = readOptions({});
@@ -119,4 +120,52 @@ test("on a site the owner has zoomed, size and clip are in screen pixels", async
     height: 60,
     scale: 1 / 1.5,
   });
+});
+
+test("a viewport of the agent's own comes back as it was", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ego-shots-unit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const windowView = { width: 2498, height: 1481, dpr: 1 };
+  class FakePage {
+    view = windowView;
+    async evaluate(code) {
+      const { width, height, dpr } = this.view;
+      if (code.startsWith("({ width")) {
+        return { width, height, zoom: dpr, x: 0, y: 0 };
+      }
+      if (code === "devicePixelRatio") return dpr;
+      if (code.includes("scrollIntoView")) {
+        return { clip: { x: 0, y: 0, width: 9, height: 9 }, tall: false };
+      }
+      return true;
+    }
+    async cdp(method, params) {
+      if (method === "Emulation.clearDeviceMetricsOverride") {
+        this.view = windowView;
+      }
+      if (method === "Emulation.setDeviceMetricsOverride") {
+        this.last = params;
+        this.view = { ...params, dpr: params.deviceScaleFactor || 1 };
+      }
+      return { data: "" };
+    }
+  }
+  const define = (proto, name, fn) => (proto[name] = fn);
+  installViewport(FakePage.prototype, define);
+  installShots(FakePage.prototype, define);
+
+  const page = new FakePage();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.shots({ selector: "#a", dir });
+  assert.deepEqual(page.last, {
+    width: 390,
+    height: 844,
+    deviceScaleFactor: 0,
+    mobile: false,
+  });
+
+  const phone = { width: 375, height: 812, deviceScaleFactor: 3, mobile: true };
+  await page.cdp("Emulation.setDeviceMetricsOverride", phone);
+  await page.shots({ selector: "#a", dir });
+  assert.deepEqual(page.last, phone);
 });

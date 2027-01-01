@@ -51,7 +51,7 @@ viewport, scrolling and clipping yourself:
 ```js
 await page.goto("https://example.com/");
 const shots = await page.shots({
-  selector: "#pricing", // without it: the top of the screen as it is
+  selector: "#pricing", // without it: the screen as it is scrolled now
   sizes: ["phone", "desktop"], // also "tablet" or { name, width, height }
 });
 ```
@@ -71,6 +71,8 @@ const shots = await page.shots({
   choice that the site itself has saved still wins. `reload: true` loads the
   page anew at each size, for pages that read either only once; what was typed
   is lost.
+- Use it in a tab of your own, not in one that the user is looking at: that one
+  would change its size before their eyes.
 - `dir` is an absolute path for `phone.png`, `desktop.png`, which are
   overwritten. Without it the pictures go to a temp directory.
 

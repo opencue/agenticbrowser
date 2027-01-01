@@ -32,7 +32,8 @@ const binaryDecoder = new TextDecoder();
  * headed desktop override from reaching the target in the first place.
  * Mobile emulation and deterministic headless dimensions remain untouched.
  * So is a size that page.shots() asks for (`takeExactViewport`): it lasts for one
- * picture, and the agent's tab is not the one on screen.
+ * picture, and an agent's tab is normally not the one on screen, where clearing
+ * it gave the window's size back each time it was tried.
  */
 export function normalizeHeadedDesktopViewport(payload, enabled) {
   if (!enabled || !payload.includes("Emulation.setDeviceMetricsOverride")) {

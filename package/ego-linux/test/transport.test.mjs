@@ -276,6 +276,34 @@ test("a viewport for a picture keeps its desktop size, without the mark", () => 
   );
 });
 
+test("only the marked desktop size gets through to a browser with a window", async () => {
+  await withFakeSocket(
+    async (cdp, socket) => {
+      socket.onSend = ({ id }) => queueMicrotask(() => socket.respond(id));
+      const method = "Emulation.setDeviceMetricsOverride";
+      const params = { width: 1280, height: 900, mobile: false };
+      const send = async (id, more) => {
+        cdp.sendRaw(
+          JSON.stringify({ id, method, params: { ...params, ...more } }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      };
+      await send(1, {});
+      await send(2, { egoExact: true });
+      assert.deepEqual(
+        socket.sent
+          .filter((sent) => sent.method.includes("DeviceMetrics"))
+          .map((sent) => [sent.method, sent.params]),
+        [
+          ["Emulation.clearDeviceMetricsOverride", {}],
+          [method, params],
+        ],
+      );
+    },
+    { nativeDesktopViewport: true },
+  );
+});
+
 test("agent CDP cannot request foreground activation on a headed desktop", async () => {
   await withFakeSocket(async (cdp, socket) => {
     const responses = [];
